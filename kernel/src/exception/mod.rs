@@ -1,0 +1,178 @@
+//! Exception handling: decode ESR_EL1, diagnose, and dump the saved frame.
+//!
+//! EC encodings come from `arm64_mmu_exceptions.jsonl` (`esr_ec_encodings`).
+//! VBAR layout comes from `exception_vector`.
+
+use crate::arch::cpu;
+use crate::arch::saved_state::ArmSavedState64;
+use crate::arch::vectors::{ExceptionKind, ExceptionOrigin};
+use crate::drivers::uart;
+use core::fmt::Write;
+
+pub mod esr;
+
+pub use esr::{ExceptionClass, decode_ec};
+
+/// Global count of exceptions handled (useful for smoke tests / IRQ loop).
+static mut EXCEPTION_COUNT: u64 = 0;
+
+#[inline]
+pub fn exception_count() -> u64 {
+    unsafe { EXCEPTION_COUNT }
+}
+
+/// The C-ABI entry point invoked from `exc_common` in vectors.S.
+///
+/// # Safety
+/// Called only from the vector table with a valid frame pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rust_exception_handler(
+    frame: *mut ArmSavedState64,
+    kind: u32,
+    origin: u32,
+) {
+    EXCEPTION_COUNT += 1;
+    let frame = &mut *frame;
+    // Capture syndrome/return state that the assembly saved into the frame and
+    // fresh system registers (both should agree; the frame is authoritative
+    // for the interrupted context).
+    let kind = ExceptionKind::from_idx(kind as usize);
+    let origin = ExceptionOrigin::from_idx(origin as usize);
+
+    let ec = decode_ec(frame.esr);
+    let is_user = origin_is_lower(origin);
+
+    match kind {
+        ExceptionKind::Sync => {
+            // If this is an SVC from AArch64 (lower EL) we route to the syscall
+            // dispatcher; the selector in x16 picks BSD (>=0) vs Mach (<0).
+            if ec == ExceptionClass::Svc64 && is_user {
+                crate::syscall::dispatch_from_frame(frame);
+                return;
+            }
+            // Otherwise it is a fault/trap: dump the frame. For a
+            // software breakpoint (BRK) or other non-fatal trap taken from
+            // the kernel, skip the faulting instruction so a demonstration
+            // does not spin; fatal aborts/memory faults halt.
+            dump_exception(frame, kind, origin, ec);
+            match ec {
+                ExceptionClass::BrkAArch64
+                | ExceptionClass::WfiWfe
+                | ExceptionClass::TrapSimdFp => {
+                    // Advance past the faulting instruction and continue.
+                    frame.pc = frame.pc.wrapping_add(4);
+                }
+                _ => {
+                    // Fatal: remain halted after dumping.
+                    dump_loop();
+                }
+            }
+        }
+        ExceptionKind::Irq => {
+            // No interrupt controller wired yet: acknowledge & count.
+            // Dump only if it keeps happening from kernel mode would be noisy;
+            // we simply return.
+        }
+        ExceptionKind::Fiq => {}
+        ExceptionKind::SError => {
+            dump_exception(frame, kind, origin, ec);
+        }
+    }
+}
+
+#[inline]
+fn origin_is_lower(o: ExceptionOrigin) -> bool {
+    matches!(o, ExceptionOrigin::LowerElA64 | ExceptionOrigin::LowerElA32)
+}
+
+fn kind_name(k: ExceptionKind) -> &'static str {
+    match k {
+        ExceptionKind::Sync => "Synchronous",
+        ExceptionKind::Irq => "IRQ",
+        ExceptionKind::Fiq => "FIQ",
+        ExceptionKind::SError => "SError",
+    }
+}
+
+fn origin_name(o: ExceptionOrigin) -> &'static str {
+    match o {
+        ExceptionOrigin::CurrentElSp0 => "Current EL, SP0",
+        ExceptionOrigin::CurrentElSpx => "Current EL, SPx",
+        ExceptionOrigin::LowerElA64 => "Lower EL, AArch64",
+        ExceptionOrigin::LowerElA32 => "Lower EL, AArch32",
+    }
+}
+
+/// Print a full register-frame dump to the serial console.
+pub fn dump_exception(
+    f: &ArmSavedState64,
+    kind: ExceptionKind,
+    origin: ExceptionOrigin,
+    ec: ExceptionClass,
+) {
+    let mut w = uart::console();
+    let _ = writeln!(w, "");
+    let _ = writeln!(w, "================ EXCEPTION ================");
+    let _ = writeln!(
+        w,
+        " kind      : {} ({})",
+        kind_name(kind),
+        kind as u32
+    );
+    let _ = writeln!(
+        w,
+        " origin    : {} ({})",
+        origin_name(origin),
+        origin as u32
+    );
+    let _ = writeln!(
+        w,
+        " EC        : {:#04x} {}",
+        ec.as_u32() as u64,
+        ec.name()
+    );
+    let _ = writeln!(w, " ESR_EL1   : {:#018x}", f.esr);
+    let _ = writeln!(w, " FAR_EL1   : {:#018x}", f.far);
+    let _ = writeln!(w, " CurrentEL : EL{}", crate::arch::cpu::current_el());
+    let _ = writeln!(w, " ISS       : {:#x}", crate::exception::esr::iss(f.esr));
+    let _ = writeln!(w, " PC        : {:#018x}", f.pc);
+    let _ = writeln!(w, " CPSR      : {:#010x}", f.cpsr);
+    let _ = writeln!(w, " SP        : {:#018x}", f.sp);
+    let _ = writeln!(w, " LR (x30)  : {:#018x}", f.lr);
+    let _ = writeln!(w, " FP (x29)  : {:#018x}", f.fp);
+    let _ = writeln!(w, "-------------------------------------------");
+    for i in 0..29 {
+        let hint = if i == 16 { " <x16 selector>" } else { "" };
+        let _ = writeln!(w, " x{:<2} = {:#018x}{}", i, f.x[i], hint);
+    }
+    let _ = writeln!(w, "===========================================");
+
+    // Flash the UART so the frame reaches the console before we spin.
+    uart::flush();
+}
+
+/// Minimal panic-visible spin (used after a fatal exception).
+pub fn halt_loop() -> ! {
+    cpu::dsb_sy();
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Spin forever after a fatal exception (frame already dumped).
+fn dump_loop() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Trigger a controlled synchronous exception to exercise the EL1 vector table
+/// and the register-frame dump. Returns normally (the handler skips the BRK).
+pub fn trigger_breakpoint_selftest() {
+    crate::println!("> exception: triggering BRK_AARCH64 self-test ...");
+    crate::drivers::uart::flush();
+    unsafe {
+        core::arch::asm!("brk #0", options(nostack));
+    }
+    crate::println!("> exception: BRK self-test returned normally.");
+}

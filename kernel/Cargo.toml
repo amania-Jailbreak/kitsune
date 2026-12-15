@@ -1,0 +1,30 @@
+[package]
+name = "kitsune-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Kitsune: a clean-room no_std aarch64 kernel foundation (BSD/Mach ABI skeleton)"
+
+# The kernel is a freestanding binary: no host std, no std runtime start.
+[lib]
+name = "kitsune_kernel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kitsune-kernel"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = true
+
+# Keep the build reproducible/offline by default.
+[workspace]

@@ -1,0 +1,27 @@
+{"kind": "commpage", "name": "commpage_base", "base_address": "0x0000000FFFFFC000 (TTBR0, arm64)", "page_size": "0x4000 (16KB)", "note": "read-only user page at fixed VA"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_SIGNATURE", "offset_from_base": "0x000", "description": "16B signature"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_CPU_CAPABILITIES64", "offset_from_base": "0x010", "description": "uint64"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_VERSION", "offset_from_base": "0x01E", "description": "uint16"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_CPU_CAPABILITIES", "offset_from_base": "0x020", "description": "uint32"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_NCPUS", "offset_from_base": "0x022", "description": "uint8 CPU count"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_USER_PAGE_SHIFT_64", "offset_from_base": "0x025", "description": "uint8"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_CACHE_LINESIZE", "offset_from_base": "0x026", "description": "uint16 cache line size"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_CPU_CLUSTERS", "offset_from_base": "0x02F", "description": "uint8"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_MEMORY_PRESSURE", "offset_from_base": "0x030", "description": "uint32"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_PHYSICAL_CPUS", "offset_from_base": "0x035", "description": "uint8"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_LOGICAL_CPUS", "offset_from_base": "0x036", "description": "uint8"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_KERNEL_PAGE_SHIFT", "offset_from_base": "0x037", "description": "uint8"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_MEMORY_SIZE", "offset_from_base": "0x038", "description": "uint64"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_TIMEOFDAY_DATA", "offset_from_base": "0x040", "description": "40B timebase data"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_CPUFAMILY", "offset_from_base": "0x080", "description": "uint32"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_TIMEBASE_OFFSET", "offset_from_base": "0x088", "description": "uint64 mach_absolute_time offset"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_USER_TIMEBASE", "offset_from_base": "0x090", "description": "uint8"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_CONT_TIMEBASE", "offset_from_base": "0x098", "description": "continuous timebase"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_BOOTTIME_USEC", "offset_from_base": "0x0A0", "description": "uint64 usec"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_APPROX_TIME", "offset_from_base": "0x0C0", "description": "approx time"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_APPROX_TIME_SUPPORTED", "offset_from_base": "0x0C8", "description": "uint8"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_MULTIUSER_CONFIG", "offset_from_base": "0x108", "description": "uint32"}
+{"kind": "commpage_field", "name": "_COMM_PAGE_DYLD_FLAGS", "offset_from_base": "0x160", "description": "dyld flags"}
+{"kind": "dyld_init_sequence", "name": "libsystem_bootstrap", "arch": "arm64e", "order": ["1. dyld builds images, applies fixups, binds", "2. libsystem_platform.dylib (memcpy/atomic/locks/commpage time)", "3. libsystem_kernel.dylib (syscall/Mach trap stubs)", "4. libsystem_pthread.dylib (threads/TLS)", "5. libsystem_malloc.dylib (allocator)", "6. libsystem_c.dylib (stdio/string), libdyld.dylib (dyld API)", "7. libSystem.B.dylib umbrella re-export"], "rule": "dependency DAG; deps before dependents"}
+{"kind": "dyld_runtime_rule", "name": "chained_fixups_apply", "note": "walk starts_in_image => per-segment page starts; follow chain with stride from pointer_format; auth pointers PAC-signed (diversity/key); binds from imports table; mprotect per initprot"}
+{"kind": "dyld_runtime_rule", "name": "entry_transfer", "note": "kernel jumps to dyld (LC_LOAD_DYLINKER); dyld runs init then LC_MAIN entry. Static MH_EXECUTE: kernel jumps to LC_MAIN directly"}

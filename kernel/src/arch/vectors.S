@@ -1,0 +1,250 @@
+/*
+ * Kitsune EL1 exception vector table (aarch64).
+ *
+ * 16 entries * 128 bytes, table aligned to 2048. VBAR_EL1 = __exception_vectors.
+ *
+ * Each entry sets (kind, origin) in x0/x1, hops to `exc_common`, which saves an
+ * arm_saved_state64 frame (288 bytes) and calls
+ *   rust_exception_handler(frame: *mut ArmSavedState64, kind: u32, origin: u32)
+ *
+ * Frame layout (arm_saved_state64, src/arch/saved_state.rs):
+ *    0   x0..x28    (29 * 8 = 232 bytes)
+ *  232   fp (x29), 240 lr (x30)
+ *  248   sp,       256 pc
+ *  264   cpsr(u32),268 reserved(u32)
+ *  272   far,      280 esr
+ *  total = 288 bytes
+ *
+ * SP handling:
+ *   - origin 2/3 (lower EL, AArch64/AArch32): the interrupted context is EL0,
+ *     its stack pointer lives in SP_EL0. We save SP_EL0 into frame.sp and run
+ *     the handler on SP_EL1. On return we restore SP_EL0 and eret to EL0.
+ *   - origin 0 (current EL, SP0):  interrupted context uses SP_EL0 -> save it.
+ *   - origin 1 (current EL, SPx):  interrupted uses SP_EL1 -> save sp+frame.
+ *
+ * User-exit trampoline:
+ *   If the C handler sets `user_exit_requested`, exc_common does NOT eret to
+ *   user; it longjmps back into the kernel launcher using the jmp_buf that
+ *   enter_user saved (`user_jmpbuf`), handing control back to the caller.
+ *
+ * Licence: MIT OR Apache-2.0.
+ */
+
+/* Frame size = 288 (saved state) + 16 (scratch: kind, origin) = 304. */
+.equ FRAME_SIZE, 304
+.equ OFF_SP,     248
+.equ OFF_PC,     256
+.equ OFF_CPSR,   264
+.equ OFF_ESR,    280
+.equ OFF_FAR,    272
+.equ OFF_KIND,   288
+.equ OFF_ORIGIN, 292
+
+.macro ventry label
+    .balign 0x80
+    b \label
+.endm
+
+.section .text
+.balign 2048
+.global __exception_vectors
+.type __exception_vectors, %function
+__exception_vectors:
+
+/* idx 0..3 : Current EL, SP0 */
+ventry vec_sync_cur_sp0
+ventry vec_irq_cur_sp0
+ventry vec_fiq_cur_sp0
+ventry vec_serr_cur_sp0
+/* idx 4..7 : Current EL, SPx */
+ventry vec_sync_cur_spx
+ventry vec_irq_cur_spx
+ventry vec_fiq_cur_spx
+ventry vec_serr_cur_spx
+/* idx 8..11 : Lower EL, AArch64 */
+ventry vec_sync_lower_a64
+ventry vec_irq_lower_a64
+ventry vec_fiq_lower_a64
+ventry vec_serr_lower_a64
+/* idx 12..15 : Lower EL, AArch32 */
+ventry vec_sync_lower_a32
+ventry vec_irq_lower_a32
+ventry vec_fiq_lower_a32
+ventry vec_serr_lower_a32
+
+.size __exception_vectors, . - __exception_vectors
+
+/*
+ * Trampolines. Stash guest x0/x1 in x27/x28, then pass kind in x0, origin in
+ * x1 and branch to exc_common. (x27/x28 are restored as-is; user code must not
+ * rely on them surviving an SVC.)
+ */
+.macro make_entry kind, origin
+    .balign 4
+    mov x27, x0
+    mov x28, x1
+    mov x0, #\kind
+    mov x1, #\origin
+    b   exc_common
+.endm
+
+vec_sync_cur_sp0:   make_entry 0, 0
+vec_irq_cur_sp0:    make_entry 1, 0
+vec_fiq_cur_sp0:    make_entry 2, 0
+vec_serr_cur_sp0:   make_entry 3, 0
+
+vec_sync_cur_spx:   make_entry 0, 1
+vec_irq_cur_spx:    make_entry 1, 1
+vec_fiq_cur_spx:    make_entry 2, 1
+vec_serr_cur_spx:   make_entry 3, 1
+
+vec_sync_lower_a64: make_entry 0, 2
+vec_irq_lower_a64:  make_entry 1, 2
+vec_fiq_lower_a64:  make_entry 2, 2
+vec_serr_lower_a64: make_entry 3, 2
+
+vec_sync_lower_a32: make_entry 0, 3
+vec_irq_lower_a32:  make_entry 1, 3
+vec_fiq_lower_a32:  make_entry 2, 3
+vec_serr_lower_a32: make_entry 3, 3
+
+/* -------------------------------------------------------------------------
+ * exc_common: save frame, call handler, restore, eret.
+ * On entry: x0=kind, x1=origin, x27/x28 = original x0/x1.
+ * ------------------------------------------------------------------------- */
+exc_common:
+    sub sp, sp, #FRAME_SIZE
+
+    str w0, [sp, #OFF_KIND]
+    str w1, [sp, #OFF_ORIGIN]
+
+    /* x0..x28 (x0/x1 come from x27/x28) */
+    stp x27, x28, [sp, #0]      /* x0, x1 */
+    stp x2,  x3,  [sp, #16]
+    stp x4,  x5,  [sp, #32]
+    stp x6,  x7,  [sp, #48]
+    stp x8,  x9,  [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x19, [sp, #144]
+    stp x20, x21, [sp, #160]
+    stp x22, x23, [sp, #176]
+    stp x24, x25, [sp, #192]
+    str x26,      [sp, #208]
+    stp x27, x28, [sp, #216]    /* x27/x28 (clobbered, informational) */
+
+    /* fp, lr */
+    stp x29, x30, [sp, #232]
+
+    /* Save the interrupted stack pointer into frame.sp.
+     * origin 2/3 (lower EL) or origin 0 (current EL, SP0): SP_EL0.
+     * origin 1 (current EL, SPx): SP_EL1 == sp + FRAME_SIZE. */
+    ldr w2, [sp, #OFF_ORIGIN]
+    cbz w2, 1f                  /* origin==0 -> SP_EL0 */
+    cmp w2, #1
+    b.eq 2f                     /* origin==1 -> SP+FRAME_SIZE */
+    /* origin==2 or 3: lower EL -> SP_EL0 */
+1:
+    mrs x2, sp_el0
+    b 3f
+2:
+    add x2, sp, #FRAME_SIZE
+3:
+    mrs x3, elr_el1
+    stp x2, x3, [sp, #OFF_SP]   /* sp, pc */
+
+    mrs x4, spsr_el1
+    str w4, [sp, #OFF_CPSR]
+    str wzr, [sp, #OFF_ORIGIN + 4]  /* reserved at 268 */
+
+    mrs x5, far_el1
+    mrs x6, esr_el1
+    stp x5, x6, [sp, #OFF_FAR]
+
+    /* call rust_exception_handler(sp, kind, origin) */
+    mov x0, sp
+    ldr w1, [sp, #OFF_KIND]
+    ldr w2, [sp, #OFF_ORIGIN]
+    bl  rust_exception_handler
+
+    /* If the handler requested a user->kernel handoff (exit), take it. */
+    ldr x0, =user_exit_requested
+    ldr w0, [x0]
+    cbnz w0, user_exit_path
+
+    /* ---- Resume the interrupted context ---- */
+    ldr w4, [sp, #OFF_CPSR]
+    ldr x3, [sp, #OFF_PC]
+    msr spsr_el1, x4
+    msr elr_el1, x3
+
+    /* Restore GPRs. */
+    ldp x4,  x5,  [sp, #32]
+    ldp x6,  x7,  [sp, #48]
+    ldp x8,  x9,  [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldp x18, x19, [sp, #144]
+    ldp x20, x21, [sp, #160]
+    ldp x22, x23, [sp, #176]
+    ldp x24, x25, [sp, #192]
+    ldr x26,      [sp, #208]
+    ldp x27, x28, [sp, #216]
+    ldp x29, x30, [sp, #232]
+    ldp x0,  x1,  [sp, #0]
+
+    /* For lower-EL returns, restore SP_EL0 from the saved frame. */
+    ldr w2, [sp, #OFF_ORIGIN]
+    cmp w2, #2
+    b.lo 4f                     /* origins 0,1: not a lower-EL return */
+    ldr x2, [sp, #OFF_SP]
+    msr sp_el0, x2
+4:
+    add sp, sp, #FRAME_SIZE
+    eret
+
+/* -------------------------------------------------------------------------
+ * user_exit_path: the user program called exit(); abandon the exception frame
+ * and return to the kernel launcher via saved SP/PC globals.
+ * ------------------------------------------------------------------------- */
+user_exit_path:
+    /* Consume the request so later exceptions do not re-trigger the handoff. */
+    ldr x9, =user_exit_requested
+    str wzr, [x9]
+
+    /* Longjmp back into the kernel launcher: restore the callee-saved
+     * registers, the kernel stack pointer and the kernel link register that
+     * enter_user saved, then return. */
+    ldr x6, =user_jmpbuf
+    ldp x19, x20, [x6, #8]
+    ldp x21, x22, [x6, #24]
+    ldp x23, x24, [x6, #40]
+    ldp x25, x26, [x6, #56]
+    ldp x27, x28, [x6, #72]
+    ldp x29, x30, [x6, #88]
+    ldr x7, [x6, #0]            /* kernel SP */
+    mov sp, x7
+    mov x0, #0
+    ret
+
+.size exc_common, . - exc_common
+
+/* Globals used by the C handler / launcher. */
+.bss
+.balign 8
+.global user_exit_requested
+user_exit_requested:
+    .space 4
+.global user_exit_code
+user_exit_code:
+    .space 4
+.global user_jmpbuf
+user_jmpbuf:
+    .space 104          /* sp, x19..x28, x29, x30 (13 * 8) */
+
+.text
+.section .note.GNU-stack,"",%progbits

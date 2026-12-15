@@ -1,0 +1,23 @@
+[build]
+target = "aarch64-unknown-none"
+# The kernel is a freestanding image; nothing from the host toolchain leaks in.
+rustflags = [
+  "-C", "panic=abort",
+  "-C", "relocation-model=static",
+]
+
+[target.aarch64-unknown-none]
+# Use rust-lld (LLD flavour) with our QEMU virt linker script.
+linker = "rust-lld"
+rustflags = [
+  "-C", "linker=rust-lld",
+  "-C", "link-arg=-Tkernel.ld",
+  "-C", "link-arg=--gc-sections",
+  "-C", "link-arg=-zmax-page-size=0x1000",
+  "-C", "link-arg=--no-rosegment",
+  "-C", "relocation-model=static",
+  "-C", "panic=abort",
+]
+
+[alias]
+kbuild = "build --release"

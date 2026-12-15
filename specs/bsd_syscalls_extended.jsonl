@@ -1,0 +1,562 @@
+{"kind": "syscall", "number": 0, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 1, "name": "exit", "ret": "void", "nargs": 1, "args": [{"name": "rval", "type": "int"}]}
+{"kind": "syscall", "number": 2, "name": "fork", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 3, "name": "read", "ret": "user_ssize_t", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "cbuf", "type": "user_addr_t"}, {"name": "nbyte", "type": "user_size_t"}]}
+{"kind": "syscall", "number": 4, "name": "write", "ret": "user_ssize_t", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "cbuf", "type": "user_addr_t"}, {"name": "nbyte", "type": "user_size_t"}]}
+{"kind": "syscall", "number": 5, "name": "open", "ret": "int", "nargs": 3, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "flags", "type": "int"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 6, "name": "sys_close", "ret": "int", "nargs": 1, "args": [{"name": "fd", "type": "int"}]}
+{"kind": "syscall", "number": 7, "name": "wait4", "ret": "int", "nargs": 4, "args": [{"name": "pid", "type": "int"}, {"name": "status", "type": "user_addr_t"}, {"name": "options", "type": "int"}, {"name": "rusage", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 8, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 9, "name": "link", "ret": "int", "nargs": 2, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "link", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 10, "name": "unlink", "ret": "int", "nargs": 1, "args": [{"name": "path", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 11, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 12, "name": "sys_chdir", "ret": "int", "nargs": 1, "args": [{"name": "path", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 13, "name": "sys_fchdir", "ret": "int", "nargs": 1, "args": [{"name": "fd", "type": "int"}]}
+{"kind": "syscall", "number": 14, "name": "mknod", "ret": "int", "nargs": 3, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "mode", "type": "int"}, {"name": "dev", "type": "int"}]}
+{"kind": "syscall", "number": 15, "name": "chmod", "ret": "int", "nargs": 2, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 16, "name": "chown", "ret": "int", "nargs": 3, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "uid", "type": "int"}, {"name": "gid", "type": "int"}]}
+{"kind": "syscall", "number": 17, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 18, "name": "getfsstat", "ret": "int", "nargs": 3, "args": [{"name": "buf", "type": "user_addr_t"}, {"name": "bufsize", "type": "int"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 19, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 20, "name": "getpid", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 21, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 22, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 23, "name": "setuid", "ret": "int", "nargs": 1, "args": [{"name": "uid", "type": "uid_t"}]}
+{"kind": "syscall", "number": 24, "name": "getuid", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 25, "name": "geteuid", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 26, "name": "ptrace", "ret": "int", "nargs": 4, "args": [{"name": "req", "type": "int"}, {"name": "pid", "type": "pid_t"}, {"name": "addr", "type": "caddr_t"}, {"name": "data", "type": "int"}]}
+{"kind": "syscall", "number": 27, "name": "recvmsg", "ret": "int", "nargs": 3, "args": [{"name": "s", "type": "int"}, {"name": "struct msghdr *msg", "type": "?"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 28, "name": "sendmsg", "ret": "int", "nargs": 3, "args": [{"name": "s", "type": "int"}, {"name": "msg", "type": "caddr_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 29, "name": "recvfrom", "ret": "int", "nargs": 6, "args": [{"name": "s", "type": "int"}, {"name": "void *buf", "type": "?"}, {"name": "len", "type": "size_t"}, {"name": "flags", "type": "int"}, {"name": "struct sockaddr *from", "type": "?"}, {"name": "int *fromlenaddr", "type": "?"}]}
+{"kind": "syscall", "number": 30, "name": "accept", "ret": "int", "nargs": 3, "args": [{"name": "s", "type": "int"}, {"name": "name", "type": "caddr_t"}, {"name": "socklen_t\t*anamelen", "type": "?"}]}
+{"kind": "syscall", "number": 31, "name": "getpeername", "ret": "int", "nargs": 3, "args": [{"name": "fdes", "type": "int"}, {"name": "asa", "type": "caddr_t"}, {"name": "socklen_t *alen", "type": "?"}]}
+{"kind": "syscall", "number": 32, "name": "getsockname", "ret": "int", "nargs": 3, "args": [{"name": "fdes", "type": "int"}, {"name": "asa", "type": "caddr_t"}, {"name": "socklen_t *alen", "type": "?"}]}
+{"kind": "syscall", "number": 33, "name": "access", "ret": "int", "nargs": 2, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 34, "name": "chflags", "ret": "int", "nargs": 2, "args": [{"name": "char *path", "type": "?"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 35, "name": "fchflags", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 36, "name": "sync", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 37, "name": "kill", "ret": "int", "nargs": 3, "args": [{"name": "pid", "type": "int"}, {"name": "signum", "type": "int"}, {"name": "posix", "type": "int"}]}
+{"kind": "syscall", "number": 38, "name": "sys_crossarch_trap", "ret": "int", "nargs": 1, "args": [{"name": "name", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 39, "name": "getppid", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 40, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 41, "name": "sys_dup", "ret": "int", "nargs": 1, "args": [{"name": "fd", "type": "u_int"}]}
+{"kind": "syscall", "number": 42, "name": "pipe", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 43, "name": "getegid", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 44, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 45, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 46, "name": "sigaction", "ret": "int", "nargs": 3, "args": [{"name": "signum", "type": "int"}, {"name": "struct __sigaction *nsa", "type": "?"}, {"name": "struct sigaction *osa", "type": "?"}]}
+{"kind": "syscall", "number": 47, "name": "getgid", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 48, "name": "sigprocmask", "ret": "int", "nargs": 3, "args": [{"name": "how", "type": "int"}, {"name": "mask", "type": "user_addr_t"}, {"name": "omask", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 49, "name": "getlogin", "ret": "int", "nargs": 2, "args": [{"name": "char *namebuf", "type": "?"}, {"name": "namelen", "type": "u_int"}]}
+{"kind": "syscall", "number": 50, "name": "setlogin", "ret": "int", "nargs": 1, "args": [{"name": "char *namebuf", "type": "?"}]}
+{"kind": "syscall", "number": 51, "name": "acct", "ret": "int", "nargs": 1, "args": [{"name": "char *path", "type": "?"}]}
+{"kind": "syscall", "number": 52, "name": "sigpending", "ret": "int", "nargs": 1, "args": [{"name": "struct sigvec *osv", "type": "?"}]}
+{"kind": "syscall", "number": 53, "name": "sigaltstack", "ret": "int", "nargs": 2, "args": [{"name": "struct sigaltstack *nss", "type": "?"}, {"name": "struct sigaltstack *oss", "type": "?"}]}
+{"kind": "syscall", "number": 54, "name": "ioctl", "ret": "int", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "com", "type": "u_long"}, {"name": "data", "type": "caddr_t"}]}
+{"kind": "syscall", "number": 55, "name": "reboot", "ret": "int", "nargs": 2, "args": [{"name": "opt", "type": "int"}, {"name": "char *msg", "type": "?"}]}
+{"kind": "syscall", "number": 56, "name": "revoke", "ret": "int", "nargs": 1, "args": [{"name": "char *path", "type": "?"}]}
+{"kind": "syscall", "number": 57, "name": "symlink", "ret": "int", "nargs": 2, "args": [{"name": "char *path", "type": "?"}, {"name": "char *link", "type": "?"}]}
+{"kind": "syscall", "number": 58, "name": "readlink", "ret": "int", "nargs": 3, "args": [{"name": "char *path", "type": "?"}, {"name": "char *buf", "type": "?"}, {"name": "count", "type": "int"}]}
+{"kind": "syscall", "number": 59, "name": "execve", "ret": "int", "nargs": 3, "args": [{"name": "char *fname", "type": "?"}, {"name": "char **argp", "type": "?"}, {"name": "char **envp", "type": "?"}]}
+{"kind": "syscall", "number": 60, "name": "umask", "ret": "int", "nargs": 1, "args": [{"name": "newmask", "type": "int"}]}
+{"kind": "syscall", "number": 61, "name": "chroot", "ret": "int", "nargs": 1, "args": [{"name": "path", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 62, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 63, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 64, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 65, "name": "msync", "ret": "int", "nargs": 3, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 66, "name": "vfork", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 67, "name": "oslog_coproc_reg", "ret": "int", "nargs": 3, "args": [{"name": "const char *uuid", "type": "?"}, {"name": "const char *file_path", "type": "?"}, {"name": "file_path_len", "type": "size_t"}]}
+{"kind": "syscall", "number": 68, "name": "oslog_coproc", "ret": "int", "nargs": 7, "args": [{"name": "void *buff", "type": "?"}, {"name": "buff_len", "type": "uint64_t"}, {"name": "type", "type": "uint32_t"}, {"name": "const char *uuid", "type": "?"}, {"name": "timestamp", "type": "uint64_t"}, {"name": "offset", "type": "uint32_t"}, {"name": "stream_log", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 69, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 70, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 71, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 72, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 73, "name": "munmap", "ret": "int", "nargs": 2, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}]}
+{"kind": "syscall", "number": 74, "name": "mprotect", "ret": "int", "nargs": 3, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}, {"name": "prot", "type": "int"}]}
+{"kind": "syscall", "number": 75, "name": "madvise", "ret": "int", "nargs": 3, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}, {"name": "behav", "type": "int"}]}
+{"kind": "syscall", "number": 76, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 77, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 78, "name": "mincore", "ret": "int", "nargs": 3, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}, {"name": "vec", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 79, "name": "getgroups", "ret": "int", "nargs": 2, "args": [{"name": "gidsetsize", "type": "u_int"}, {"name": "gid_t *gidset", "type": "?"}]}
+{"kind": "syscall", "number": 80, "name": "setgroups", "ret": "int", "nargs": 2, "args": [{"name": "gidsetsize", "type": "u_int"}, {"name": "gid_t *gidset", "type": "?"}]}
+{"kind": "syscall", "number": 81, "name": "getpgrp", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 82, "name": "setpgid", "ret": "int", "nargs": 2, "args": [{"name": "pid", "type": "int"}, {"name": "pgid", "type": "int"}]}
+{"kind": "syscall", "number": 83, "name": "setitimer", "ret": "int", "nargs": 3, "args": [{"name": "which", "type": "u_int"}, {"name": "struct itimerval *itv", "type": "?"}, {"name": "struct itimerval *oitv", "type": "?"}]}
+{"kind": "syscall", "number": 84, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 85, "name": "swapon", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 86, "name": "getitimer", "ret": "int", "nargs": 2, "args": [{"name": "which", "type": "u_int"}, {"name": "struct itimerval *itv", "type": "?"}]}
+{"kind": "syscall", "number": 87, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 88, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 89, "name": "sys_getdtablesize", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 90, "name": "sys_dup2", "ret": "int", "nargs": 2, "args": [{"name": "from", "type": "u_int"}, {"name": "to", "type": "u_int"}]}
+{"kind": "syscall", "number": 91, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 92, "name": "sys_fcntl", "ret": "int", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "cmd", "type": "int"}, {"name": "arg", "type": "long"}]}
+{"kind": "syscall", "number": 93, "name": "select", "ret": "int", "nargs": 5, "args": [{"name": "nd", "type": "int"}, {"name": "u_int32_t *in", "type": "?"}, {"name": "u_int32_t *ou", "type": "?"}, {"name": "u_int32_t *ex", "type": "?"}, {"name": "struct timeval *tv", "type": "?"}]}
+{"kind": "syscall", "number": 94, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 95, "name": "fsync", "ret": "int", "nargs": 1, "args": [{"name": "fd", "type": "int"}]}
+{"kind": "syscall", "number": 96, "name": "setpriority", "ret": "int", "nargs": 3, "args": [{"name": "which", "type": "int"}, {"name": "who", "type": "id_t"}, {"name": "prio", "type": "int"}]}
+{"kind": "syscall", "number": 97, "name": "socket", "ret": "int", "nargs": 3, "args": [{"name": "domain", "type": "int"}, {"name": "type", "type": "int"}, {"name": "protocol", "type": "int"}]}
+{"kind": "syscall", "number": 98, "name": "connect", "ret": "int", "nargs": 3, "args": [{"name": "s", "type": "int"}, {"name": "name", "type": "caddr_t"}, {"name": "namelen", "type": "socklen_t"}]}
+{"kind": "syscall", "number": 99, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 100, "name": "getpriority", "ret": "int", "nargs": 2, "args": [{"name": "which", "type": "int"}, {"name": "who", "type": "id_t"}]}
+{"kind": "syscall", "number": 101, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 102, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 103, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 104, "name": "bind", "ret": "int", "nargs": 3, "args": [{"name": "s", "type": "int"}, {"name": "name", "type": "caddr_t"}, {"name": "namelen", "type": "socklen_t"}]}
+{"kind": "syscall", "number": 105, "name": "setsockopt", "ret": "int", "nargs": 5, "args": [{"name": "s", "type": "int"}, {"name": "level", "type": "int"}, {"name": "name", "type": "int"}, {"name": "val", "type": "caddr_t"}, {"name": "valsize", "type": "socklen_t"}]}
+{"kind": "syscall", "number": 106, "name": "listen", "ret": "int", "nargs": 2, "args": [{"name": "s", "type": "int"}, {"name": "backlog", "type": "int"}]}
+{"kind": "syscall", "number": 107, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 108, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 109, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 110, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 111, "name": "sigsuspend", "ret": "int", "nargs": 1, "args": [{"name": "mask", "type": "sigset_t"}]}
+{"kind": "syscall", "number": 112, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 113, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 114, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 115, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 116, "name": "gettimeofday", "ret": "int", "nargs": 3, "args": [{"name": "struct timeval *tp", "type": "?"}, {"name": "struct timezone *tzp", "type": "?"}, {"name": "uint64_t *mach_absolute_time", "type": "?"}]}
+{"kind": "syscall", "number": 117, "name": "getrusage", "ret": "int", "nargs": 2, "args": [{"name": "who", "type": "int"}, {"name": "struct rusage *rusage", "type": "?"}]}
+{"kind": "syscall", "number": 118, "name": "getsockopt", "ret": "int", "nargs": 5, "args": [{"name": "s", "type": "int"}, {"name": "level", "type": "int"}, {"name": "name", "type": "int"}, {"name": "val", "type": "caddr_t"}, {"name": "socklen_t *avalsize", "type": "?"}]}
+{"kind": "syscall", "number": 119, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 120, "name": "readv", "ret": "user_ssize_t", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "struct iovec *iovp", "type": "?"}, {"name": "iovcnt", "type": "u_int"}]}
+{"kind": "syscall", "number": 121, "name": "writev", "ret": "user_ssize_t", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "struct iovec *iovp", "type": "?"}, {"name": "iovcnt", "type": "u_int"}]}
+{"kind": "syscall", "number": 122, "name": "settimeofday", "ret": "int", "nargs": 2, "args": [{"name": "struct timeval *tv", "type": "?"}, {"name": "struct timezone *tzp", "type": "?"}]}
+{"kind": "syscall", "number": 123, "name": "fchown", "ret": "int", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "uid", "type": "int"}, {"name": "gid", "type": "int"}]}
+{"kind": "syscall", "number": 124, "name": "fchmod", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 125, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 126, "name": "setreuid", "ret": "int", "nargs": 2, "args": [{"name": "ruid", "type": "uid_t"}, {"name": "euid", "type": "uid_t"}]}
+{"kind": "syscall", "number": 127, "name": "setregid", "ret": "int", "nargs": 2, "args": [{"name": "rgid", "type": "gid_t"}, {"name": "egid", "type": "gid_t"}]}
+{"kind": "syscall", "number": 128, "name": "rename", "ret": "int", "nargs": 2, "args": [{"name": "char *from", "type": "?"}, {"name": "char *to", "type": "?"}]}
+{"kind": "syscall", "number": 129, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 130, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 131, "name": "sys_flock", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "how", "type": "int"}]}
+{"kind": "syscall", "number": 132, "name": "mkfifo", "ret": "int", "nargs": 2, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 133, "name": "sendto", "ret": "int", "nargs": 6, "args": [{"name": "s", "type": "int"}, {"name": "buf", "type": "caddr_t"}, {"name": "len", "type": "size_t"}, {"name": "flags", "type": "int"}, {"name": "to", "type": "caddr_t"}, {"name": "tolen", "type": "socklen_t"}]}
+{"kind": "syscall", "number": 134, "name": "shutdown", "ret": "int", "nargs": 2, "args": [{"name": "s", "type": "int"}, {"name": "how", "type": "int"}]}
+{"kind": "syscall", "number": 135, "name": "socketpair", "ret": "int", "nargs": 4, "args": [{"name": "domain", "type": "int"}, {"name": "type", "type": "int"}, {"name": "protocol", "type": "int"}, {"name": "int *rsv", "type": "?"}]}
+{"kind": "syscall", "number": 136, "name": "mkdir", "ret": "int", "nargs": 2, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 137, "name": "rmdir", "ret": "int", "nargs": 1, "args": [{"name": "char *path", "type": "?"}]}
+{"kind": "syscall", "number": 138, "name": "utimes", "ret": "int", "nargs": 2, "args": [{"name": "char *path", "type": "?"}, {"name": "struct timeval *tptr", "type": "?"}]}
+{"kind": "syscall", "number": 139, "name": "futimes", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "struct timeval *tptr", "type": "?"}]}
+{"kind": "syscall", "number": 140, "name": "adjtime", "ret": "int", "nargs": 2, "args": [{"name": "struct timeval *delta", "type": "?"}, {"name": "struct timeval *olddelta", "type": "?"}]}
+{"kind": "syscall", "number": 141, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 142, "name": "gethostuuid", "ret": "int", "nargs": 2, "args": [{"name": "unsigned char *uuid_buf", "type": "?"}, {"name": "const struct timespec *timeoutp", "type": "?"}]}
+{"kind": "syscall", "number": 143, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 144, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 145, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 146, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 147, "name": "setsid", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 148, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 149, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 150, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 151, "name": "getpgid", "ret": "int", "nargs": 1, "args": [{"name": "pid", "type": "pid_t"}]}
+{"kind": "syscall", "number": 152, "name": "setprivexec", "ret": "int", "nargs": 1, "args": [{"name": "flag", "type": "int"}]}
+{"kind": "syscall", "number": 153, "name": "pread", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "buf", "type": "user_addr_t"}, {"name": "nbyte", "type": "user_size_t"}, {"name": "offset", "type": "off_t"}]}
+{"kind": "syscall", "number": 154, "name": "pwrite", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "buf", "type": "user_addr_t"}, {"name": "nbyte", "type": "user_size_t"}, {"name": "offset", "type": "off_t"}]}
+{"kind": "syscall", "number": 155, "name": "nfssvc", "ret": "int", "nargs": 2, "args": [{"name": "flag", "type": "int"}, {"name": "argp", "type": "caddr_t"}]}
+{"kind": "syscall", "number": 156, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 157, "name": "statfs", "ret": "int", "nargs": 2, "args": [{"name": "char *path", "type": "?"}, {"name": "struct statfs *buf", "type": "?"}]}
+{"kind": "syscall", "number": 158, "name": "fstatfs", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "struct statfs *buf", "type": "?"}]}
+{"kind": "syscall", "number": 159, "name": "unmount", "ret": "int", "nargs": 2, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 160, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 161, "name": "getfh", "ret": "int", "nargs": 2, "args": [{"name": "char *fname", "type": "?"}, {"name": "fhandle_t *fhp", "type": "?"}]}
+{"kind": "syscall", "number": 162, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 163, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 164, "name": "funmount", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 165, "name": "quotactl", "ret": "int", "nargs": 4, "args": [{"name": "const char *path", "type": "?"}, {"name": "cmd", "type": "int"}, {"name": "uid", "type": "int"}, {"name": "arg", "type": "caddr_t"}]}
+{"kind": "syscall", "number": 166, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 167, "name": "mount", "ret": "int", "nargs": 4, "args": [{"name": "char *type", "type": "?"}, {"name": "char *path", "type": "?"}, {"name": "flags", "type": "int"}, {"name": "data", "type": "caddr_t"}]}
+{"kind": "syscall", "number": 168, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 169, "name": "csops", "ret": "int", "nargs": 4, "args": [{"name": "pid", "type": "pid_t"}, {"name": "ops", "type": "uint32_t"}, {"name": "useraddr", "type": "user_addr_t"}, {"name": "usersize", "type": "user_size_t"}]}
+{"kind": "syscall", "number": 170, "name": "csops_audittoken", "ret": "int", "nargs": 5, "args": [{"name": "pid", "type": "pid_t"}, {"name": "ops", "type": "uint32_t"}, {"name": "useraddr", "type": "user_addr_t"}, {"name": "usersize", "type": "user_size_t"}, {"name": "uaudittoken", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 171, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 172, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 173, "name": "waitid", "ret": "int", "nargs": 4, "args": [{"name": "idtype", "type": "idtype_t"}, {"name": "id", "type": "id_t"}, {"name": "siginfo_t *infop", "type": "?"}, {"name": "options", "type": "int"}]}
+{"kind": "syscall", "number": 174, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 175, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 176, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 177, "name": "kdebug_typefilter", "ret": "int", "nargs": 2, "args": [{"name": "addr", "type": "void**"}, {"name": "size", "type": "size_t*"}]}
+{"kind": "syscall", "number": 178, "name": "kdebug_trace_string", "ret": "uint64_t", "nargs": 3, "args": [{"name": "debugid", "type": "uint32_t"}, {"name": "str_id", "type": "uint64_t"}, {"name": "const char *str", "type": "?"}]}
+{"kind": "syscall", "number": 179, "name": "kdebug_trace64", "ret": "int", "nargs": 5, "args": [{"name": "code", "type": "uint32_t"}, {"name": "arg1", "type": "uint64_t"}, {"name": "arg2", "type": "uint64_t"}, {"name": "arg3", "type": "uint64_t"}, {"name": "arg4", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 180, "name": "kdebug_trace", "ret": "int", "nargs": 5, "args": [{"name": "code", "type": "uint32_t"}, {"name": "arg1", "type": "u_long"}, {"name": "arg2", "type": "u_long"}, {"name": "arg3", "type": "u_long"}, {"name": "arg4", "type": "u_long"}]}
+{"kind": "syscall", "number": 181, "name": "setgid", "ret": "int", "nargs": 1, "args": [{"name": "gid", "type": "gid_t"}]}
+{"kind": "syscall", "number": 182, "name": "setegid", "ret": "int", "nargs": 1, "args": [{"name": "egid", "type": "gid_t"}]}
+{"kind": "syscall", "number": 183, "name": "seteuid", "ret": "int", "nargs": 1, "args": [{"name": "euid", "type": "uid_t"}]}
+{"kind": "syscall", "number": 184, "name": "sigreturn", "ret": "int", "nargs": 3, "args": [{"name": "struct ucontext *uctx", "type": "?"}, {"name": "infostyle", "type": "int"}, {"name": "token", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 185, "name": "sys_panic_with_data", "ret": "int", "nargs": 5, "args": [{"name": "uuid", "type": "uuid_t"}, {"name": "void *addr", "type": "?"}, {"name": "len", "type": "uint32_t"}, {"name": "flags", "type": "uint32_t"}, {"name": "const char *msg", "type": "?"}]}
+{"kind": "syscall", "number": 186, "name": "thread_selfcounts", "ret": "int", "nargs": 3, "args": [{"name": "kind", "type": "uint32_t"}, {"name": "buf", "type": "user_addr_t"}, {"name": "size", "type": "user_size_t"}]}
+{"kind": "syscall", "number": 187, "name": "fdatasync", "ret": "int", "nargs": 1, "args": [{"name": "fd", "type": "int"}]}
+{"kind": "syscall", "number": 188, "name": "stat", "ret": "int", "nargs": 2, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "ub", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 189, "name": "sys_fstat", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "ub", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 190, "name": "lstat", "ret": "int", "nargs": 2, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "ub", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 191, "name": "pathconf", "ret": "int", "nargs": 2, "args": [{"name": "char *path", "type": "?"}, {"name": "name", "type": "int"}]}
+{"kind": "syscall", "number": 192, "name": "sys_fpathconf", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "name", "type": "int"}]}
+{"kind": "syscall", "number": 193, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 194, "name": "getrlimit", "ret": "int", "nargs": 2, "args": [{"name": "which", "type": "u_int"}, {"name": "struct rlimit *rlp", "type": "?"}]}
+{"kind": "syscall", "number": 195, "name": "setrlimit", "ret": "int", "nargs": 2, "args": [{"name": "which", "type": "u_int"}, {"name": "struct rlimit *rlp", "type": "?"}]}
+{"kind": "syscall", "number": 196, "name": "getdirentries", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "char *buf", "type": "?"}, {"name": "count", "type": "u_int"}, {"name": "long *basep", "type": "?"}]}
+{"kind": "syscall", "number": 197, "name": "mmap", "ret": "user_addr_t", "nargs": 6, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}, {"name": "prot", "type": "int"}, {"name": "flags", "type": "int"}, {"name": "fd", "type": "int"}, {"name": "pos", "type": "off_t"}]}
+{"kind": "syscall", "number": 198, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 199, "name": "lseek", "ret": "off_t", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "offset", "type": "off_t"}, {"name": "whence", "type": "int"}]}
+{"kind": "syscall", "number": 200, "name": "truncate", "ret": "int", "nargs": 2, "args": [{"name": "char *path", "type": "?"}, {"name": "length", "type": "off_t"}]}
+{"kind": "syscall", "number": 201, "name": "ftruncate", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "length", "type": "off_t"}]}
+{"kind": "syscall", "number": 202, "name": "sysctl", "ret": "int", "nargs": 6, "args": [{"name": "int *name", "type": "?"}, {"name": "namelen", "type": "u_int"}, {"name": "void *old", "type": "?"}, {"name": "size_t *oldlenp", "type": "?"}, {"name": "void *new", "type": "?"}, {"name": "newlen", "type": "size_t"}]}
+{"kind": "syscall", "number": 203, "name": "mlock", "ret": "int", "nargs": 2, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}]}
+{"kind": "syscall", "number": 204, "name": "munlock", "ret": "int", "nargs": 2, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}]}
+{"kind": "syscall", "number": 205, "name": "undelete", "ret": "int", "nargs": 1, "args": [{"name": "path", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 206, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 207, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 208, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 209, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 210, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 211, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 212, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 213, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 214, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 215, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 216, "name": "open_dprotected_np", "ret": "int", "nargs": 5, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "flags", "type": "int"}, {"name": "class", "type": "int"}, {"name": "dpflags", "type": "int"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 217, "name": "fsgetpath_ext", "ret": "user_ssize_t", "nargs": 5, "args": [{"name": "buf", "type": "user_addr_t"}, {"name": "bufsize", "type": "size_t"}, {"name": "fsid", "type": "user_addr_t"}, {"name": "objid", "type": "uint64_t"}, {"name": "options", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 218, "name": "openat_dprotected_np", "ret": "int", "nargs": 7, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "flags", "type": "int"}, {"name": "class", "type": "int"}, {"name": "dpflags", "type": "int"}, {"name": "mode", "type": "int"}, {"name": "authfd", "type": "int"}]}
+{"kind": "syscall", "number": 219, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 220, "name": "getattrlist", "ret": "int", "nargs": 5, "args": [{"name": "const char *path", "type": "?"}, {"name": "struct attrlist *alist", "type": "?"}, {"name": "void *attributeBuffer", "type": "?"}, {"name": "bufferSize", "type": "size_t"}, {"name": "options", "type": "u_long"}]}
+{"kind": "syscall", "number": 221, "name": "setattrlist", "ret": "int", "nargs": 5, "args": [{"name": "const char *path", "type": "?"}, {"name": "struct attrlist *alist", "type": "?"}, {"name": "void *attributeBuffer", "type": "?"}, {"name": "bufferSize", "type": "size_t"}, {"name": "options", "type": "u_long"}]}
+{"kind": "syscall", "number": 222, "name": "getdirentriesattr", "ret": "int", "nargs": 8, "args": [{"name": "fd", "type": "int"}, {"name": "struct attrlist *alist", "type": "?"}, {"name": "void *buffer", "type": "?"}, {"name": "buffersize", "type": "size_t"}, {"name": "u_long *count", "type": "?"}, {"name": "u_long *basep", "type": "?"}, {"name": "u_long *newstate", "type": "?"}, {"name": "options", "type": "u_long"}]}
+{"kind": "syscall", "number": 223, "name": "exchangedata", "ret": "int", "nargs": 3, "args": [{"name": "const char *path1", "type": "?"}, {"name": "const char *path2", "type": "?"}, {"name": "options", "type": "u_long"}]}
+{"kind": "syscall", "number": 224, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 225, "name": "searchfs", "ret": "int", "nargs": 6, "args": [{"name": "const char *path", "type": "?"}, {"name": "struct fssearchblock *searchblock", "type": "?"}, {"name": "uint32_t *nummatches", "type": "?"}, {"name": "scriptcode", "type": "uint32_t"}, {"name": "options", "type": "uint32_t"}, {"name": "struct searchstate *state", "type": "?"}]}
+{"kind": "syscall", "number": 226, "name": "delete", "ret": "int", "nargs": 1, "args": [{"name": "semantics", "type": "user_addr_t path) ; }       { private delete (Carbon"}]}
+{"kind": "syscall", "number": 227, "name": "copyfile", "ret": "int", "nargs": 4, "args": [{"name": "char *from", "type": "?"}, {"name": "char *to", "type": "?"}, {"name": "mode", "type": "int"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 228, "name": "fgetattrlist", "ret": "int", "nargs": 5, "args": [{"name": "fd", "type": "int"}, {"name": "struct attrlist *alist", "type": "?"}, {"name": "void *attributeBuffer", "type": "?"}, {"name": "bufferSize", "type": "size_t"}, {"name": "options", "type": "u_long"}]}
+{"kind": "syscall", "number": 229, "name": "fsetattrlist", "ret": "int", "nargs": 5, "args": [{"name": "fd", "type": "int"}, {"name": "struct attrlist *alist", "type": "?"}, {"name": "void *attributeBuffer", "type": "?"}, {"name": "bufferSize", "type": "size_t"}, {"name": "options", "type": "u_long"}]}
+{"kind": "syscall", "number": 230, "name": "poll", "ret": "int", "nargs": 3, "args": [{"name": "struct pollfd *fds", "type": "?"}, {"name": "nfds", "type": "u_int"}, {"name": "timeout", "type": "int"}]}
+{"kind": "syscall", "number": 231, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 232, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 233, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 234, "name": "getxattr", "ret": "user_ssize_t", "nargs": 6, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "attrname", "type": "user_addr_t"}, {"name": "value", "type": "user_addr_t"}, {"name": "size", "type": "size_t"}, {"name": "position", "type": "uint32_t"}, {"name": "options", "type": "int"}]}
+{"kind": "syscall", "number": 235, "name": "fgetxattr", "ret": "user_ssize_t", "nargs": 6, "args": [{"name": "fd", "type": "int"}, {"name": "attrname", "type": "user_addr_t"}, {"name": "value", "type": "user_addr_t"}, {"name": "size", "type": "size_t"}, {"name": "position", "type": "uint32_t"}, {"name": "options", "type": "int"}]}
+{"kind": "syscall", "number": 236, "name": "setxattr", "ret": "int", "nargs": 6, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "attrname", "type": "user_addr_t"}, {"name": "value", "type": "user_addr_t"}, {"name": "size", "type": "size_t"}, {"name": "position", "type": "uint32_t"}, {"name": "options", "type": "int"}]}
+{"kind": "syscall", "number": 237, "name": "fsetxattr", "ret": "int", "nargs": 6, "args": [{"name": "fd", "type": "int"}, {"name": "attrname", "type": "user_addr_t"}, {"name": "value", "type": "user_addr_t"}, {"name": "size", "type": "size_t"}, {"name": "position", "type": "uint32_t"}, {"name": "options", "type": "int"}]}
+{"kind": "syscall", "number": 238, "name": "removexattr", "ret": "int", "nargs": 3, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "attrname", "type": "user_addr_t"}, {"name": "options", "type": "int"}]}
+{"kind": "syscall", "number": 239, "name": "fremovexattr", "ret": "int", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "attrname", "type": "user_addr_t"}, {"name": "options", "type": "int"}]}
+{"kind": "syscall", "number": 240, "name": "listxattr", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "namebuf", "type": "user_addr_t"}, {"name": "bufsize", "type": "size_t"}, {"name": "options", "type": "int"}]}
+{"kind": "syscall", "number": 241, "name": "flistxattr", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "namebuf", "type": "user_addr_t"}, {"name": "bufsize", "type": "size_t"}, {"name": "options", "type": "int"}]}
+{"kind": "syscall", "number": 242, "name": "fsctl", "ret": "int", "nargs": 4, "args": [{"name": "const char *path", "type": "?"}, {"name": "cmd", "type": "u_long"}, {"name": "data", "type": "caddr_t"}, {"name": "options", "type": "u_int"}]}
+{"kind": "syscall", "number": 243, "name": "initgroups", "ret": "int", "nargs": 3, "args": [{"name": "gidsetsize", "type": "u_int"}, {"name": "gid_t *gidset", "type": "?"}, {"name": "gmuid", "type": "int"}]}
+{"kind": "syscall", "number": 244, "name": "posix_spawn", "ret": "int", "nargs": 5, "args": [{"name": "pid_t *pid", "type": "?"}, {"name": "const char *path", "type": "?"}, {"name": "const struct _posix_spawn_args_desc *adesc", "type": "?"}, {"name": "char **argv", "type": "?"}, {"name": "char **envp", "type": "?"}]}
+{"kind": "syscall", "number": 245, "name": "ffsctl", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "cmd", "type": "u_long"}, {"name": "data", "type": "caddr_t"}, {"name": "options", "type": "u_int"}]}
+{"kind": "syscall", "number": 246, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 247, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 248, "name": "fhopen", "ret": "int", "nargs": 2, "args": [{"name": "const struct fhandle *u_fhp", "type": "?"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 249, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 250, "name": "minherit", "ret": "int", "nargs": 3, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}, {"name": "inherit", "type": "int"}]}
+{"kind": "syscall", "number": 251, "name": "semsys", "ret": "int", "nargs": 5, "args": [{"name": "which", "type": "u_int"}, {"name": "a2", "type": "int"}, {"name": "a3", "type": "int"}, {"name": "a4", "type": "int"}, {"name": "a5", "type": "int"}]}
+{"kind": "syscall", "number": 252, "name": "msgsys", "ret": "int", "nargs": 5, "args": [{"name": "which", "type": "u_int"}, {"name": "a2", "type": "int"}, {"name": "a3", "type": "int"}, {"name": "a4", "type": "int"}, {"name": "a5", "type": "int"}]}
+{"kind": "syscall", "number": 253, "name": "shmsys", "ret": "int", "nargs": 4, "args": [{"name": "which", "type": "u_int"}, {"name": "a2", "type": "int"}, {"name": "a3", "type": "int"}, {"name": "a4", "type": "int"}]}
+{"kind": "syscall", "number": 254, "name": "semctl", "ret": "int", "nargs": 4, "args": [{"name": "semid", "type": "int"}, {"name": "semnum", "type": "int"}, {"name": "cmd", "type": "int"}, {"name": "arg", "type": "semun_t"}]}
+{"kind": "syscall", "number": 255, "name": "semget", "ret": "int", "nargs": 3, "args": [{"name": "key", "type": "key_t"}, {"name": "nsems", "type": "int"}, {"name": "semflg", "type": "int"}]}
+{"kind": "syscall", "number": 256, "name": "semop", "ret": "int", "nargs": 3, "args": [{"name": "semid", "type": "int"}, {"name": "struct sembuf *sops", "type": "?"}, {"name": "nsops", "type": "int"}]}
+{"kind": "syscall", "number": 257, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 258, "name": "msgctl", "ret": "int", "nargs": 3, "args": [{"name": "msqid", "type": "int"}, {"name": "cmd", "type": "int"}, {"name": "struct\tmsqid_ds *buf", "type": "?"}]}
+{"kind": "syscall", "number": 259, "name": "msgget", "ret": "int", "nargs": 2, "args": [{"name": "key", "type": "key_t"}, {"name": "msgflg", "type": "int"}]}
+{"kind": "syscall", "number": 260, "name": "msgsnd", "ret": "int", "nargs": 4, "args": [{"name": "msqid", "type": "int"}, {"name": "void *msgp", "type": "?"}, {"name": "msgsz", "type": "size_t"}, {"name": "msgflg", "type": "int"}]}
+{"kind": "syscall", "number": 261, "name": "msgrcv", "ret": "user_ssize_t", "nargs": 5, "args": [{"name": "msqid", "type": "int"}, {"name": "void *msgp", "type": "?"}, {"name": "msgsz", "type": "size_t"}, {"name": "msgtyp", "type": "long"}, {"name": "msgflg", "type": "int"}]}
+{"kind": "syscall", "number": 262, "name": "shmat", "ret": "user_addr_t", "nargs": 3, "args": [{"name": "shmid", "type": "int"}, {"name": "void *shmaddr", "type": "?"}, {"name": "shmflg", "type": "int"}]}
+{"kind": "syscall", "number": 263, "name": "shmctl", "ret": "int", "nargs": 3, "args": [{"name": "shmid", "type": "int"}, {"name": "cmd", "type": "int"}, {"name": "struct shmid_ds *buf", "type": "?"}]}
+{"kind": "syscall", "number": 264, "name": "shmdt", "ret": "int", "nargs": 1, "args": [{"name": "void *shmaddr", "type": "?"}]}
+{"kind": "syscall", "number": 265, "name": "shmget", "ret": "int", "nargs": 3, "args": [{"name": "key", "type": "key_t"}, {"name": "size", "type": "size_t"}, {"name": "shmflg", "type": "int"}]}
+{"kind": "syscall", "number": 266, "name": "shm_open", "ret": "int", "nargs": 3, "args": [{"name": "const char *name", "type": "?"}, {"name": "oflag", "type": "int"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 267, "name": "shm_unlink", "ret": "int", "nargs": 1, "args": [{"name": "const char *name", "type": "?"}]}
+{"kind": "syscall", "number": 268, "name": "sem_open", "ret": "user_addr_t", "nargs": 4, "args": [{"name": "const char *name", "type": "?"}, {"name": "oflag", "type": "int"}, {"name": "mode", "type": "int"}, {"name": "value", "type": "int"}]}
+{"kind": "syscall", "number": 269, "name": "sem_close", "ret": "int", "nargs": 1, "args": [{"name": "sem_t *sem", "type": "?"}]}
+{"kind": "syscall", "number": 270, "name": "sem_unlink", "ret": "int", "nargs": 1, "args": [{"name": "const char *name", "type": "?"}]}
+{"kind": "syscall", "number": 271, "name": "sem_wait", "ret": "int", "nargs": 1, "args": [{"name": "sem_t *sem", "type": "?"}]}
+{"kind": "syscall", "number": 272, "name": "sem_trywait", "ret": "int", "nargs": 1, "args": [{"name": "sem_t *sem", "type": "?"}]}
+{"kind": "syscall", "number": 273, "name": "sem_post", "ret": "int", "nargs": 1, "args": [{"name": "sem_t *sem", "type": "?"}]}
+{"kind": "syscall", "number": 274, "name": "sys_sysctlbyname", "ret": "int", "nargs": 6, "args": [{"name": "const char *name", "type": "?"}, {"name": "namelen", "type": "size_t"}, {"name": "void *old", "type": "?"}, {"name": "size_t *oldlenp", "type": "?"}, {"name": "void *new", "type": "?"}, {"name": "newlen", "type": "size_t"}]}
+{"kind": "syscall", "number": 275, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 276, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 277, "name": "open_extended", "ret": "int", "nargs": 6, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "flags", "type": "int"}, {"name": "uid", "type": "uid_t"}, {"name": "gid", "type": "gid_t"}, {"name": "mode", "type": "int"}, {"name": "xsecurity", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 278, "name": "umask_extended", "ret": "int", "nargs": 2, "args": [{"name": "newmask", "type": "int"}, {"name": "xsecurity", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 279, "name": "stat_extended", "ret": "int", "nargs": 4, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "ub", "type": "user_addr_t"}, {"name": "xsecurity", "type": "user_addr_t"}, {"name": "xsecurity_size", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 280, "name": "lstat_extended", "ret": "int", "nargs": 4, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "ub", "type": "user_addr_t"}, {"name": "xsecurity", "type": "user_addr_t"}, {"name": "xsecurity_size", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 281, "name": "sys_fstat_extended", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "ub", "type": "user_addr_t"}, {"name": "xsecurity", "type": "user_addr_t"}, {"name": "xsecurity_size", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 282, "name": "chmod_extended", "ret": "int", "nargs": 5, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "uid", "type": "uid_t"}, {"name": "gid", "type": "gid_t"}, {"name": "mode", "type": "int"}, {"name": "xsecurity", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 283, "name": "fchmod_extended", "ret": "int", "nargs": 5, "args": [{"name": "fd", "type": "int"}, {"name": "uid", "type": "uid_t"}, {"name": "gid", "type": "gid_t"}, {"name": "mode", "type": "int"}, {"name": "xsecurity", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 284, "name": "access_extended", "ret": "int", "nargs": 4, "args": [{"name": "entries", "type": "user_addr_t"}, {"name": "size", "type": "size_t"}, {"name": "results", "type": "user_addr_t"}, {"name": "uid", "type": "uid_t"}]}
+{"kind": "syscall", "number": 285, "name": "sys_settid", "ret": "int", "nargs": 2, "args": [{"name": "uid", "type": "uid_t"}, {"name": "gid", "type": "gid_t"}]}
+{"kind": "syscall", "number": 286, "name": "gettid", "ret": "int", "nargs": 2, "args": [{"name": "uid_t *uidp", "type": "?"}, {"name": "gid_t *gidp", "type": "?"}]}
+{"kind": "syscall", "number": 287, "name": "setsgroups", "ret": "int", "nargs": 2, "args": [{"name": "setlen", "type": "int"}, {"name": "guidset", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 288, "name": "getsgroups", "ret": "int", "nargs": 2, "args": [{"name": "setlen", "type": "user_addr_t"}, {"name": "guidset", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 289, "name": "setwgroups", "ret": "int", "nargs": 2, "args": [{"name": "setlen", "type": "int"}, {"name": "guidset", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 290, "name": "getwgroups", "ret": "int", "nargs": 2, "args": [{"name": "setlen", "type": "user_addr_t"}, {"name": "guidset", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 291, "name": "mkfifo_extended", "ret": "int", "nargs": 5, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "uid", "type": "uid_t"}, {"name": "gid", "type": "gid_t"}, {"name": "mode", "type": "int"}, {"name": "xsecurity", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 292, "name": "mkdir_extended", "ret": "int", "nargs": 5, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "uid", "type": "uid_t"}, {"name": "gid", "type": "gid_t"}, {"name": "mode", "type": "int"}, {"name": "xsecurity", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 293, "name": "identitysvc", "ret": "int", "nargs": 2, "args": [{"name": "opcode", "type": "int"}, {"name": "message", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 294, "name": "shared_region_check_np", "ret": "int", "nargs": 1, "args": [{"name": "uint64_t *start_address", "type": "?"}]}
+{"kind": "syscall", "number": 295, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 296, "name": "vm_pressure_monitor", "ret": "int", "nargs": 3, "args": [{"name": "wait_for_pressure", "type": "int"}, {"name": "nsecs_monitored", "type": "int"}, {"name": "uint32_t *pages_reclaimed", "type": "?"}]}
+{"kind": "syscall", "number": 297, "name": "psynch_rw_longrdlock", "ret": "uint32_t", "nargs": 5, "args": [{"name": "rwlock", "type": "user_addr_t"}, {"name": "lgenval", "type": "uint32_t"}, {"name": "ugenval", "type": "uint32_t"}, {"name": "rw_wc", "type": "uint32_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 298, "name": "psynch_rw_yieldwrlock", "ret": "uint32_t", "nargs": 5, "args": [{"name": "rwlock", "type": "user_addr_t"}, {"name": "lgenval", "type": "uint32_t"}, {"name": "ugenval", "type": "uint32_t"}, {"name": "rw_wc", "type": "uint32_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 299, "name": "psynch_rw_downgrade", "ret": "int", "nargs": 5, "args": [{"name": "rwlock", "type": "user_addr_t"}, {"name": "lgenval", "type": "uint32_t"}, {"name": "ugenval", "type": "uint32_t"}, {"name": "rw_wc", "type": "uint32_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 300, "name": "psynch_rw_upgrade", "ret": "uint32_t", "nargs": 5, "args": [{"name": "rwlock", "type": "user_addr_t"}, {"name": "lgenval", "type": "uint32_t"}, {"name": "ugenval", "type": "uint32_t"}, {"name": "rw_wc", "type": "uint32_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 301, "name": "psynch_mutexwait", "ret": "uint32_t", "nargs": 5, "args": [{"name": "mutex", "type": "user_addr_t"}, {"name": "mgen", "type": "uint32_t"}, {"name": "ugen", "type": "uint32_t"}, {"name": "tid", "type": "uint64_t"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 302, "name": "psynch_mutexdrop", "ret": "uint32_t", "nargs": 5, "args": [{"name": "mutex", "type": "user_addr_t"}, {"name": "mgen", "type": "uint32_t"}, {"name": "ugen", "type": "uint32_t"}, {"name": "tid", "type": "uint64_t"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 303, "name": "psynch_cvbroad", "ret": "uint32_t", "nargs": 7, "args": [{"name": "cv", "type": "user_addr_t"}, {"name": "cvlsgen", "type": "uint64_t"}, {"name": "cvudgen", "type": "uint64_t"}, {"name": "flags", "type": "uint32_t"}, {"name": "mutex", "type": "user_addr_t"}, {"name": "mugen", "type": "uint64_t"}, {"name": "tid", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 304, "name": "psynch_cvsignal", "ret": "uint32_t", "nargs": 8, "args": [{"name": "cv", "type": "user_addr_t"}, {"name": "cvlsgen", "type": "uint64_t"}, {"name": "cvugen", "type": "uint32_t"}, {"name": "thread_port", "type": "int"}, {"name": "mutex", "type": "user_addr_t"}, {"name": "mugen", "type": "uint64_t"}, {"name": "tid", "type": "uint64_t"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 305, "name": "psynch_cvwait", "ret": "uint32_t", "nargs": 8, "args": [{"name": "cv", "type": "user_addr_t"}, {"name": "cvlsgen", "type": "uint64_t"}, {"name": "cvugen", "type": "uint32_t"}, {"name": "mutex", "type": "user_addr_t"}, {"name": "mugen", "type": "uint64_t"}, {"name": "flags", "type": "uint32_t"}, {"name": "sec", "type": "int64_t"}, {"name": "nsec", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 306, "name": "psynch_rw_rdlock", "ret": "uint32_t", "nargs": 5, "args": [{"name": "rwlock", "type": "user_addr_t"}, {"name": "lgenval", "type": "uint32_t"}, {"name": "ugenval", "type": "uint32_t"}, {"name": "rw_wc", "type": "uint32_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 307, "name": "psynch_rw_wrlock", "ret": "uint32_t", "nargs": 5, "args": [{"name": "rwlock", "type": "user_addr_t"}, {"name": "lgenval", "type": "uint32_t"}, {"name": "ugenval", "type": "uint32_t"}, {"name": "rw_wc", "type": "uint32_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 308, "name": "psynch_rw_unlock", "ret": "uint32_t", "nargs": 5, "args": [{"name": "rwlock", "type": "user_addr_t"}, {"name": "lgenval", "type": "uint32_t"}, {"name": "ugenval", "type": "uint32_t"}, {"name": "rw_wc", "type": "uint32_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 309, "name": "psynch_rw_unlock2", "ret": "uint32_t", "nargs": 5, "args": [{"name": "rwlock", "type": "user_addr_t"}, {"name": "lgenval", "type": "uint32_t"}, {"name": "ugenval", "type": "uint32_t"}, {"name": "rw_wc", "type": "uint32_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 310, "name": "getsid", "ret": "int", "nargs": 1, "args": [{"name": "pid", "type": "pid_t"}]}
+{"kind": "syscall", "number": 311, "name": "sys_settid_with_pid", "ret": "int", "nargs": 2, "args": [{"name": "pid", "type": "pid_t"}, {"name": "assume", "type": "int"}]}
+{"kind": "syscall", "number": 312, "name": "psynch_cvclrprepost", "ret": "int", "nargs": 7, "args": [{"name": "cv", "type": "user_addr_t"}, {"name": "cvgen", "type": "uint32_t"}, {"name": "cvugen", "type": "uint32_t"}, {"name": "cvsgen", "type": "uint32_t"}, {"name": "prepocnt", "type": "uint32_t"}, {"name": "preposeq", "type": "uint32_t"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 313, "name": "aio_fsync", "ret": "int", "nargs": 2, "args": [{"name": "op", "type": "int"}, {"name": "aiocbp", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 314, "name": "aio_return", "ret": "user_ssize_t", "nargs": 1, "args": [{"name": "aiocbp", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 315, "name": "aio_suspend", "ret": "int", "nargs": 3, "args": [{"name": "aiocblist", "type": "user_addr_t"}, {"name": "nent", "type": "int"}, {"name": "timeoutp", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 316, "name": "aio_cancel", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "aiocbp", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 317, "name": "aio_error", "ret": "int", "nargs": 1, "args": [{"name": "aiocbp", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 318, "name": "aio_read", "ret": "int", "nargs": 1, "args": [{"name": "aiocbp", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 319, "name": "aio_write", "ret": "int", "nargs": 1, "args": [{"name": "aiocbp", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 320, "name": "lio_listio", "ret": "int", "nargs": 4, "args": [{"name": "mode", "type": "int"}, {"name": "aiocblist", "type": "user_addr_t"}, {"name": "nent", "type": "int"}, {"name": "sigp", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 321, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 322, "name": "iopolicysys", "ret": "int", "nargs": 2, "args": [{"name": "cmd", "type": "int"}, {"name": "void *arg", "type": "?"}]}
+{"kind": "syscall", "number": 323, "name": "process_policy", "ret": "int", "nargs": 7, "args": [{"name": "scope", "type": "int"}, {"name": "action", "type": "int"}, {"name": "policy", "type": "int"}, {"name": "policy_subtype", "type": "int"}, {"name": "attrp", "type": "user_addr_t"}, {"name": "target_pid", "type": "pid_t"}, {"name": "target_threadid", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 324, "name": "mlockall", "ret": "int", "nargs": 1, "args": [{"name": "how", "type": "int"}]}
+{"kind": "syscall", "number": 325, "name": "munlockall", "ret": "int", "nargs": 1, "args": [{"name": "how", "type": "int"}]}
+{"kind": "syscall", "number": 326, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 327, "name": "issetugid", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 328, "name": "__pthread_kill", "ret": "int", "nargs": 2, "args": [{"name": "thread_port", "type": "int"}, {"name": "sig", "type": "int"}]}
+{"kind": "syscall", "number": 329, "name": "__pthread_sigmask", "ret": "int", "nargs": 3, "args": [{"name": "how", "type": "int"}, {"name": "set", "type": "user_addr_t"}, {"name": "oset", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 330, "name": "__sigwait", "ret": "int", "nargs": 2, "args": [{"name": "set", "type": "user_addr_t"}, {"name": "sig", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 331, "name": "__disable_threadsignal", "ret": "int", "nargs": 1, "args": [{"name": "value", "type": "int"}]}
+{"kind": "syscall", "number": 332, "name": "__pthread_markcancel", "ret": "int", "nargs": 1, "args": [{"name": "thread_port", "type": "int"}]}
+{"kind": "syscall", "number": 333, "name": "__pthread_canceled", "ret": "int", "nargs": 1, "args": [{"name": "action", "type": "int"}]}
+{"kind": "syscall", "number": 334, "name": "__semwait_signal", "ret": "int", "nargs": 6, "args": [{"name": "cond_sem", "type": "int"}, {"name": "mutex_sem", "type": "int"}, {"name": "timeout", "type": "int"}, {"name": "relative", "type": "int"}, {"name": "tv_sec", "type": "int64_t"}, {"name": "tv_nsec", "type": "int32_t"}]}
+{"kind": "syscall", "number": 335, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 336, "name": "proc_info", "ret": "int", "nargs": 6, "args": [{"name": "callnum", "type": "int32_t"}, {"name": "pid", "type": "int32_t"}, {"name": "flavor", "type": "uint32_t"}, {"name": "arg", "type": "uint64_t"}, {"name": "buffer", "type": "user_addr_t"}, {"name": "buffersize", "type": "int32_t"}]}
+{"kind": "syscall", "number": 337, "name": "sendfile", "ret": "int", "nargs": 6, "args": [{"name": "fd", "type": "int"}, {"name": "s", "type": "int"}, {"name": "offset", "type": "off_t"}, {"name": "off_t *nbytes", "type": "?"}, {"name": "struct sf_hdtr *hdtr", "type": "?"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 338, "name": "stat64", "ret": "int", "nargs": 2, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "ub", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 339, "name": "sys_fstat64", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "ub", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 340, "name": "lstat64", "ret": "int", "nargs": 2, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "ub", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 341, "name": "stat64_extended", "ret": "int", "nargs": 4, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "ub", "type": "user_addr_t"}, {"name": "xsecurity", "type": "user_addr_t"}, {"name": "xsecurity_size", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 342, "name": "lstat64_extended", "ret": "int", "nargs": 4, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "ub", "type": "user_addr_t"}, {"name": "xsecurity", "type": "user_addr_t"}, {"name": "xsecurity_size", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 343, "name": "sys_fstat64_extended", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "ub", "type": "user_addr_t"}, {"name": "xsecurity", "type": "user_addr_t"}, {"name": "xsecurity_size", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 344, "name": "getdirentries64", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "void *buf", "type": "?"}, {"name": "bufsize", "type": "user_size_t"}, {"name": "off_t *position", "type": "?"}]}
+{"kind": "syscall", "number": 345, "name": "statfs64", "ret": "int", "nargs": 2, "args": [{"name": "char *path", "type": "?"}, {"name": "struct statfs64 *buf", "type": "?"}]}
+{"kind": "syscall", "number": 346, "name": "fstatfs64", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "struct statfs64 *buf", "type": "?"}]}
+{"kind": "syscall", "number": 347, "name": "getfsstat64", "ret": "int", "nargs": 3, "args": [{"name": "buf", "type": "user_addr_t"}, {"name": "bufsize", "type": "int"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 348, "name": "__pthread_chdir", "ret": "int", "nargs": 1, "args": [{"name": "path", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 349, "name": "__pthread_fchdir", "ret": "int", "nargs": 1, "args": [{"name": "fd", "type": "int"}]}
+{"kind": "syscall", "number": 350, "name": "audit", "ret": "int", "nargs": 2, "args": [{"name": "void *record", "type": "?"}, {"name": "length", "type": "int"}]}
+{"kind": "syscall", "number": 351, "name": "auditon", "ret": "int", "nargs": 3, "args": [{"name": "cmd", "type": "int"}, {"name": "void *data", "type": "?"}, {"name": "length", "type": "int"}]}
+{"kind": "syscall", "number": 352, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 353, "name": "getauid", "ret": "int", "nargs": 1, "args": [{"name": "au_id_t *auid", "type": "?"}]}
+{"kind": "syscall", "number": 354, "name": "setauid", "ret": "int", "nargs": 1, "args": [{"name": "au_id_t *auid", "type": "?"}]}
+{"kind": "syscall", "number": 355, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 356, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 357, "name": "getaudit_addr", "ret": "int", "nargs": 2, "args": [{"name": "struct auditinfo_addr *auditinfo_addr", "type": "?"}, {"name": "length", "type": "int"}]}
+{"kind": "syscall", "number": 358, "name": "setaudit_addr", "ret": "int", "nargs": 2, "args": [{"name": "struct auditinfo_addr *auditinfo_addr", "type": "?"}, {"name": "length", "type": "int"}]}
+{"kind": "syscall", "number": 359, "name": "auditctl", "ret": "int", "nargs": 1, "args": [{"name": "char *path", "type": "?"}]}
+{"kind": "syscall", "number": 360, "name": "bsdthread_create", "ret": "user_addr_t", "nargs": 5, "args": [{"name": "func", "type": "user_addr_t"}, {"name": "func_arg", "type": "user_addr_t"}, {"name": "stack", "type": "user_addr_t"}, {"name": "pthread", "type": "user_addr_t"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 361, "name": "bsdthread_terminate", "ret": "int", "nargs": 4, "args": [{"name": "stackaddr", "type": "user_addr_t"}, {"name": "freesize", "type": "size_t"}, {"name": "port", "type": "uint32_t"}, {"name": "sema_or_ulock", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 362, "name": "kqueue", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 363, "name": "kevent", "ret": "int", "nargs": 6, "args": [{"name": "fd", "type": "int"}, {"name": "const struct kevent *changelist", "type": "?"}, {"name": "nchanges", "type": "int"}, {"name": "struct kevent *eventlist", "type": "?"}, {"name": "nevents", "type": "int"}, {"name": "const struct timespec *timeout", "type": "?"}]}
+{"kind": "syscall", "number": 364, "name": "lchown", "ret": "int", "nargs": 3, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "owner", "type": "uid_t"}, {"name": "group", "type": "gid_t"}]}
+{"kind": "syscall", "number": 365, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 366, "name": "bsdthread_register", "ret": "int", "nargs": 7, "args": [{"name": "threadstart", "type": "user_addr_t"}, {"name": "wqthread", "type": "user_addr_t"}, {"name": "flags", "type": "uint32_t"}, {"name": "stack_addr_hint", "type": "user_addr_t"}, {"name": "targetconc_ptr", "type": "user_addr_t"}, {"name": "dispatchqueue_offset", "type": "uint32_t"}, {"name": "tsd_offset", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 367, "name": "workq_open", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 368, "name": "workq_kernreturn", "ret": "int", "nargs": 4, "args": [{"name": "options", "type": "int"}, {"name": "item", "type": "user_addr_t"}, {"name": "affinity", "type": "int"}, {"name": "prio", "type": "int"}]}
+{"kind": "syscall", "number": 369, "name": "kevent64", "ret": "int", "nargs": 7, "args": [{"name": "fd", "type": "int"}, {"name": "const struct kevent64_s *changelist", "type": "?"}, {"name": "nchanges", "type": "int"}, {"name": "struct kevent64_s *eventlist", "type": "?"}, {"name": "nevents", "type": "int"}, {"name": "flags", "type": "unsigned int"}, {"name": "const struct timespec *timeout", "type": "?"}]}
+{"kind": "syscall", "number": 370, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 371, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 372, "name": "thread_selfid", "ret": "uint64_t", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 373, "name": "ledger", "ret": "int", "nargs": 4, "args": [{"name": "cmd", "type": "int"}, {"name": "arg1", "type": "caddr_t"}, {"name": "arg2", "type": "caddr_t"}, {"name": "arg3", "type": "caddr_t"}]}
+{"kind": "syscall", "number": 374, "name": "kevent_qos", "ret": "int", "nargs": 8, "args": [{"name": "fd", "type": "int"}, {"name": "const struct kevent_qos_s *changelist", "type": "?"}, {"name": "nchanges", "type": "int"}, {"name": "struct kevent_qos_s *eventlist", "type": "?"}, {"name": "nevents", "type": "int"}, {"name": "void *data_out", "type": "?"}, {"name": "size_t *data_available", "type": "?"}, {"name": "flags", "type": "unsigned int"}]}
+{"kind": "syscall", "number": 375, "name": "kevent_id", "ret": "int", "nargs": 8, "args": [{"name": "id", "type": "uint64_t"}, {"name": "const struct kevent_qos_s *changelist", "type": "?"}, {"name": "nchanges", "type": "int"}, {"name": "struct kevent_qos_s *eventlist", "type": "?"}, {"name": "nevents", "type": "int"}, {"name": "void *data_out", "type": "?"}, {"name": "size_t *data_available", "type": "?"}, {"name": "flags", "type": "unsigned int"}]}
+{"kind": "syscall", "number": 376, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 377, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 378, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 379, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 380, "name": "__mac_execve", "ret": "int", "nargs": 4, "args": [{"name": "char *fname", "type": "?"}, {"name": "char **argp", "type": "?"}, {"name": "char **envp", "type": "?"}, {"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 381, "name": "__mac_syscall", "ret": "int", "nargs": 3, "args": [{"name": "char *policy", "type": "?"}, {"name": "call", "type": "int"}, {"name": "arg", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 382, "name": "__mac_get_file", "ret": "int", "nargs": 2, "args": [{"name": "char *path_p", "type": "?"}, {"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 383, "name": "__mac_set_file", "ret": "int", "nargs": 2, "args": [{"name": "char *path_p", "type": "?"}, {"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 384, "name": "__mac_get_link", "ret": "int", "nargs": 2, "args": [{"name": "char *path_p", "type": "?"}, {"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 385, "name": "__mac_set_link", "ret": "int", "nargs": 2, "args": [{"name": "char *path_p", "type": "?"}, {"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 386, "name": "__mac_get_proc", "ret": "int", "nargs": 1, "args": [{"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 387, "name": "__mac_set_proc", "ret": "int", "nargs": 1, "args": [{"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 388, "name": "__mac_get_fd", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 389, "name": "__mac_set_fd", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 390, "name": "__mac_get_pid", "ret": "int", "nargs": 2, "args": [{"name": "pid", "type": "pid_t"}, {"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 391, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 392, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 393, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 394, "name": "pselect", "ret": "int", "nargs": 6, "args": [{"name": "nd", "type": "int"}, {"name": "u_int32_t *in", "type": "?"}, {"name": "u_int32_t *ou", "type": "?"}, {"name": "u_int32_t *ex", "type": "?"}, {"name": "const struct timespec *ts", "type": "?"}, {"name": "const struct sigset_t *mask", "type": "?"}]}
+{"kind": "syscall", "number": 395, "name": "pselect_nocancel", "ret": "int", "nargs": 6, "args": [{"name": "nd", "type": "int"}, {"name": "u_int32_t *in", "type": "?"}, {"name": "u_int32_t *ou", "type": "?"}, {"name": "u_int32_t *ex", "type": "?"}, {"name": "const struct timespec *ts", "type": "?"}, {"name": "const struct sigset_t *mask", "type": "?"}]}
+{"kind": "syscall", "number": 396, "name": "read_nocancel", "ret": "user_ssize_t", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "cbuf", "type": "user_addr_t"}, {"name": "nbyte", "type": "user_size_t"}]}
+{"kind": "syscall", "number": 397, "name": "write_nocancel", "ret": "user_ssize_t", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "cbuf", "type": "user_addr_t"}, {"name": "nbyte", "type": "user_size_t"}]}
+{"kind": "syscall", "number": 398, "name": "open_nocancel", "ret": "int", "nargs": 3, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "flags", "type": "int"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 399, "name": "sys_close_nocancel", "ret": "int", "nargs": 1, "args": [{"name": "fd", "type": "int"}]}
+{"kind": "syscall", "number": 400, "name": "wait4_nocancel", "ret": "int", "nargs": 4, "args": [{"name": "pid", "type": "int"}, {"name": "status", "type": "user_addr_t"}, {"name": "options", "type": "int"}, {"name": "rusage", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 401, "name": "recvmsg_nocancel", "ret": "int", "nargs": 3, "args": [{"name": "s", "type": "int"}, {"name": "struct msghdr *msg", "type": "?"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 402, "name": "sendmsg_nocancel", "ret": "int", "nargs": 3, "args": [{"name": "s", "type": "int"}, {"name": "msg", "type": "caddr_t"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 403, "name": "recvfrom_nocancel", "ret": "int", "nargs": 6, "args": [{"name": "s", "type": "int"}, {"name": "void *buf", "type": "?"}, {"name": "len", "type": "size_t"}, {"name": "flags", "type": "int"}, {"name": "struct sockaddr *from", "type": "?"}, {"name": "int *fromlenaddr", "type": "?"}]}
+{"kind": "syscall", "number": 404, "name": "accept_nocancel", "ret": "int", "nargs": 3, "args": [{"name": "s", "type": "int"}, {"name": "name", "type": "caddr_t"}, {"name": "socklen_t\t*anamelen", "type": "?"}]}
+{"kind": "syscall", "number": 405, "name": "msync_nocancel", "ret": "int", "nargs": 3, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 406, "name": "sys_fcntl_nocancel", "ret": "int", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "cmd", "type": "int"}, {"name": "arg", "type": "long"}]}
+{"kind": "syscall", "number": 407, "name": "select_nocancel", "ret": "int", "nargs": 5, "args": [{"name": "nd", "type": "int"}, {"name": "u_int32_t *in", "type": "?"}, {"name": "u_int32_t *ou", "type": "?"}, {"name": "u_int32_t *ex", "type": "?"}, {"name": "struct timeval *tv", "type": "?"}]}
+{"kind": "syscall", "number": 408, "name": "fsync_nocancel", "ret": "int", "nargs": 1, "args": [{"name": "fd", "type": "int"}]}
+{"kind": "syscall", "number": 409, "name": "connect_nocancel", "ret": "int", "nargs": 3, "args": [{"name": "s", "type": "int"}, {"name": "name", "type": "caddr_t"}, {"name": "namelen", "type": "socklen_t"}]}
+{"kind": "syscall", "number": 410, "name": "sigsuspend_nocancel", "ret": "int", "nargs": 1, "args": [{"name": "mask", "type": "sigset_t"}]}
+{"kind": "syscall", "number": 411, "name": "readv_nocancel", "ret": "user_ssize_t", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "struct iovec *iovp", "type": "?"}, {"name": "iovcnt", "type": "u_int"}]}
+{"kind": "syscall", "number": 412, "name": "writev_nocancel", "ret": "user_ssize_t", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "struct iovec *iovp", "type": "?"}, {"name": "iovcnt", "type": "u_int"}]}
+{"kind": "syscall", "number": 413, "name": "sendto_nocancel", "ret": "int", "nargs": 6, "args": [{"name": "s", "type": "int"}, {"name": "buf", "type": "caddr_t"}, {"name": "len", "type": "size_t"}, {"name": "flags", "type": "int"}, {"name": "to", "type": "caddr_t"}, {"name": "tolen", "type": "socklen_t"}]}
+{"kind": "syscall", "number": 414, "name": "pread_nocancel", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "buf", "type": "user_addr_t"}, {"name": "nbyte", "type": "user_size_t"}, {"name": "offset", "type": "off_t"}]}
+{"kind": "syscall", "number": 415, "name": "pwrite_nocancel", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "buf", "type": "user_addr_t"}, {"name": "nbyte", "type": "user_size_t"}, {"name": "offset", "type": "off_t"}]}
+{"kind": "syscall", "number": 416, "name": "waitid_nocancel", "ret": "int", "nargs": 4, "args": [{"name": "idtype", "type": "idtype_t"}, {"name": "id", "type": "id_t"}, {"name": "siginfo_t *infop", "type": "?"}, {"name": "options", "type": "int"}]}
+{"kind": "syscall", "number": 417, "name": "poll_nocancel", "ret": "int", "nargs": 3, "args": [{"name": "struct pollfd *fds", "type": "?"}, {"name": "nfds", "type": "u_int"}, {"name": "timeout", "type": "int"}]}
+{"kind": "syscall", "number": 418, "name": "msgsnd_nocancel", "ret": "int", "nargs": 4, "args": [{"name": "msqid", "type": "int"}, {"name": "void *msgp", "type": "?"}, {"name": "msgsz", "type": "size_t"}, {"name": "msgflg", "type": "int"}]}
+{"kind": "syscall", "number": 419, "name": "msgrcv_nocancel", "ret": "user_ssize_t", "nargs": 5, "args": [{"name": "msqid", "type": "int"}, {"name": "void *msgp", "type": "?"}, {"name": "msgsz", "type": "size_t"}, {"name": "msgtyp", "type": "long"}, {"name": "msgflg", "type": "int"}]}
+{"kind": "syscall", "number": 420, "name": "sem_wait_nocancel", "ret": "int", "nargs": 1, "args": [{"name": "sem_t *sem", "type": "?"}]}
+{"kind": "syscall", "number": 421, "name": "aio_suspend_nocancel", "ret": "int", "nargs": 3, "args": [{"name": "aiocblist", "type": "user_addr_t"}, {"name": "nent", "type": "int"}, {"name": "timeoutp", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 422, "name": "__sigwait_nocancel", "ret": "int", "nargs": 2, "args": [{"name": "set", "type": "user_addr_t"}, {"name": "sig", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 423, "name": "__semwait_signal_nocancel", "ret": "int", "nargs": 6, "args": [{"name": "cond_sem", "type": "int"}, {"name": "mutex_sem", "type": "int"}, {"name": "timeout", "type": "int"}, {"name": "relative", "type": "int"}, {"name": "tv_sec", "type": "int64_t"}, {"name": "tv_nsec", "type": "int32_t"}]}
+{"kind": "syscall", "number": 424, "name": "__mac_mount", "ret": "int", "nargs": 5, "args": [{"name": "char *type", "type": "?"}, {"name": "char *path", "type": "?"}, {"name": "flags", "type": "int"}, {"name": "data", "type": "caddr_t"}, {"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 425, "name": "__mac_get_mount", "ret": "int", "nargs": 2, "args": [{"name": "char *path", "type": "?"}, {"name": "struct mac *mac_p", "type": "?"}]}
+{"kind": "syscall", "number": 426, "name": "__mac_getfsstat", "ret": "int", "nargs": 5, "args": [{"name": "buf", "type": "user_addr_t"}, {"name": "bufsize", "type": "int"}, {"name": "mac", "type": "user_addr_t"}, {"name": "macsize", "type": "int"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 427, "name": "fsgetpath", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "buf", "type": "user_addr_t"}, {"name": "bufsize", "type": "size_t"}, {"name": "fsid", "type": "user_addr_t"}, {"name": "SPI", "type": "uint64_t objid); } { private fsgetpath (File Manager"}]}
+{"kind": "syscall", "number": 428, "name": "audit_session_self", "ret": "mach_port_name_t", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 429, "name": "audit_session_join", "ret": "int", "nargs": 1, "args": [{"name": "port", "type": "mach_port_name_t"}]}
+{"kind": "syscall", "number": 430, "name": "sys_fileport_makeport", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "portnamep", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 431, "name": "sys_fileport_makefd", "ret": "int", "nargs": 1, "args": [{"name": "port", "type": "mach_port_name_t"}]}
+{"kind": "syscall", "number": 432, "name": "audit_session_port", "ret": "int", "nargs": 2, "args": [{"name": "asid", "type": "au_asid_t"}, {"name": "portnamep", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 433, "name": "pid_suspend", "ret": "int", "nargs": 1, "args": [{"name": "pid", "type": "int"}]}
+{"kind": "syscall", "number": 434, "name": "pid_resume", "ret": "int", "nargs": 1, "args": [{"name": "pid", "type": "int"}]}
+{"kind": "syscall", "number": 435, "name": "pid_hibernate", "ret": "int", "nargs": 1, "args": [{"name": "pid", "type": "int"}]}
+{"kind": "syscall", "number": 436, "name": "pid_shutdown_sockets", "ret": "int", "nargs": 2, "args": [{"name": "pid", "type": "int"}, {"name": "level", "type": "int"}]}
+{"kind": "syscall", "number": 437, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 438, "name": "nosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 439, "name": "kas_info", "ret": "int", "nargs": 3, "args": [{"name": "selector", "type": "int"}, {"name": "void *value", "type": "?"}, {"name": "size_t *size", "type": "?"}]}
+{"kind": "syscall", "number": 440, "name": "memorystatus_control", "ret": "int", "nargs": 5, "args": [{"name": "command", "type": "uint32_t"}, {"name": "pid", "type": "int32_t"}, {"name": "flags", "type": "uint32_t"}, {"name": "buffer", "type": "user_addr_t"}, {"name": "buffersize", "type": "size_t"}]}
+{"kind": "syscall", "number": 441, "name": "guarded_open_np", "ret": "int", "nargs": 5, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "const guardid_t *guard", "type": "?"}, {"name": "guardflags", "type": "u_int"}, {"name": "flags", "type": "int"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 442, "name": "guarded_close_np", "ret": "int", "nargs": 2, "args": [{"name": "fd", "type": "int"}, {"name": "const guardid_t *guard", "type": "?"}]}
+{"kind": "syscall", "number": 443, "name": "guarded_kqueue_np", "ret": "int", "nargs": 2, "args": [{"name": "const guardid_t *guard", "type": "?"}, {"name": "guardflags", "type": "u_int"}]}
+{"kind": "syscall", "number": 444, "name": "change_fdguard_np", "ret": "int", "nargs": 6, "args": [{"name": "fd", "type": "int"}, {"name": "const guardid_t *guard", "type": "?"}, {"name": "guardflags", "type": "u_int"}, {"name": "const guardid_t *nguard", "type": "?"}, {"name": "nguardflags", "type": "u_int"}, {"name": "int *fdflagsp", "type": "?"}]}
+{"kind": "syscall", "number": 445, "name": "usrctl", "ret": "int", "nargs": 1, "args": [{"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 446, "name": "proc_rlimit_control", "ret": "int", "nargs": 3, "args": [{"name": "pid", "type": "pid_t"}, {"name": "flavor", "type": "int"}, {"name": "void *arg", "type": "?"}]}
+{"kind": "syscall", "number": 447, "name": "connectx", "ret": "int", "nargs": 8, "args": [{"name": "socket", "type": "int"}, {"name": "const sa_endpoints_t *endpoints", "type": "?"}, {"name": "associd", "type": "sae_associd_t"}, {"name": "flags", "type": "unsigned int"}, {"name": "const struct iovec *iov", "type": "?"}, {"name": "iovcnt", "type": "unsigned int"}, {"name": "size_t *len", "type": "?"}, {"name": "sae_connid_t *connid", "type": "?"}]}
+{"kind": "syscall", "number": 448, "name": "disconnectx", "ret": "int", "nargs": 3, "args": [{"name": "s", "type": "int"}, {"name": "aid", "type": "sae_associd_t"}, {"name": "cid", "type": "sae_connid_t"}]}
+{"kind": "syscall", "number": 449, "name": "peeloff", "ret": "int", "nargs": 2, "args": [{"name": "s", "type": "int"}, {"name": "aid", "type": "sae_associd_t"}]}
+{"kind": "syscall", "number": 450, "name": "socket_delegate", "ret": "int", "nargs": 4, "args": [{"name": "domain", "type": "int"}, {"name": "type", "type": "int"}, {"name": "protocol", "type": "int"}, {"name": "epid", "type": "pid_t"}]}
+{"kind": "syscall", "number": 451, "name": "telemetry", "ret": "int", "nargs": 6, "args": [{"name": "cmd", "type": "uint64_t"}, {"name": "deadline", "type": "uint64_t"}, {"name": "interval", "type": "uint64_t"}, {"name": "leeway", "type": "uint64_t"}, {"name": "arg4", "type": "uint64_t"}, {"name": "arg5", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 452, "name": "proc_uuid_policy", "ret": "int", "nargs": 4, "args": [{"name": "operation", "type": "uint32_t"}, {"name": "uuid", "type": "uuid_t"}, {"name": "uuidlen", "type": "size_t"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 453, "name": "memorystatus_get_level", "ret": "int", "nargs": 1, "args": [{"name": "level", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 454, "name": "system_override", "ret": "int", "nargs": 2, "args": [{"name": "timeout", "type": "uint64_t"}, {"name": "flags", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 455, "name": "vfs_purge", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 456, "name": "sfi_ctl", "ret": "int", "nargs": 4, "args": [{"name": "operation", "type": "uint32_t"}, {"name": "sfi_class", "type": "uint32_t"}, {"name": "time", "type": "uint64_t"}, {"name": "uint64_t *out_time", "type": "?"}]}
+{"kind": "syscall", "number": 457, "name": "sfi_pidctl", "ret": "int", "nargs": 4, "args": [{"name": "operation", "type": "uint32_t"}, {"name": "pid", "type": "pid_t"}, {"name": "sfi_flags", "type": "uint32_t"}, {"name": "uint32_t *out_sfi_flags", "type": "?"}]}
+{"kind": "syscall", "number": 458, "name": "coalition", "ret": "int", "nargs": 3, "args": [{"name": "operation", "type": "uint32_t"}, {"name": "uint64_t *cid", "type": "?"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 459, "name": "coalition_info", "ret": "int", "nargs": 4, "args": [{"name": "flavor", "type": "uint32_t"}, {"name": "uint64_t *cid", "type": "?"}, {"name": "void *buffer", "type": "?"}, {"name": "size_t *bufsize", "type": "?"}]}
+{"kind": "syscall", "number": 460, "name": "necp_match_policy", "ret": "int", "nargs": 3, "args": [{"name": "uint8_t *parameters", "type": "?"}, {"name": "parameters_size", "type": "size_t"}, {"name": "struct necp_aggregate_result *returned_result", "type": "?"}]}
+{"kind": "syscall", "number": 461, "name": "getattrlistbulk", "ret": "int", "nargs": 5, "args": [{"name": "dirfd", "type": "int"}, {"name": "struct attrlist *alist", "type": "?"}, {"name": "void *attributeBuffer", "type": "?"}, {"name": "bufferSize", "type": "size_t"}, {"name": "options", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 462, "name": "clonefileat", "ret": "int", "nargs": 5, "args": [{"name": "src_dirfd", "type": "int"}, {"name": "src", "type": "user_addr_t"}, {"name": "dst_dirfd", "type": "int"}, {"name": "dst", "type": "user_addr_t"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 463, "name": "openat", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "flags", "type": "int"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 464, "name": "openat_nocancel", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "flags", "type": "int"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 465, "name": "renameat", "ret": "int", "nargs": 4, "args": [{"name": "fromfd", "type": "int"}, {"name": "char *from", "type": "?"}, {"name": "tofd", "type": "int"}, {"name": "char *to", "type": "?"}]}
+{"kind": "syscall", "number": 466, "name": "faccessat", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "amode", "type": "int"}, {"name": "flag", "type": "int"}]}
+{"kind": "syscall", "number": 467, "name": "fchmodat", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "mode", "type": "int"}, {"name": "flag", "type": "int"}]}
+{"kind": "syscall", "number": 468, "name": "fchownat", "ret": "int", "nargs": 5, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "uid", "type": "uid_t"}, {"name": "gid", "type": "gid_t"}, {"name": "flag", "type": "int"}]}
+{"kind": "syscall", "number": 469, "name": "fstatat", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "ub", "type": "user_addr_t"}, {"name": "flag", "type": "int"}]}
+{"kind": "syscall", "number": 470, "name": "fstatat64", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "ub", "type": "user_addr_t"}, {"name": "flag", "type": "int"}]}
+{"kind": "syscall", "number": 471, "name": "linkat", "ret": "int", "nargs": 5, "args": [{"name": "fd1", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "fd2", "type": "int"}, {"name": "link", "type": "user_addr_t"}, {"name": "flag", "type": "int"}]}
+{"kind": "syscall", "number": 472, "name": "unlinkat", "ret": "int", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "flag", "type": "int"}]}
+{"kind": "syscall", "number": 473, "name": "readlinkat", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "buf", "type": "user_addr_t"}, {"name": "bufsize", "type": "size_t"}]}
+{"kind": "syscall", "number": 474, "name": "symlinkat", "ret": "int", "nargs": 3, "args": [{"name": "user_addr_t *path1", "type": "?"}, {"name": "fd", "type": "int"}, {"name": "path2", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 475, "name": "mkdirat", "ret": "int", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 476, "name": "getattrlistat", "ret": "int", "nargs": 6, "args": [{"name": "fd", "type": "int"}, {"name": "const char *path", "type": "?"}, {"name": "struct attrlist *alist", "type": "?"}, {"name": "void *attributeBuffer", "type": "?"}, {"name": "bufferSize", "type": "size_t"}, {"name": "options", "type": "u_long"}]}
+{"kind": "syscall", "number": 477, "name": "proc_trace_log", "ret": "int", "nargs": 2, "args": [{"name": "pid", "type": "pid_t"}, {"name": "uniqueid", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 478, "name": "bsdthread_ctl", "ret": "int", "nargs": 4, "args": [{"name": "cmd", "type": "user_addr_t"}, {"name": "arg1", "type": "user_addr_t"}, {"name": "arg2", "type": "user_addr_t"}, {"name": "arg3", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 479, "name": "openbyid_np", "ret": "int", "nargs": 3, "args": [{"name": "fsid", "type": "user_addr_t"}, {"name": "objid", "type": "user_addr_t"}, {"name": "oflags", "type": "int"}]}
+{"kind": "syscall", "number": 480, "name": "recvmsg_x", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "s", "type": "int"}, {"name": "struct msghdr_x *msgp", "type": "?"}, {"name": "cnt", "type": "u_int"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 481, "name": "sendmsg_x", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "s", "type": "int"}, {"name": "struct msghdr_x *msgp", "type": "?"}, {"name": "cnt", "type": "u_int"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 482, "name": "thread_selfusage", "ret": "uint64_t", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 483, "name": "csrctl", "ret": "int", "nargs": 3, "args": [{"name": "op", "type": "uint32_t"}, {"name": "useraddr", "type": "user_addr_t"}, {"name": "usersize", "type": "user_addr_t"}]}
+{"kind": "syscall", "number": 484, "name": "guarded_open_dprotected_np", "ret": "int", "nargs": 7, "args": [{"name": "path", "type": "user_addr_t"}, {"name": "const guardid_t *guard", "type": "?"}, {"name": "guardflags", "type": "u_int"}, {"name": "flags", "type": "int"}, {"name": "dpclass", "type": "int"}, {"name": "dpflags", "type": "int"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 485, "name": "guarded_write_np", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "const guardid_t *guard", "type": "?"}, {"name": "cbuf", "type": "user_addr_t"}, {"name": "nbyte", "type": "user_size_t"}]}
+{"kind": "syscall", "number": 486, "name": "guarded_pwrite_np", "ret": "user_ssize_t", "nargs": 5, "args": [{"name": "fd", "type": "int"}, {"name": "const guardid_t *guard", "type": "?"}, {"name": "buf", "type": "user_addr_t"}, {"name": "nbyte", "type": "user_size_t"}, {"name": "offset", "type": "off_t"}]}
+{"kind": "syscall", "number": 487, "name": "guarded_writev_np", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "const guardid_t *guard", "type": "?"}, {"name": "struct iovec *iovp", "type": "?"}, {"name": "iovcnt", "type": "int"}]}
+{"kind": "syscall", "number": 488, "name": "renameatx_np", "ret": "int", "nargs": 5, "args": [{"name": "fromfd", "type": "int"}, {"name": "char *from", "type": "?"}, {"name": "tofd", "type": "int"}, {"name": "char *to", "type": "?"}, {"name": "flags", "type": "u_int"}]}
+{"kind": "syscall", "number": 489, "name": "mremap_encrypted", "ret": "int", "nargs": 5, "args": [{"name": "addr", "type": "caddr_ut"}, {"name": "len", "type": "size_ut"}, {"name": "cryptid", "type": "uint32_t"}, {"name": "cputype", "type": "uint32_t"}, {"name": "cpusubtype", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 490, "name": "netagent_trigger", "ret": "int", "nargs": 2, "args": [{"name": "agent_uuid", "type": "uuid_t"}, {"name": "agent_uuidlen", "type": "size_t"}]}
+{"kind": "syscall", "number": 491, "name": "stack_snapshot_with_config", "ret": "int", "nargs": 3, "args": [{"name": "stackshot_config_version", "type": "int"}, {"name": "stackshot_config", "type": "user_addr_t"}, {"name": "stackshot_config_size", "type": "size_t"}]}
+{"kind": "syscall", "number": 492, "name": "microstackshot", "ret": "int", "nargs": 3, "args": [{"name": "tracebuf", "type": "user_addr_t"}, {"name": "tracebuf_size", "type": "uint32_t"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 493, "name": "grab_pgo_data", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "uuid", "type": "user_addr_t"}, {"name": "flags", "type": "int"}, {"name": "buffer", "type": "user_addr_t"}, {"name": "size", "type": "user_ssize_t"}]}
+{"kind": "syscall", "number": 494, "name": "persona", "ret": "int", "nargs": 6, "args": [{"name": "operation", "type": "uint32_t"}, {"name": "flags", "type": "uint32_t"}, {"name": "struct kpersona_info *info", "type": "?"}, {"name": "uid_t *id", "type": "?"}, {"name": "size_t *idlen", "type": "?"}, {"name": "char *path", "type": "?"}]}
+{"kind": "syscall", "number": 495, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 496, "name": "mach_eventlink_signal", "ret": "uint64_t", "nargs": 2, "args": [{"name": "eventlink_port", "type": "mach_port_name_t"}, {"name": "signal_count", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 497, "name": "mach_eventlink_wait_until", "ret": "uint64_t", "nargs": 5, "args": [{"name": "eventlink_port", "type": "mach_port_name_t"}, {"name": "wait_count", "type": "uint64_t"}, {"name": "deadline", "type": "uint64_t"}, {"name": "clock_id", "type": "uint32_t"}, {"name": "option", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 498, "name": "mach_eventlink_signal_wait_until", "ret": "uint64_t", "nargs": 6, "args": [{"name": "eventlink_port", "type": "mach_port_name_t"}, {"name": "wait_count", "type": "uint64_t"}, {"name": "signal_count", "type": "uint64_t"}, {"name": "deadline", "type": "uint64_t"}, {"name": "clock_id", "type": "uint32_t"}, {"name": "option", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 499, "name": "work_interval_ctl", "ret": "int", "nargs": 4, "args": [{"name": "operation", "type": "uint32_t"}, {"name": "work_interval_id", "type": "uint64_t"}, {"name": "void *arg", "type": "?"}, {"name": "len", "type": "size_t"}]}
+{"kind": "syscall", "number": 500, "name": "getentropy", "ret": "int", "nargs": 2, "args": [{"name": "void *buffer", "type": "?"}, {"name": "size", "type": "size_t"}]}
+{"kind": "syscall", "number": 501, "name": "necp_open", "ret": "int", "nargs": 1, "args": [{"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 502, "name": "necp_client_action", "ret": "int", "nargs": 6, "args": [{"name": "necp_fd", "type": "int"}, {"name": "action", "type": "uint32_t"}, {"name": "client_id", "type": "uuid_t"}, {"name": "client_id_len", "type": "size_t"}, {"name": "uint8_t *buffer", "type": "?"}, {"name": "buffer_size", "type": "size_t"}]}
+{"kind": "syscall", "number": 503, "name": "__nexus_open", "ret": "int", "nargs": 2, "args": [{"name": "struct nxctl_init *init", "type": "?"}, {"name": "init_len", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 504, "name": "__nexus_register", "ret": "int", "nargs": 5, "args": [{"name": "ctl", "type": "int"}, {"name": "struct nxprov_reg *reg", "type": "?"}, {"name": "reg_len", "type": "uint32_t"}, {"name": "uuid_t *prov_uuid", "type": "?"}, {"name": "prov_uuid_len", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 505, "name": "__nexus_deregister", "ret": "int", "nargs": 3, "args": [{"name": "ctl", "type": "int"}, {"name": "prov_uuid", "type": "uuid_t"}, {"name": "prov_uuid_len", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 506, "name": "__nexus_create", "ret": "int", "nargs": 5, "args": [{"name": "ctl", "type": "int"}, {"name": "prov_uuid", "type": "uuid_t"}, {"name": "prov_uuid_len", "type": "uint32_t"}, {"name": "uuid_t *nx_uuid", "type": "?"}, {"name": "nx_uuid_len", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 507, "name": "__nexus_destroy", "ret": "int", "nargs": 3, "args": [{"name": "ctl", "type": "int"}, {"name": "nx_uuid", "type": "uuid_t"}, {"name": "nx_uuid_len", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 508, "name": "__nexus_get_opt", "ret": "int", "nargs": 4, "args": [{"name": "ctl", "type": "int"}, {"name": "opt", "type": "uint32_t"}, {"name": "void *aoptval", "type": "?"}, {"name": "uint32_t *aoptlen", "type": "?"}]}
+{"kind": "syscall", "number": 509, "name": "__nexus_set_opt", "ret": "int", "nargs": 4, "args": [{"name": "ctl", "type": "int"}, {"name": "opt", "type": "uint32_t"}, {"name": "const void *aoptval", "type": "?"}, {"name": "optlen", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 510, "name": "__channel_open", "ret": "int", "nargs": 2, "args": [{"name": "struct ch_init *init", "type": "?"}, {"name": "init_len", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 511, "name": "__channel_get_info", "ret": "int", "nargs": 3, "args": [{"name": "c", "type": "int"}, {"name": "struct ch_info *cinfo", "type": "?"}, {"name": "cinfolen", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 512, "name": "__channel_sync", "ret": "int", "nargs": 3, "args": [{"name": "c", "type": "int"}, {"name": "mode", "type": "int"}, {"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 513, "name": "__channel_get_opt", "ret": "int", "nargs": 4, "args": [{"name": "c", "type": "int"}, {"name": "opt", "type": "uint32_t"}, {"name": "void *aoptval", "type": "?"}, {"name": "uint32_t *aoptlen", "type": "?"}]}
+{"kind": "syscall", "number": 514, "name": "__channel_set_opt", "ret": "int", "nargs": 4, "args": [{"name": "c", "type": "int"}, {"name": "opt", "type": "uint32_t"}, {"name": "const void *aoptval", "type": "?"}, {"name": "optlen", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 515, "name": "sys_ulock_wait", "ret": "int", "nargs": 4, "args": [{"name": "operation", "type": "uint32_t"}, {"name": "void *addr", "type": "?"}, {"name": "value", "type": "uint64_t"}, {"name": "timeout", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 516, "name": "sys_ulock_wake", "ret": "int", "nargs": 3, "args": [{"name": "operation", "type": "uint32_t"}, {"name": "void *addr", "type": "?"}, {"name": "wake_value", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 517, "name": "fclonefileat", "ret": "int", "nargs": 4, "args": [{"name": "src_fd", "type": "int"}, {"name": "dst_dirfd", "type": "int"}, {"name": "dst", "type": "user_addr_t"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 518, "name": "fs_snapshot", "ret": "int", "nargs": 6, "args": [{"name": "op", "type": "uint32_t"}, {"name": "dirfd", "type": "int"}, {"name": "name1", "type": "user_addr_t"}, {"name": "name2", "type": "user_addr_t"}, {"name": "data", "type": "user_addr_t"}, {"name": "flags", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 519, "name": "enosys", "ret": "int", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 520, "name": "terminate_with_payload", "ret": "int", "nargs": 7, "args": [{"name": "pid", "type": "int"}, {"name": "reason_namespace", "type": "uint32_t"}, {"name": "reason_code", "type": "uint64_t"}, {"name": "void *payload", "type": "?"}, {"name": "payload_size", "type": "uint32_t"}, {"name": "const char *reason_string", "type": "?"}, {"name": "reason_flags", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 521, "name": "abort_with_payload", "ret": "void", "nargs": 6, "args": [{"name": "reason_namespace", "type": "uint32_t"}, {"name": "reason_code", "type": "uint64_t"}, {"name": "void *payload", "type": "?"}, {"name": "payload_size", "type": "uint32_t"}, {"name": "const char *reason_string", "type": "?"}, {"name": "reason_flags", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 522, "name": "necp_session_open", "ret": "int", "nargs": 1, "args": [{"name": "flags", "type": "int"}]}
+{"kind": "syscall", "number": 523, "name": "necp_session_action", "ret": "int", "nargs": 6, "args": [{"name": "necp_fd", "type": "int"}, {"name": "action", "type": "uint32_t"}, {"name": "uint8_t *in_buffer", "type": "?"}, {"name": "in_buffer_length", "type": "size_t"}, {"name": "uint8_t *out_buffer", "type": "?"}, {"name": "out_buffer_length", "type": "size_t"}]}
+{"kind": "syscall", "number": 524, "name": "setattrlistat", "ret": "int", "nargs": 6, "args": [{"name": "fd", "type": "int"}, {"name": "const char *path", "type": "?"}, {"name": "struct attrlist *alist", "type": "?"}, {"name": "void *attributeBuffer", "type": "?"}, {"name": "bufferSize", "type": "size_t"}, {"name": "options", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 525, "name": "net_qos_guideline", "ret": "int", "nargs": 2, "args": [{"name": "struct net_qos_param *param", "type": "?"}, {"name": "param_len", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 526, "name": "fmount", "ret": "int", "nargs": 4, "args": [{"name": "const char *type", "type": "?"}, {"name": "fd", "type": "int"}, {"name": "flags", "type": "int"}, {"name": "void *data", "type": "?"}]}
+{"kind": "syscall", "number": 527, "name": "ntp_adjtime", "ret": "int", "nargs": 1, "args": [{"name": "struct timex *tp", "type": "?"}]}
+{"kind": "syscall", "number": 528, "name": "ntp_gettime", "ret": "int", "nargs": 1, "args": [{"name": "struct ntptimeval *ntvp", "type": "?"}]}
+{"kind": "syscall", "number": 529, "name": "os_fault_with_payload", "ret": "int", "nargs": 6, "args": [{"name": "reason_namespace", "type": "uint32_t"}, {"name": "reason_code", "type": "uint64_t"}, {"name": "void *payload", "type": "?"}, {"name": "payload_size", "type": "uint32_t"}, {"name": "const char *reason_string", "type": "?"}, {"name": "reason_flags", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 530, "name": "kqueue_workloop_ctl", "ret": "int", "nargs": 4, "args": [{"name": "cmd", "type": "user_addr_t"}, {"name": "options", "type": "uint64_t"}, {"name": "addr", "type": "user_addr_t"}, {"name": "sz", "type": "size_t"}]}
+{"kind": "syscall", "number": 531, "name": "__mach_bridge_remote_time", "ret": "uint64_t", "nargs": 1, "args": [{"name": "local_timestamp", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 532, "name": "coalition_ledger", "ret": "int", "nargs": 4, "args": [{"name": "operation", "type": "uint32_t"}, {"name": "uint64_t *cid", "type": "?"}, {"name": "void *buffer", "type": "?"}, {"name": "size_t *bufsize", "type": "?"}]}
+{"kind": "syscall", "number": 533, "name": "log_data", "ret": "int", "nargs": 4, "args": [{"name": "tag", "type": "unsigned int"}, {"name": "flags", "type": "unsigned int"}, {"name": "void *buffer", "type": "?"}, {"name": "size", "type": "unsigned int"}]}
+{"kind": "syscall", "number": 534, "name": "memorystatus_available_memory", "ret": "uint64_t", "nargs": 0, "args": []}
+{"kind": "syscall", "number": 535, "name": "objc_bp_assist_cfg_np", "ret": "int", "nargs": 2, "args": [{"name": "adr", "type": "uint64_t"}, {"name": "ctl", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 536, "name": "shared_region_map_and_slide_2_np", "ret": "int", "nargs": 4, "args": [{"name": "files_count", "type": "uint32_t"}, {"name": "const struct shared_file_np *files", "type": "?"}, {"name": "mappings_count", "type": "uint32_t"}, {"name": "const shared_file_mapping_slide_np_ut *mappings_u", "type": "?"}]}
+{"kind": "syscall", "number": 537, "name": "pivot_root", "ret": "int", "nargs": 2, "args": [{"name": "const char *new_rootfs_path_before", "type": "?"}, {"name": "const char *old_rootfs_path_after", "type": "?"}]}
+{"kind": "syscall", "number": 538, "name": "task_inspect_for_pid", "ret": "int", "nargs": 3, "args": [{"name": "target_tport", "type": "mach_port_name_t"}, {"name": "pid", "type": "int"}, {"name": "mach_port_name_t *t", "type": "?"}]}
+{"kind": "syscall", "number": 539, "name": "task_read_for_pid", "ret": "int", "nargs": 3, "args": [{"name": "target_tport", "type": "mach_port_name_t"}, {"name": "pid", "type": "int"}, {"name": "mach_port_name_t *t", "type": "?"}]}
+{"kind": "syscall", "number": 540, "name": "sys_preadv", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "struct iovec *iovp", "type": "?"}, {"name": "iovcnt", "type": "int"}, {"name": "offset", "type": "off_t"}]}
+{"kind": "syscall", "number": 541, "name": "sys_pwritev", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "struct iovec *iovp", "type": "?"}, {"name": "iovcnt", "type": "int"}, {"name": "offset", "type": "off_t"}]}
+{"kind": "syscall", "number": 542, "name": "sys_preadv_nocancel", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "struct iovec *iovp", "type": "?"}, {"name": "iovcnt", "type": "int"}, {"name": "offset", "type": "off_t"}]}
+{"kind": "syscall", "number": 543, "name": "sys_pwritev_nocancel", "ret": "user_ssize_t", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "struct iovec *iovp", "type": "?"}, {"name": "iovcnt", "type": "int"}, {"name": "offset", "type": "off_t"}]}
+{"kind": "syscall", "number": 544, "name": "sys_ulock_wait2", "ret": "int", "nargs": 5, "args": [{"name": "operation", "type": "uint32_t"}, {"name": "void *addr", "type": "?"}, {"name": "value", "type": "uint64_t"}, {"name": "timeout", "type": "uint64_t"}, {"name": "value2", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 545, "name": "proc_info_extended_id", "ret": "int", "nargs": 8, "args": [{"name": "callnum", "type": "int32_t"}, {"name": "pid", "type": "int32_t"}, {"name": "flavor", "type": "uint32_t"}, {"name": "flags", "type": "uint32_t"}, {"name": "ext_id", "type": "uint64_t"}, {"name": "arg", "type": "uint64_t"}, {"name": "buffer", "type": "user_addr_t"}, {"name": "buffersize", "type": "int32_t"}]}
+{"kind": "syscall", "number": 546, "name": "tracker_action", "ret": "int", "nargs": 3, "args": [{"name": "action", "type": "int"}, {"name": "char *buffer", "type": "?"}, {"name": "buffer_size", "type": "size_t"}]}
+{"kind": "syscall", "number": 547, "name": "debug_syscall_reject", "ret": "int", "nargs": 1, "args": [{"name": "packed_selectors", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 548, "name": "sys_debug_syscall_reject_config", "ret": "int", "nargs": 3, "args": [{"name": "packed_selectors1", "type": "uint64_t"}, {"name": "packed_selectors2", "type": "uint64_t"}, {"name": "flags", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 549, "name": "graftdmg", "ret": "int", "nargs": 4, "args": [{"name": "dmg_fd", "type": "int"}, {"name": "const char *mountdir", "type": "?"}, {"name": "graft_type", "type": "uint32_t"}, {"name": "graftdmg_args_un *gda", "type": "?"}]}
+{"kind": "syscall", "number": 550, "name": "map_with_linking_np", "ret": "int", "nargs": 4, "args": [{"name": "void *regions", "type": "?"}, {"name": "region_count", "type": "uint32_t"}, {"name": "void *link_info", "type": "?"}, {"name": "link_info_size", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 551, "name": "freadlink", "ret": "int", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "buf", "type": "user_addr_t"}, {"name": "bufsize", "type": "user_size_t"}]}
+{"kind": "syscall", "number": 552, "name": "sys_record_system_event", "ret": "int", "nargs": 4, "args": [{"name": "type", "type": "uint32_t"}, {"name": "subsystem", "type": "uint32_t"}, {"name": "const char *event", "type": "?"}, {"name": "const char *payload", "type": "?"}]}
+{"kind": "syscall", "number": 553, "name": "mkfifoat", "ret": "int", "nargs": 3, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "mode", "type": "int"}]}
+{"kind": "syscall", "number": 554, "name": "mknodat", "ret": "int", "nargs": 4, "args": [{"name": "fd", "type": "int"}, {"name": "path", "type": "user_addr_t"}, {"name": "mode", "type": "int"}, {"name": "dev", "type": "int"}]}
+{"kind": "syscall", "number": 555, "name": "ungraftdmg", "ret": "int", "nargs": 2, "args": [{"name": "const char *mountdir", "type": "?"}, {"name": "flags", "type": "uint64_t"}]}
+{"kind": "syscall", "number": 556, "name": "sys_coalition_policy_set", "ret": "int", "nargs": 3, "args": [{"name": "cid", "type": "uint64_t"}, {"name": "flavor", "type": "uint32_t"}, {"name": "value", "type": "uint32_t"}]}
+{"kind": "syscall", "number": 557, "name": "sys_coalition_policy_get", "ret": "int", "nargs": 2, "args": [{"name": "cid", "type": "uint64_t"}, {"name": "flavor", "type": "uint32_t"}]}
+{"kind": "errno_table", "range": "1..107 (ELAST=107)", "count": 107, "values": {"EPERM": 1, "ENOENT": 2, "ESRCH": 3, "EINTR": 4, "EIO": 5, "ENXIO": 6, "E2BIG": 7, "ENOEXEC": 8, "EBADF": 9, "ECHILD": 10, "EDEADLK": 11, "ENOMEM": 12, "EACCES": 13, "EFAULT": 14, "ENOTBLK": 15, "EBUSY": 16, "EEXIST": 17, "EXDEV": 18, "ENODEV": 19, "ENOTDIR": 20, "EISDIR": 21, "EINVAL": 22, "ENFILE": 23, "EMFILE": 24, "ENOTTY": 25, "ETXTBSY": 26, "EFBIG": 27, "ENOSPC": 28, "ESPIPE": 29, "EROFS": 30, "EMLINK": 31, "EPIPE": 32, "EDOM": 33, "ERANGE": 34, "EAGAIN": 35, "EINPROGRESS": 36, "EALREADY": 37, "ENOTSOCK": 38, "EDESTADDRREQ": 39, "EMSGSIZE": 40, "EPROTOTYPE": 41, "ENOPROTOOPT": 42, "EPROTONOSUPPORT": 43, "ESOCKTNOSUPPORT": 44, "ENOTSUP": 45, "EPFNOSUPPORT": 46, "EAFNOSUPPORT": 47, "EADDRINUSE": 48, "EADDRNOTAVAIL": 49, "ENETDOWN": 50, "ENETUNREACH": 51, "ENETRESET": 52, "ECONNABORTED": 53, "ECONNRESET": 54, "ENOBUFS": 55, "EISCONN": 56, "ENOTCONN": 57, "ESHUTDOWN": 58, "ETOOMANYREFS": 59, "ETIMEDOUT": 60, "ECONNREFUSED": 61, "ELOOP": 62, "ENAMETOOLONG": 63, "EHOSTDOWN": 64, "EHOSTUNREACH": 65, "ENOTEMPTY": 66, "EPROCLIM": 67, "EUSERS": 68, "EDQUOT": 69, "ESTALE": 70, "EREMOTE": 71, "EBADRPC": 72, "ERPCMISMATCH": 73, "EPROGUNAVAIL": 74, "EPROGMISMATCH": 75, "EPROCUNAVAIL": 76, "ENOLCK": 77, "ENOSYS": 78, "EFTYPE": 79, "EAUTH": 80, "ENEEDAUTH": 81, "EPWROFF": 82, "EDEVERR": 83, "EOVERFLOW": 84, "EBADEXEC": 85, "EBADARCH": 86, "ESHLIBVERS": 87, "EBADMACHO": 88, "ECANCELED": 89, "EIDRM": 90, "ENOMSG": 91, "EILSEQ": 92, "ENOATTR": 93, "EBADMSG": 94, "EMULTIHOP": 95, "ENODATA": 96, "ENOLINK": 97, "ENOSR": 98, "ENOSTR": 99, "EPROTO": 100, "ETIME": 101, "EOPNOTSUPP": 102, "ENOPOLICY": 103, "ENOTRECOVERABLE": 104, "EOWNERDEAD": 105, "EQFULL": 106, "ENOTCAPABLE": 107}}
+{"kind": "flag_set", "name": "open_flags", "width": 32, "values": {"O_RDONLY": 0, "O_WRONLY": 1, "O_RDWR": 2, "O_ACCMODE": 3, "O_NONBLOCK": 4, "O_APPEND": 8, "O_SHLOCK": 16, "O_EXLOCK": 32, "O_ASYNC": 64, "O_NOFOLLOW": 256, "O_CREAT": 512, "O_TRUNC": 1024, "O_EXCL": 2048, "O_RESOLVE_BENEATH": 4096, "O_UNIQUE": 8192, "O_EVTONLY": 32768, "O_NOCTTY": 131072, "O_DIRECTORY": 1048576, "O_SYMLINK": 2097152, "O_CLOEXEC": 16777216, "O_CLOFORK": 134217728, "O_NOFOLLOW_ANY": 536870912, "O_EXEC": 1073741824, "O_DP_GETRAWENCRYPTED": 1, "O_DP_GETRAWUNENCRYPTED": 2, "O_DP_AUTHENTICATE": 4, "O_POPUP": 2147483648, "O_ALERT": 536870912}, "note": "low2=O_ACCMODE (RDONLY0/WRONLY1/RDWR2)"}
+{"kind": "flag_set", "name": "mmap_prot_and_flags", "values": {"PROT_NONE": 0, "PROT_READ": 1, "PROT_WRITE": 2, "PROT_EXEC": 4, "MAP_SHARED": 1, "MAP_PRIVATE": 2, "MAP_FIXED": 16, "MAP_RENAME": 32, "MAP_NORESERVE": 64, "MAP_RESERVED0080": 128, "MAP_NOEXTEND": 256, "MAP_HASSEMAPHORE": 512, "MAP_NOCACHE": 1024, "MAP_JIT": 2048, "MAP_FILE": 0, "MAP_ANON": 4096, "MAP_RESILIENT_CODESIGN": 8192, "MAP_RESILIENT_MEDIA": 16384, "MAP_32BIT": 32768, "MAP_TRANSLATED_ALLOW_EXECUTE": 131072, "MAP_UNIX03": 262144, "MAP_TPRO": 524288}}
+{"kind": "ioctl_encoding", "width": 32, "fields": {"direction": [29, 32], "size": [16, 29], "group": [8, 16], "number": [0, 8]}, "masks": {"IOCPARM_MASK": "0x1fff"}, "direction_constants": {"IOC_VOID": "0x20000000", "IOC_OUT": "0x40000000", "IOC_IN": "0x80000000", "IOC_INOUT": "0xc0000000"}, "note": "bits[28:16]=size, [15:8]=group, [7:0]=number"}
