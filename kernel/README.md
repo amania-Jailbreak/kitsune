@@ -1,7 +1,7 @@
-# Kitsune Kernel — clean-room aarch64 foundation
+# Kitsune Kernel
 
-A freestanding `#![no_std]` Rust kernel foundation for `aarch64-unknown-none`,
-implemented **only** from the objective specifications in `../specs/`.
+A freestanding `#![no_std]` Rust kernel for `aarch64-unknown-none`, built
+against the specifications in `../specs/`.
 
 ## What is implemented
 
