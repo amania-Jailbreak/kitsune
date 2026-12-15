@@ -505,4 +505,917 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:test_prog={}", path.display());
+
+    // ---- Milestone 2B: AArch64 ELF64 relocatable modules ----
+    for (file, image) in [
+        ("kmod_demo.ko", demo_module()),
+        ("kmod_fail.ko", fail_module()),
+        ("kmod_unsym.ko", unsym_module()),
+    ] {
+        verify_ko(&image, file);
+        let path = out_dir.join(file);
+        fs::write(&path, &image).expect("write module image");
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 2B — AArch64 ELF64 relocatable test modules (`.ko`)
+// ---------------------------------------------------------------------------
+//
+// Three `ET_REL` objects are generated here so no external assembler or linker
+// is needed at build time. The instruction words below were produced with
+// `llvm-mc -triple=aarch64-none-elf` from the assembly shown next to them, and
+// `verify_ko` re-checks every relocation site at build time.
+//
+// # `kmod_demo.ko` — full lifecycle module
+//
+// ```asm
+//     .section .init.text,"ax"
+// init_module:
+//     stp x29, x30, [sp, #-64]!
+//     mov x29, sp
+//     stp x19, x20, [sp, #16]
+//     stp x21, x22, [sp, #32]
+//     mov x19, #0                    ; check accumulator -> return value
+//
+//     ; 1. rodata string address        (ADRP + ADD_ABS_LO12_NC)
+//     adrp x0, msg_name ; add x0, x0, :lo12:msg_name ; mov x21, x0
+//
+//     ; 2. absolute pointer from .data   (ADRP + LDST64_ABS_LO12_NC, ABS64 slot)
+//     adrp x1, ptr_name ; ldr x1, [x1, :lo12:ptr_name]
+//     cmp x1, x21 ; cset x5, ne ; orr x19, x19, x5
+//
+//     ; 3. .bss buffer address          (ADRP + ADD_ABS_LO12_NC) must be zero
+//     adrp x2, scratch ; add x2, x2, :lo12:scratch ; mov x20, x2
+//     ldr x3, [x2] ; orr x19, x19, x3
+//
+//     ; 4. same address rebuilt from immediates (MOVW_UABS_G0..G3)
+//     movz x4, #:abs_g0:scratch ; movk x4, #:abs_g1:scratch, lsl #16
+//     movk x4, #:abs_g2:scratch, lsl #32 ; movk x4, #:abs_g3:scratch, lsl #48
+//     eor x5, x4, x20 ; orr x19, x19, x5
+//
+//     ; 5. LDST32 / LDST8 / LDST16 lo12 forms
+//     adrp x6, magic32 ; ldr  w6, [x6, :lo12:magic32] ; mov x22, x6
+//     adrp x7, flag8   ; ldrb w7, [x7, :lo12:flag8]  ; cmp x7, #0x5a
+//     adrp x8, flags16 ; ldrh w8, [x8, :lo12:flags16]; mov w9, #0x1234
+//
+//     ; 6. PREL32 / PREL64 against a live subtraction
+//     adrp x9,  msg_hello    ; add x9,  x9,  :lo12:msg_hello
+//     adrp x10, prel32_delta ; add x10, x10, :lo12:prel32_delta
+//     sub x11, x9, x10 ; ldr w12, [x10] ; sxtw x12, w12 ; eor x13, x11, x12
+//     adrp x14, prel64_delta ; add x14, x14, :lo12:prel64_delta
+//     sub x15, x9, x14 ; ldr x16, [x14] ; eor x17, x15, x16
+//
+//     ; 7. external calls: strlen / kmalloc / kfree / memset / _printk (CALL26)
+//     mov x0, x21 ; bl strlen ; cmp x0, #7 ; cset x5, ne ; orr x19, x19, x5
+//     mov x0, #128 ; mov x1, #0xcc0 ; bl kmalloc ; cbz x0, .Lno_alloc
+//     mov w1, #0x41 ; strb w1, [x0] ; ldrb w1, [x0] ; bl kfree ; b .Ldone
+// .Lno_alloc:  orr x19, x19, #1
+// .Ldone: mov x0, x20 ; mov w1, #0x5a ; mov x2, #32 ; bl memset
+//     adrp x0, msg_fmt1 ; add x0, x0, :lo12:msg_fmt1
+//     mov x1, x21 ; mov x2, #5 ; bl _printk
+//     adrp x0, msg_fmt2 ; add x0, x0, :lo12:msg_fmt2
+//     adrp x1, magic ; ldr x1, [x1, :lo12:magic] ; mov x2, x22 ; mov x3, x20
+//     bl _printk
+//     mov x0, x19
+//     ldp x21, x22, [sp, #32] ; ldp x19, x20, [sp, #16]
+//     ldp x29, x30, [sp], #64 ; ret
+// ```
+//
+// `cleanup_module` (`.exit.text`) prints through `_printk` with a `%s` argument
+// that comes from the ABS64 pointer in `.data`.
+//
+// # `kmod_fail.ko`
+//
+// `.init.text` only, with no `init_module` symbol, so the loader must fall back
+// to the section head. The head returns `-EINVAL`:
+//
+// ```asm
+//     mov x0, #-22
+//     ret
+// ```
+//
+// # `kmod_unsym.ko`
+//
+// Calls `kpi_nonexistent_helper`, which is not in the KPI table, so the load
+// must be refused with the missing name reported.
+
+const ET_REL: u16 = 1;
+const EM_AARCH64: u16 = 183;
+
+const SHT_PROGBITS: u32 = 1;
+const SHT_SYMTAB: u32 = 2;
+const SHT_STRTAB: u32 = 3;
+const SHT_RELA: u32 = 4;
+const SHT_NOBITS: u32 = 8;
+
+const SHF_WRITE: u64 = 0x1;
+const SHF_ALLOC: u64 = 0x2;
+const SHF_EXECINSTR: u64 = 0x4;
+
+const SHN_UNDEF: u16 = 0;
+const STB_LOCAL: u8 = 0;
+const STB_GLOBAL: u8 = 1;
+const STT_NOTYPE: u8 = 0;
+const STT_OBJECT: u8 = 1;
+const STT_FUNC: u8 = 2;
+
+// Section indices of a generated object (ELF index 0 is the null section).
+const SEC_INIT_TEXT: u16 = 1;
+const SEC_EXIT_TEXT: u16 = 2;
+const SEC_RODATA: u16 = 3;
+const SEC_DATA: u16 = 4;
+const SEC_BSS: u16 = 5;
+const SEC_MODINFO: u16 = 6;
+
+// AArch64 relocation type numbers (ELF for the ARM 64-bit architecture).
+const R_AARCH64_ABS64: u32 = 257;
+const R_AARCH64_PREL64: u32 = 260;
+const R_AARCH64_PREL32: u32 = 261;
+const R_AARCH64_MOVW_UABS_G0: u32 = 263;
+const R_AARCH64_MOVW_UABS_G1: u32 = 265;
+const R_AARCH64_MOVW_UABS_G2: u32 = 267;
+const R_AARCH64_MOVW_UABS_G3: u32 = 269;
+const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
+const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
+const R_AARCH64_LDST8_ABS_LO12_NC: u32 = 278;
+const R_AARCH64_LDST16_ABS_LO12_NC: u32 = 284;
+const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285;
+const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
+const R_AARCH64_CALL26: u32 = 283;
+
+/// `.init.text` of `kmod_demo.ko` (96 instructions, 384 bytes).
+const DEMO_INIT_TEXT: [u32; 96] = [
+    0xa9bc7bfd, 0x910003fd, 0xa90153f3, 0xa9025bf5,
+    0xd2800013, 0x90000000, 0x91000000, 0xaa0003f5,
+    0x90000001, 0xf9400021, 0xeb15003f, 0x9a9f07e5,
+    0xaa050273, 0x90000002, 0x91000042, 0xaa0203f4,
+    0xf9400043, 0xaa030273, 0xd2800004, 0xf2a00004,
+    0xf2c00004, 0xf2e00004, 0xca140085, 0xaa050273,
+    0x90000006, 0xb94000c6, 0xaa0603f6, 0x90000007,
+    0x394000e7, 0xf10168ff, 0x9a9f07e5, 0xaa050273,
+    0x90000008, 0x79400108, 0x52824689, 0xeb09011f,
+    0x9a9f07e5, 0xaa050273, 0x90000009, 0x91000129,
+    0x9000000a, 0x9100014a, 0xcb0a012b, 0xb940014c,
+    0x93407d8c, 0xca0c016d, 0xaa0d0273, 0x9000000e,
+    0x910001ce, 0xcb0e012f, 0xf94001d0, 0xca1001f1,
+    0xaa110273, 0xaa1503e0, 0x94000000, 0xf1001c1f,
+    0x9a9f07e5, 0xaa050273, 0xd2801000, 0xd2819801,
+    0x94000000, 0xb4000120, 0x52800821, 0x39000001,
+    0x39400001, 0xf101043f, 0x9a9f07e5, 0xaa050273,
+    0x94000000, 0x14000002, 0xb2400273, 0xaa1403e0,
+    0x52800b41, 0xd2800402, 0x94000000, 0x39400283,
+    0xf101687f, 0x9a9f07e5, 0xaa050273, 0x90000000,
+    0x91000000, 0xaa1503e1, 0xd28000a2, 0x94000000,
+    0x90000000, 0x91000000, 0x90000001, 0xf9400021,
+    0xaa1603e2, 0xaa1403e3, 0x94000000, 0xaa1303e0,
+    0xa9425bf5, 0xa94153f3, 0xa8c47bfd, 0xd65f03c0,
+];
+
+/// `.exit.text` of `kmod_demo.ko` (10 instructions, 40 bytes).
+const DEMO_EXIT_TEXT: [u32; 10] = [
+    0xa9bf7bfd, 0x910003fd, 0x90000000, 0x91000000, 0x90000001,
+    0xf9400021, 0x94000000, 0xd2800000, 0xa8c17bfd, 0xd65f03c0,
+];
+
+/// `.init.text` of `kmod_fail.ko`: `mov x0, #-22; ret`.
+const FAIL_INIT_TEXT: [u32; 2] = [0x928002a0, 0xd65f03c0];
+
+/// `.init.text` of `kmod_unsym.ko`: prologue, `bl kpi_nonexistent_helper`,
+/// `mov x0, #0`, epilogue.
+const UNSYM_INIT_TEXT: [u32; 6] = [
+    0xa9bf7bfd, 0x910003fd, 0x94000000, 0xd2800000, 0xa8c17bfd, 0xd65f03c0,
+];
+
+// Symbol indices inside the generated `.symtab` (0 is the null symbol).
+const SYM_MSG_HELLO: u32 = 1;
+const SYM_MSG_NAME: u32 = 2;
+const SYM_MSG_FMT1: u32 = 3;
+const SYM_MSG_FMT2: u32 = 4;
+const SYM_MSG_BYE: u32 = 5;
+const SYM_MAGIC32: u32 = 6;
+const SYM_FLAG8: u32 = 7;
+const SYM_FLAGS16: u32 = 8;
+const SYM_VERSION32: u32 = 9;
+const SYM_PTR_NAME: u32 = 10;
+const SYM_PREL32_DELTA: u32 = 11;
+const SYM_PREL64_DELTA: u32 = 12;
+const SYM_MAGIC: u32 = 13;
+const SYM_SCRATCH: u32 = 14;
+const SYM_INIT_MODULE: u32 = 15;
+const SYM_CLEANUP_MODULE: u32 = 16;
+const SYM_PRINTK: u32 = 17;
+const SYM_KMALLOC: u32 = 18;
+const SYM_KFREE: u32 = 19;
+const SYM_MEMSET: u32 = 20;
+const SYM_STRLEN: u32 = 21;
+
+struct KoSymbol {
+    name: &'static str,
+    info: u8,
+    shndx: u16,
+    value: u64,
+    size: u64,
+}
+
+struct KoReloc {
+    offset: u64,
+    sym: u32,
+    rtype: u32,
+    addend: i64,
+}
+
+struct KoSection {
+    name: &'static str,
+    sh_type: u32,
+    flags: u64,
+    align: u64,
+    data: Vec<u8>,
+    size: u64,
+    link: u32,
+    info: u32,
+    entsize: u64,
+}
+
+fn words_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        out.extend_from_slice(&le32(*w));
+    }
+    out
+}
+
+/// Append a NUL-terminated string at `align`, returning its section offset.
+fn push_cstr(sec: &mut Vec<u8>, s: &str, align: usize) -> u64 {
+    while sec.len() % align != 0 {
+        sec.push(0);
+    }
+    let off = sec.len() as u64;
+    sec.extend_from_slice(s.as_bytes());
+    sec.push(0);
+    off
+}
+
+fn push_u8(sec: &mut Vec<u8>, v: u8, align: usize) -> u64 {
+    while sec.len() % align != 0 {
+        sec.push(0);
+    }
+    let off = sec.len() as u64;
+    sec.push(v);
+    off
+}
+
+fn push_u16(sec: &mut Vec<u8>, v: u16, align: usize) -> u64 {
+    while sec.len() % align != 0 {
+        sec.push(0);
+    }
+    let off = sec.len() as u64;
+    sec.extend_from_slice(&le16(v));
+    off
+}
+
+fn push_u32(sec: &mut Vec<u8>, v: u32, align: usize) -> u64 {
+    while sec.len() % align != 0 {
+        sec.push(0);
+    }
+    let off = sec.len() as u64;
+    sec.extend_from_slice(&le32(v));
+    off
+}
+
+fn push_u64(sec: &mut Vec<u8>, v: u64, align: usize) -> u64 {
+    while sec.len() % align != 0 {
+        sec.push(0);
+    }
+    let off = sec.len() as u64;
+    sec.extend_from_slice(&le64(v));
+    off
+}
+
+/// Encode `SHT_RELA` entries (`Elf64_Rela` = offset:8, info:8, addend:8).
+fn encode_rela(relocs: &[KoReloc]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(relocs.len() * 24);
+    for r in relocs {
+        out.extend_from_slice(&le64(r.offset));
+        let info = ((r.sym as u64) << 32) | (r.rtype as u64 & 0xffff_ffff);
+        out.extend_from_slice(&le64(info));
+        out.extend_from_slice(&le64(r.addend as u64));
+        debug_assert_eq!(out.len() % 24, 0);
+    }
+    out
+}
+
+fn rela(offset: u64, sym: u32, rtype: u32) -> KoReloc {
+    KoReloc { offset, sym, rtype, addend: 0 }
+}
+
+/// Serialise a complete `ET_REL` object: header, section payloads, `.shstrtab`
+/// and the section header table (null, the supplied sections, `.shstrtab`).
+fn write_object(secs: &[KoSection]) -> Vec<u8> {
+    // ---- section name string table ----
+    let mut shstr: Vec<u8> = vec![0];
+    let mut names = Vec::new();
+    for s in secs {
+        names.push(shstr.len() as u32);
+        shstr.extend_from_slice(s.name.as_bytes());
+        shstr.push(0);
+    }
+    let shstr_name = shstr.len() as u32;
+    shstr.extend_from_slice(b".shstrtab\0");
+
+    // ---- header placeholder + section payloads ----
+    let mut buf = vec![0u8; 64];
+    let mut offsets = Vec::with_capacity(secs.len());
+    for s in secs {
+        let align = if s.align == 0 { 1 } else { s.align as usize };
+        while buf.len() % align != 0 {
+            buf.push(0);
+        }
+        offsets.push(buf.len() as u64);
+        if s.sh_type != SHT_NOBITS {
+            buf.extend_from_slice(&s.data);
+        }
+    }
+    while buf.len() % 8 != 0 {
+        buf.push(0);
+    }
+    let shstr_off = buf.len() as u64;
+    buf.extend_from_slice(&shstr);
+
+    // ---- section header table ----
+    while buf.len() % 8 != 0 {
+        buf.push(0);
+    }
+    let shoff = buf.len() as u64;
+    buf.extend_from_slice(&[0u8; 64]); // SHT_NULL
+    for (i, s) in secs.iter().enumerate() {
+        let size = if s.sh_type == SHT_NOBITS {
+            s.size
+        } else {
+            s.data.len() as u64
+        };
+        buf.extend_from_slice(&le32(names[i]));
+        buf.extend_from_slice(&le32(s.sh_type));
+        buf.extend_from_slice(&le64(s.flags));
+        buf.extend_from_slice(&le64(0)); // sh_addr
+        buf.extend_from_slice(&le64(offsets[i]));
+        buf.extend_from_slice(&le64(size));
+        buf.extend_from_slice(&le32(s.link));
+        buf.extend_from_slice(&le32(s.info));
+        buf.extend_from_slice(&le64(if s.align == 0 { 1 } else { s.align }));
+        buf.extend_from_slice(&le64(s.entsize));
+    }
+    let nsec = secs.len() as u16 + 2;
+    // .shstrtab header
+    buf.extend_from_slice(&le32(shstr_name));
+    buf.extend_from_slice(&le32(SHT_STRTAB));
+    buf.extend_from_slice(&le64(0));
+    buf.extend_from_slice(&le64(0));
+    buf.extend_from_slice(&le64(shstr_off));
+    buf.extend_from_slice(&le64(shstr.len() as u64));
+    buf.extend_from_slice(&le32(0));
+    buf.extend_from_slice(&le32(0));
+    buf.extend_from_slice(&le64(1));
+    buf.extend_from_slice(&le64(0));
+
+    // ---- ELF64 header ----
+    put(&mut buf, 0, b"\x7fELF");
+    buf[4] = 2; // ELFCLASS64
+    buf[5] = 1; // ELFDATA2LSB
+    buf[6] = 1; // EV_CURRENT
+    put(&mut buf, 16, &le16(ET_REL));
+    put(&mut buf, 18, &le16(EM_AARCH64));
+    put(&mut buf, 20, &le32(1)); // e_version
+    put(&mut buf, 40, &le64(shoff));
+    put(&mut buf, 52, &le16(64)); // e_ehsize
+    put(&mut buf, 58, &le16(64)); // e_shentsize
+    put(&mut buf, 60, &le16(nsec));
+    put(&mut buf, 62, &le16(nsec - 1)); // e_shstrndx
+    buf
+}
+
+/// Assemble one module from its parts.
+#[allow(clippy::too_many_arguments)]
+fn build_object(
+    init_text: Vec<u8>,
+    exit_text: Vec<u8>,
+    rodata: Vec<u8>,
+    data: Vec<u8>,
+    bss_size: u64,
+    modinfo: Vec<u8>,
+    symbols: &[KoSymbol],
+    rela_init: &[KoReloc],
+    rela_exit: &[KoReloc],
+    rela_data: &[KoReloc],
+) -> Vec<u8> {
+    // ---- .strtab + .symtab ----
+    let mut strtab: Vec<u8> = vec![0];
+    let mut symtab: Vec<u8> = vec![0u8; 24]; // null symbol
+    let mut first_global: u32 = 0;
+    for s in symbols {
+        if s.info >> 4 != STB_LOCAL && first_global == 0 {
+            first_global = (symtab.len() / 24) as u32;
+        }
+        let name_off = strtab.len() as u32;
+        strtab.extend_from_slice(s.name.as_bytes());
+        strtab.push(0);
+        symtab.extend_from_slice(&le32(name_off));
+        symtab.push(s.info);
+        symtab.push(0); // st_other
+        symtab.extend_from_slice(&s.shndx.to_le_bytes());
+        symtab.extend_from_slice(&le64(s.value));
+        symtab.extend_from_slice(&le64(s.size));
+    }
+    if first_global == 0 {
+        first_global = (symtab.len() / 24) as u32;
+    }
+
+    let secs = vec![
+        KoSection {
+            name: ".init.text",
+            sh_type: SHT_PROGBITS,
+            flags: SHF_ALLOC | SHF_EXECINSTR,
+            align: 4,
+            size: init_text.len() as u64,
+            data: init_text,
+            link: 0,
+            info: 0,
+            entsize: 0,
+        },
+        KoSection {
+            name: ".exit.text",
+            sh_type: SHT_PROGBITS,
+            flags: SHF_ALLOC | SHF_EXECINSTR,
+            align: 4,
+            size: exit_text.len() as u64,
+            data: exit_text,
+            link: 0,
+            info: 0,
+            entsize: 0,
+        },
+        KoSection {
+            name: ".rodata",
+            sh_type: SHT_PROGBITS,
+            flags: SHF_ALLOC,
+            align: 8,
+            size: rodata.len() as u64,
+            data: rodata,
+            link: 0,
+            info: 0,
+            entsize: 0,
+        },
+        KoSection {
+            name: ".data",
+            sh_type: SHT_PROGBITS,
+            flags: SHF_ALLOC | SHF_WRITE,
+            align: 8,
+            size: data.len() as u64,
+            data,
+            link: 0,
+            info: 0,
+            entsize: 0,
+        },
+        KoSection {
+            name: ".bss",
+            sh_type: SHT_NOBITS,
+            flags: SHF_ALLOC | SHF_WRITE,
+            align: 8,
+            size: bss_size,
+            data: Vec::new(),
+            link: 0,
+            info: 0,
+            entsize: 0,
+        },
+        KoSection {
+            name: ".modinfo",
+            sh_type: SHT_PROGBITS,
+            flags: SHF_ALLOC,
+            align: 1,
+            size: modinfo.len() as u64,
+            data: modinfo,
+            link: 0,
+            info: 0,
+            entsize: 0,
+        },
+        KoSection {
+            name: ".symtab",
+            sh_type: SHT_SYMTAB,
+            flags: 0,
+            align: 8,
+            size: symtab.len() as u64,
+            data: symtab,
+            link: 8, // .strtab
+            info: first_global,
+            entsize: 24,
+        },
+        KoSection {
+            name: ".strtab",
+            sh_type: SHT_STRTAB,
+            flags: 0,
+            align: 1,
+            size: strtab.len() as u64,
+            data: strtab,
+            link: 0,
+            info: 0,
+            entsize: 0,
+        },
+        KoSection {
+            name: ".rela.init.text",
+            sh_type: SHT_RELA,
+            flags: 0,
+            align: 8,
+            size: (rela_init.len() * 24) as u64,
+            data: encode_rela(rela_init),
+            link: 7, // .symtab
+            info: SEC_INIT_TEXT as u32,
+            entsize: 24,
+        },
+        KoSection {
+            name: ".rela.exit.text",
+            sh_type: SHT_RELA,
+            flags: 0,
+            align: 8,
+            size: (rela_exit.len() * 24) as u64,
+            data: encode_rela(rela_exit),
+            link: 7,
+            info: SEC_EXIT_TEXT as u32,
+            entsize: 24,
+        },
+        KoSection {
+            name: ".rela.data",
+            sh_type: SHT_RELA,
+            flags: 0,
+            align: 8,
+            size: (rela_data.len() * 24) as u64,
+            data: encode_rela(rela_data),
+            link: 7,
+            info: SEC_DATA as u32,
+            entsize: 24,
+        },
+    ];
+    write_object(&secs)
+}
+
+fn demo_module() -> Vec<u8> {
+    // ---- .rodata: strings first, then the scalar fixtures ----
+    let mut ro = Vec::new();
+    let msg_hello = push_cstr(&mut ro, "kitsune-mod", 8);
+    let msg_name = push_cstr(&mut ro, "2b-demo", 1);
+    let msg_fmt1 = push_cstr(&mut ro, "\x016kmod: %s initialized (%d checks)\n", 1);
+    let msg_fmt2 = push_cstr(&mut ro, "kmod: word=%lx magic=%x bss=%p\n", 1);
+    let msg_bye = push_cstr(&mut ro, "\x016kmod: %s unloaded\n", 1);
+    let magic32 = push_u32(&mut ro, 0xdead_beef, 4);
+    let flag8 = push_u8(&mut ro, 0x5a, 1);
+    let flags16 = push_u16(&mut ro, 0x1234, 2);
+    let version32 = push_u32(&mut ro, 0x0002_0000, 4);
+
+    // ---- .data: one ABS64 pointer, one PREL32 and one PREL64 field ----
+    let mut data = Vec::new();
+    let ptr_name = push_u64(&mut data, 0, 8);
+    let prel32_delta = push_u32(&mut data, 0, 4);
+    let prel64_delta = push_u64(&mut data, 0, 8);
+    let magic = push_u64(&mut data, 0x0123_4567_89ab_cdef, 8);
+
+    let modinfo = {
+        let mut m = Vec::new();
+        m.extend_from_slice(b"license=MIT\0");
+        m.extend_from_slice(b"name=2b-demo\0");
+        m
+    };
+
+    let symbols = vec![
+        KoSymbol { name: "msg_hello", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_RODATA, value: msg_hello, size: 12 },
+        KoSymbol { name: "msg_name", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_RODATA, value: msg_name, size: 8 },
+        KoSymbol { name: "msg_fmt1", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_RODATA, value: msg_fmt1, size: 42 },
+        KoSymbol { name: "msg_fmt2", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_RODATA, value: msg_fmt2, size: 33 },
+        KoSymbol { name: "msg_bye", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_RODATA, value: msg_bye, size: 24 },
+        KoSymbol { name: "magic32", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_RODATA, value: magic32, size: 4 },
+        KoSymbol { name: "flag8", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_RODATA, value: flag8, size: 1 },
+        KoSymbol { name: "flags16", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_RODATA, value: flags16, size: 2 },
+        KoSymbol { name: "version32", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_RODATA, value: version32, size: 4 },
+        KoSymbol { name: "ptr_name", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_DATA, value: ptr_name, size: 8 },
+        KoSymbol { name: "prel32_delta", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_DATA, value: prel32_delta, size: 4 },
+        KoSymbol { name: "prel64_delta", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_DATA, value: prel64_delta, size: 8 },
+        KoSymbol { name: "magic", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_DATA, value: magic, size: 8 },
+        KoSymbol { name: "scratch", info: (STB_LOCAL << 4) | STT_OBJECT, shndx: SEC_BSS, value: 0, size: 32 },
+
+        KoSymbol { name: "init_module", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SEC_INIT_TEXT, value: 0, size: 384 },
+        KoSymbol { name: "cleanup_module", info: (STB_GLOBAL << 4) | STT_FUNC, shndx: SEC_EXIT_TEXT, value: 0, size: 40 },
+
+        KoSymbol { name: "_printk", info: (STB_GLOBAL << 4) | STT_NOTYPE, shndx: SHN_UNDEF, value: 0, size: 0 },
+        KoSymbol { name: "kmalloc", info: (STB_GLOBAL << 4) | STT_NOTYPE, shndx: SHN_UNDEF, value: 0, size: 0 },
+        KoSymbol { name: "kfree", info: (STB_GLOBAL << 4) | STT_NOTYPE, shndx: SHN_UNDEF, value: 0, size: 0 },
+        KoSymbol { name: "memset", info: (STB_GLOBAL << 4) | STT_NOTYPE, shndx: SHN_UNDEF, value: 0, size: 0 },
+        KoSymbol { name: "strlen", info: (STB_GLOBAL << 4) | STT_NOTYPE, shndx: SHN_UNDEF, value: 0, size: 0 },
+    ];
+
+    // Relocation offsets are instruction offsets inside `.init.text`.
+    let w = |index: u32| (index * 4) as u64;
+    let rela_init = vec![
+        rela(w(5), SYM_MSG_NAME, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(6), SYM_MSG_NAME, R_AARCH64_ADD_ABS_LO12_NC),
+        rela(w(8), SYM_PTR_NAME, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(9), SYM_PTR_NAME, R_AARCH64_LDST64_ABS_LO12_NC),
+        rela(w(13), SYM_SCRATCH, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(14), SYM_SCRATCH, R_AARCH64_ADD_ABS_LO12_NC),
+        rela(w(18), SYM_SCRATCH, R_AARCH64_MOVW_UABS_G0),
+        rela(w(19), SYM_SCRATCH, R_AARCH64_MOVW_UABS_G1),
+        rela(w(20), SYM_SCRATCH, R_AARCH64_MOVW_UABS_G2),
+        rela(w(21), SYM_SCRATCH, R_AARCH64_MOVW_UABS_G3),
+        rela(w(24), SYM_MAGIC32, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(25), SYM_MAGIC32, R_AARCH64_LDST32_ABS_LO12_NC),
+        rela(w(27), SYM_FLAG8, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(28), SYM_FLAG8, R_AARCH64_LDST8_ABS_LO12_NC),
+        rela(w(32), SYM_FLAGS16, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(33), SYM_FLAGS16, R_AARCH64_LDST16_ABS_LO12_NC),
+        rela(w(38), SYM_MSG_HELLO, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(39), SYM_MSG_HELLO, R_AARCH64_ADD_ABS_LO12_NC),
+        rela(w(40), SYM_PREL32_DELTA, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(41), SYM_PREL32_DELTA, R_AARCH64_ADD_ABS_LO12_NC),
+        rela(w(47), SYM_PREL64_DELTA, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(48), SYM_PREL64_DELTA, R_AARCH64_ADD_ABS_LO12_NC),
+        rela(w(54), SYM_STRLEN, R_AARCH64_CALL26),
+        rela(w(60), SYM_KMALLOC, R_AARCH64_CALL26),
+        rela(w(68), SYM_KFREE, R_AARCH64_CALL26),
+        rela(w(74), SYM_MEMSET, R_AARCH64_CALL26),
+        rela(w(79), SYM_MSG_FMT1, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(80), SYM_MSG_FMT1, R_AARCH64_ADD_ABS_LO12_NC),
+        rela(w(83), SYM_PRINTK, R_AARCH64_CALL26),
+        rela(w(84), SYM_MSG_FMT2, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(85), SYM_MSG_FMT2, R_AARCH64_ADD_ABS_LO12_NC),
+        rela(w(86), SYM_MAGIC, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(87), SYM_MAGIC, R_AARCH64_LDST64_ABS_LO12_NC),
+        rela(w(90), SYM_PRINTK, R_AARCH64_CALL26),
+    ];
+
+    let rela_exit = vec![
+        rela(w(2), SYM_MSG_BYE, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(3), SYM_MSG_BYE, R_AARCH64_ADD_ABS_LO12_NC),
+        rela(w(4), SYM_PTR_NAME, R_AARCH64_ADR_PREL_PG_HI21),
+        rela(w(5), SYM_PTR_NAME, R_AARCH64_LDST64_ABS_LO12_NC),
+        rela(w(6), SYM_PRINTK, R_AARCH64_CALL26),
+    ];
+
+    // `.data` fields: an absolute pointer plus the two PC-relative deltas.
+    let rela_data = vec![
+        rela(ptr_name, SYM_MSG_NAME, R_AARCH64_ABS64),
+        rela(prel32_delta, SYM_MSG_HELLO, R_AARCH64_PREL32),
+        rela(prel64_delta, SYM_MSG_HELLO, R_AARCH64_PREL64),
+    ];
+
+    // Relocation entries name symbols by index, so pin the order of the table.
+    let expected_symbols: [(u32, &str); 21] = [
+        (SYM_MSG_HELLO, "msg_hello"),
+        (SYM_MSG_NAME, "msg_name"),
+        (SYM_MSG_FMT1, "msg_fmt1"),
+        (SYM_MSG_FMT2, "msg_fmt2"),
+        (SYM_MSG_BYE, "msg_bye"),
+        (SYM_MAGIC32, "magic32"),
+        (SYM_FLAG8, "flag8"),
+        (SYM_FLAGS16, "flags16"),
+        (SYM_VERSION32, "version32"),
+        (SYM_PTR_NAME, "ptr_name"),
+        (SYM_PREL32_DELTA, "prel32_delta"),
+        (SYM_PREL64_DELTA, "prel64_delta"),
+        (SYM_MAGIC, "magic"),
+        (SYM_SCRATCH, "scratch"),
+        (SYM_INIT_MODULE, "init_module"),
+        (SYM_CLEANUP_MODULE, "cleanup_module"),
+        (SYM_PRINTK, "_printk"),
+        (SYM_KMALLOC, "kmalloc"),
+        (SYM_KFREE, "kfree"),
+        (SYM_MEMSET, "memset"),
+        (SYM_STRLEN, "strlen"),
+    ];
+    for (index, name) in expected_symbols {
+        assert_eq!(symbols[index as usize - 1].name, name, "symbol index {index}");
+    }
+
+    build_object(
+        words_bytes(&DEMO_INIT_TEXT),
+        words_bytes(&DEMO_EXIT_TEXT),
+        ro,
+        data,
+        32, // .bss: scratch[32]
+        modinfo,
+        &symbols,
+        &rela_init,
+        &rela_exit,
+        &rela_data,
+    )
+}
+
+fn fail_module() -> Vec<u8> {
+    let modinfo = b"license=MIT\0name=2b-fail\0".to_vec();
+    // No `.symtab` entries at all: the loader must fall back to `.init.text`.
+    build_object(
+        words_bytes(&FAIL_INIT_TEXT),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        0,
+        modinfo,
+        &[],
+        &[],
+        &[],
+        &[],
+    )
+}
+
+fn unsym_module() -> Vec<u8> {
+    let modinfo = b"license=MIT\0name=2b-unsym\0".to_vec();
+    let symbols = vec![KoSymbol {
+        name: "kpi_nonexistent_helper",
+        info: (STB_GLOBAL << 4) | STT_NOTYPE,
+        shndx: SHN_UNDEF,
+        value: 0,
+        size: 0,
+    }];
+    let rela_init = vec![rela(8, 1, R_AARCH64_CALL26)];
+    build_object(
+        words_bytes(&UNSYM_INIT_TEXT),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        0,
+        modinfo,
+        &symbols,
+        &rela_init,
+        &[],
+        &[],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Build-time verification of the generated objects
+// ---------------------------------------------------------------------------
+
+fn rd16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+fn rd32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+fn rd64(b: &[u8], o: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[o..o + 8]);
+    u64::from_le_bytes(a)
+}
+
+struct KoView<'a> {
+    data: &'a [u8],
+    shoff: usize,
+    shnum: usize,
+    shstrndx: usize,
+}
+
+impl<'a> KoView<'a> {
+    fn parse(b: &'a [u8]) -> Self {
+        assert_eq!(&b[0..4], b"\x7fELF", "e_ident magic");
+        assert_eq!(b[4], 2, "ELFCLASS64");
+        assert_eq!(b[5], 1, "ELFDATA2LSB");
+        assert_eq!(rd16(b, 16), ET_REL, "e_type");
+        assert_eq!(rd16(b, 18), EM_AARCH64, "e_machine");
+        assert_eq!(rd16(b, 58), 64, "e_shentsize");
+        let shoff = rd64(b, 40) as usize;
+        let shnum = rd16(b, 60) as usize;
+        let shstrndx = rd16(b, 62) as usize;
+        assert!(shoff + shnum * 64 <= b.len(), "section header table bounds");
+        assert!(shstrndx < shnum, "e_shstrndx");
+        Self { data: b, shoff, shnum, shstrndx }
+    }
+
+    fn sh(&self, i: usize) -> (u32, u32, u64, u64, u64, u32, u32, u64, u64) {
+        let o = self.shoff + i * 64;
+        (
+            rd32(self.data, o),
+            rd32(self.data, o + 4),
+            rd64(self.data, o + 8),
+            rd64(self.data, o + 24),
+            rd64(self.data, o + 32),
+            rd32(self.data, o + 40),
+            rd32(self.data, o + 44),
+            rd64(self.data, o + 48),
+            rd64(self.data, o + 56),
+        )
+    }
+
+    fn name_of(&self, name_off: u32) -> String {
+        let (_, _, _, off, size, _, _, _, _) = self.sh(self.shstrndx);
+        let tab = &self.data[off as usize..(off + size) as usize];
+        let start = name_off as usize;
+        let end = tab[start..].iter().position(|&c| c == 0).unwrap() + start;
+        String::from_utf8(tab[start..end].to_vec()).unwrap()
+    }
+
+    fn name(&self, i: usize) -> String {
+        self.name_of(self.sh(i).0)
+    }
+
+    fn find(&self, name: &str) -> usize {
+        (1..self.shnum).find(|&i| self.name(i) == name).expect("section present")
+    }
+}
+
+/// Re-parse a generated object and assert the invariants the loader relies on.
+fn verify_ko(bytes: &[u8], label: &str) {
+    let ko = KoView::parse(bytes);
+    assert_eq!(ko.shnum, 13, "{label}: section count");
+
+    let expected = [
+        ".init.text",
+        ".exit.text",
+        ".rodata",
+        ".data",
+        ".bss",
+        ".modinfo",
+        ".symtab",
+        ".strtab",
+        ".rela.init.text",
+        ".rela.exit.text",
+        ".rela.data",
+        ".shstrtab",
+    ];
+    for (i, name) in expected.iter().enumerate() {
+        assert_eq!(&ko.name(i + 1), name, "{label}: section {i} name");
+    }
+
+    // Section indices the relocation headers point at must match.
+    let symtab = ko.find(".symtab");
+    let strtab = ko.find(".strtab");
+    let (_, _, _, _, _, link, _, _, entsize) = ko.sh(symtab);
+    assert_eq!(link as usize, strtab, "{label}: .symtab -> .strtab");
+    assert_eq!(entsize, 24, "{label}: symbol size");
+    for (rela, target) in [
+        (".rela.init.text", ".init.text"),
+        (".rela.exit.text", ".exit.text"),
+        (".rela.data", ".data"),
+    ] {
+        let (_, _, _, _, _, link, info, _, entsize) = ko.sh(ko.find(rela));
+        assert_eq!(link as usize, symtab, "{label}: {rela} -> .symtab");
+        assert_eq!(info as usize, ko.find(target), "{label}: {rela} -> {target}");
+        assert_eq!(entsize, 24, "{label}: rela size");
+    }
+
+    // Every relocation site must be inside its target section and must still
+    // have zeroed immediate bits (the assembler left the field for the loader).
+    let nsyms = ko.sh(symtab).4 / 24;
+    for rela in [".rela.init.text", ".rela.exit.text", ".rela.data"] {
+        let (_, _, _, roff, rsize, _, info, _, _) = ko.sh(ko.find(rela));
+        let (_, _, _, toff, tsize, _, _, _, _) = ko.sh(info as usize);
+        let target = &bytes[toff as usize..(toff + tsize) as usize];
+        for k in 0..(rsize / 24) as usize {
+            let o = roff as usize + k * 24;
+            let offset = rd64(bytes, o);
+            let sym = (rd64(bytes, o + 8) >> 32) as usize;
+            let rtype = (rd64(bytes, o + 8) & 0xffff_ffff) as u32;
+            assert!(sym < nsyms as usize, "{label}: {rela} symbol index");
+            assert!(offset + 4 <= tsize, "{label}: {rela} offset in section");
+            if target.is_empty() {
+                continue;
+            }
+            let insn = rd32(target, offset as usize);
+            let zeroed = match rtype {
+                R_AARCH64_ADR_PREL_PG_HI21 => insn & 0x60ff_ffe0 == 0,
+                R_AARCH64_ADD_ABS_LO12_NC
+                | R_AARCH64_LDST8_ABS_LO12_NC
+                | R_AARCH64_LDST16_ABS_LO12_NC
+                | R_AARCH64_LDST32_ABS_LO12_NC
+                | R_AARCH64_LDST64_ABS_LO12_NC => insn & (0xfff << 10) == 0,
+                R_AARCH64_CALL26 => insn & 0x03ff_ffff == 0 && insn >> 26 == 0b100101,
+                // The assembler already encodes the hw field for G1..G3; the
+                // imm16 field must still be zero for the loader to fill in.
+                R_AARCH64_MOVW_UABS_G0
+                | R_AARCH64_MOVW_UABS_G1
+                | R_AARCH64_MOVW_UABS_G2
+                | R_AARCH64_MOVW_UABS_G3 => insn & (0xffff << 5) == 0,
+                R_AARCH64_ABS64 | R_AARCH64_PREL64 | R_AARCH64_PREL32 => true,
+                other => panic!("{label}: unexpected relocation type {other}"),
+            };
+            assert!(zeroed, "{label}: {rela}[{k}] immediate not zeroed ({rtype:#x})");
+        }
+    }
+
+    // The section indices used by the relocation headers are pinned.
+    assert_eq!(ko.find(".modinfo"), SEC_MODINFO as usize, "{label}: .modinfo index");
+
+    // `.bss` is SHT_NOBITS and carries no file bytes.
+    let (_, sh_type, flags, _, bsize, _, _, _, _) = ko.sh(ko.find(".bss"));
+    assert_eq!(sh_type, SHT_NOBITS, "{label}: .bss type");
+    assert_eq!(flags & SHF_ALLOC, SHF_ALLOC, "{label}: .bss alloc");
+    assert!(bsize <= 4096, "{label}: .bss size");
+
+    // `.modinfo` must be NUL separated key=value pairs.
+    let (_, _, _, moff, msize, _, _, _, _) = ko.sh(ko.find(".modinfo"));
+    let modinfo = &bytes[moff as usize..(moff + msize) as usize];
+    assert!(modinfo.ends_with(&[0]), "{label}: .modinfo terminator");
+
+    // `.init.text` must be non-empty and start with a valid instruction.
+    let (_, _, _, ioff, isize, _, _, _, _) = ko.sh(ko.find(".init.text"));
+    assert!(isize >= 8, "{label}: .init.text non-empty");
+    let first = rd32(bytes, ioff as usize);
+    assert_ne!(first, 0, "{label}: .init.text first word");
+}
+

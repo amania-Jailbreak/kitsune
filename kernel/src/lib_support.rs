@@ -136,7 +136,15 @@ pub extern "C" fn kernel_main() -> ! {
     println!("==============================================");
     uart::flush();
 
-    // 9. Exercise the EL1 exception vector table + register-frame dump.
+    // 9. Loadable kernel modules: load the embedded ELF64 `ET_REL` test image
+    //    into the kernel module window, relocate it, bind its KPI imports, run
+    //    `init_module`, then unload it through `cleanup_module`.
+    println!();
+    let kmod_ok = unsafe { crate::kmod::selftest() };
+    uart::flush();
+    let _ = kmod_ok;
+
+    // 10. Exercise the EL1 exception vector table + register-frame dump.
     crate::exception::trigger_breakpoint_selftest();
 
     println!("[boot] Kitsune foundation initialised. Entering idle loop.");

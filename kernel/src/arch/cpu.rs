@@ -156,6 +156,53 @@ pub unsafe fn enable_mmu() {
     asm!("isb", options(nomem, nostack));
 }
 
+/// Read CTR_EL0 (cache type register). `DminLine` is bits [19:16].
+#[inline(always)]
+pub fn read_ctr_el0() -> u64 {
+    let v: u64;
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+/// Size of the smallest data-cache line, in bytes (`4 << DminLine`).
+#[inline(always)]
+pub fn dcache_line_size() -> u64 {
+    let dminline = (read_ctr_el0() >> 16) & 0xf;
+    4u64 << dminline
+}
+
+/// Clean and invalidate the data cache for `[va, va+len)` out to the point of
+/// coherency.
+///
+/// Code written through a normal (cacheable) mapping must reach memory before
+/// the instruction cache is invalidated, otherwise the core may fetch stale
+/// instructions.
+///
+/// # Safety
+/// `va`/`len` must cover mapped, readable memory.
+pub unsafe fn clean_dcache_range(va: u64, len: u64) {
+    let line = dcache_line_size();
+    if line == 0 || len == 0 {
+        return;
+    }
+    let mut line_va = va & !(line - 1);
+    let end = va.wrapping_add(len);
+    while line_va < end {
+        asm!("dc civac, {}", in(reg) line_va, options(nostack));
+        line_va = line_va.wrapping_add(line);
+    }
+    asm!("dsb ish", options(nomem, nostack));
+}
+
+/// Invalidate the entire instruction cache and serialise the pipeline.
+///
+/// The sequence is `dsb ish` + `ic iallu` + `dsb ish` + `isb`: wait for prior
+/// stores, drop every cached instruction line, wait again, then resynchronise.
+#[inline(always)]
+pub unsafe fn invalidate_icache_all() {
+    asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nomem, nostack));
+}
+
 /// Read CNTPCT_EL0 (monotonic counter).
 #[inline(always)]
 pub fn cntpct_el0() -> u64 {

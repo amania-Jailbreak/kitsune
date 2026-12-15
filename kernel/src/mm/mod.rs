@@ -21,6 +21,7 @@
 //! Licence: MIT OR Apache-2.0.
 
 pub mod desc;
+pub mod module;
 pub mod paging;
 pub mod uaccess;
 pub mod vm;

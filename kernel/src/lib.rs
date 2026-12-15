@@ -21,6 +21,7 @@ pub mod boot;
 pub mod drivers;
 pub mod exception;
 pub mod exec;
+pub mod kmod;
 pub mod macho;
 pub mod mm;
 pub mod syscall;

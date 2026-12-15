@@ -42,6 +42,17 @@ against the specifications in `../specs/`.
 | EL0 syscall stub page (`_write`, `_exit`, `_strlen`, `___stack_chk_fail`) | `src/exec/stubs.rs` | `10_syscall_abi` |
 | Five-segment `MH_EXECUTE` with fixups, generated at build time | `build.rs` | `macho_loader` |
 
+### Milestone 2B — loadable AArch64 kernel modules (`.ko`) + Linux KPI bridge
+
+| Area | Files | Spec source |
+|---|---|---|
+| Kernel-space module/heap windows (`module_alloc` equivalent), per-page permission rewrite, `ic iallu` maintenance | `src/mm/module.rs`, `src/arch/cpu.rs` | task brief (`vmalloc`/`module_alloc` semantics) |
+| ELF64 `ET_REL` reader: identification check, section headers, sections, `SHT_SYMTAB`/`SHT_STRTAB`, `SHT_RELA` | `src/kmod/elf.rs` | ELF for the Arm 64-bit Architecture (AArch64) |
+| Section layout, symbol resolution, relocation application, final protection | `src/kmod/loader.rs` | same |
+| KPI symbol table, variadic `printk`/`_printk` formatter, `kmalloc`/`kfree`, `ioremap`, string helpers | `src/kmod/kpi.rs`, `src/kmod/kpi_printk.S` | Linux KPI names |
+| Module table, `init_module`/`cleanup_module` lifecycle, rollback | `src/kmod/mod.rs` | task brief |
+| Three `ET_REL` test objects generated at build time | `build.rs` | — |
+
 ## Layout guarantees
 
 Every ABI struct carries `const _: () = assert!(...)` checks pinning its size,
@@ -158,6 +169,106 @@ Hello from Kitsune EL0 (segments+chained fixups)!
 `__TEXT` address (0x1_0000_0000), so the slide is a large negative offset and
 `vmaddr + slide` wraps into the window.
 
+## Milestone 2B result
+
+The kernel can now load a relocatable AArch64 object and run its entry point in
+EL1:
+
+* **Kernel module memory** – `src/mm/module.rs` reserves two windows above the
+  kernel image, `0x4100_0000..0x4200_0000` for module images and
+  `0x4200_0000..0x4300_0000` for the heap. `module_alloc` takes a contiguous run
+  of pool frames and maps it page-aligned; because the window sits within
+  16 MiB of kernel text, a module's `R_AARCH64_CALL26` to a kernel function is
+  always inside the ±128 MiB branch range. `module_protect` rewrites the leaf
+  descriptors to `rw-`/`r--`/`r-x`, runs `tlbi vaae1is` per page and, for code,
+  cleans the range (`dc civac`) and completes with `ic iallu` + `dsb ish` +
+  `isb`.
+* **ELF64 `ET_REL` loader** – `src/kmod/elf.rs` validates `ELFCLASS64`,
+  `ELFDATA2LSB`, `EV_CURRENT`, `ET_REL` (1) and `EM_AARCH64` (183), then exposes
+  bounds-checked access to section headers, symbols and relocation entries.
+  Every malformed header shape has a dedicated error value, and the parser
+  self-test corrupts one field at a time to prove it.
+* **Sections and symbols** – `src/kmod/loader.rs` places every `SHF_ALLOC`
+  section on its own page run (so permissions are exact, never W^X), copies
+  `PROGBITS` contents, zero-fills `SHT_NOBITS` (`.bss`), and resolves symbols as
+  `base + section_offset + st_value`. `SHN_UNDEF` symbols go to the KPI table;
+  `SHN_ABS` values are taken verbatim.
+* **Relocations** – `R_AARCH64_NONE`, `ABS64`, `ABS32`, `PREL64`, `PREL32`,
+  `ADR_PREL_PG_HI21`, `ADD_ABS_LO12_NC`, `LDST8/16/32/64/128_ABS_LO12_NC`,
+  `JUMP26`, `CALL26` and `MOVW_UABS_G0..G3` are applied with range, alignment
+  and overflow checks; an unsupported type, an out-of-range branch or a
+  mis-aligned `LDST` immediate aborts the load and releases the image.
+* **Linux KPI bridge** – `src/kmod/kpi.rs` resolves `printk`/`_printk`,
+  `kmalloc`/`__kmalloc`, `kzalloc`, `kcalloc`, `kfree`, `ioremap`, `iounmap`,
+  `memset`, `memcpy`, `memmove`, `strlen`, `strcmp` and `__stack_chk_fail`.
+  `printk` is variadic, which Rust cannot express for AAPCS64, so
+  `kpi_printk.S` spills `x0..x7` and calls a Rust formatter that strips the
+  `\x01` + `'0'..'7'` log-level prefix and understands `%s`, `%c`, `%d`, `%u`,
+  `%x`, `%X`, `%p`, `%%` and the `l` modifier. A missing symbol aborts the load
+  before any module code runs and the boot log names every missing symbol.
+* **Lifecycle** – `src/kmod/mod.rs` keeps an eight-slot table
+  (name, base, size, pages, entry points, state, init result). `load` calls
+  `init_module` (or the `.init.text` head when the symbol is absent) and rolls
+  the image back — frames released, slot cleared — for any non-zero result.
+  `unload` calls `cleanup_module`, then releases the mapping.
+
+### Embedded test objects
+
+`build.rs` synthesises three objects; the instruction words were produced with
+`llvm-mc -triple=aarch64-none-elf` and every relocation site is re-checked at
+build time (offsets inside the target section, immediate fields still zeroed).
+
+| Object | Purpose |
+|---|---|
+| `kmod_demo.ko` | `.init.text`/`.exit.text`/`.rodata`/`.data`/`.bss`/`.modinfo`; 34 + 5 + 3 relocations covering `ADRP` + `ADD_ABS_LO12_NC` string references, `LDST8/16/32/64` scalar loads, `MOVW_UABS_G0..G3` address synthesis, `ABS64` pointer in `.data`, `PREL32`/`PREL64` deltas, and `CALL26` into `_printk`, `strlen`, `kmalloc`, `kfree`, `memset` |
+| `kmod_fail.ko` | No `init_module` symbol, so the loader uses the `.init.text` head, which returns `-EINVAL` — exercises rollback and frame release |
+| `kmod_unsym.ko` | Imports `kpi_nonexistent_helper` — the load must be refused with the name reported |
+
+`kmod_demo.ko` also verifies its own relocations at run time: it compares the
+`ADRP`+`ADD` address of `.bss` against the same address rebuilt from
+`MOVW_UABS_G0..G3`, checks `.bss` is zero-filled, checks the `ABS64` pointer in
+`.data` against the `ADRP`+`ADD` address of the same string, compares the
+`PREL32`/`PREL64` fields with live `S - P` subtractions, and returns the
+accumulator — 0 only when every check passed.
+
+Expected (abridged) serial output:
+
+```text
+[kmod] ELF64 ET_REL loadable-module loader + Linux KPI bridge
+> kmod: windows module [0x41000000..0x42000000) heap [0x42000000..0x43000000) mapped 0p/0p
+[kmod] kpi selftest: 15 symbol(s), heap 0p -> 0p (kmalloc/kfree balanced), formatter OK
+[kmod] kpi ioremap selftest: PL011 UARTFR=0x90 via 0x42001000 (map OK, unmap OK)
+[kmod] kpi printk selftest: ok=7 hex=1234 d=-42 p=0xdead0000
+[kmod] unit checks: ELF header validation OK, KPI bridge OK
+
+[kmod] loading "2b-demo" (3360 bytes)
+> kmod: .init.text    [0x41000000..0x41000180) r-x   384 B
+> kmod: .exit.text    [0x41001000..0x41001028) r-x    40 B
+> kmod: .rodata       [0x41002000..0x4100207c) r--   124 B
+> kmod: .data         [0x41003000..0x41003020) rw-    32 B
+> kmod: .bss          [0x41004000..0x41004020) rw-    32 B (zfilled)
+> kmod: .modinfo      [0x41005000..0x41005019) r--    25 B
+> kmod: modinfo      license=MIT name=2b-demo
+> kmod: bind _printk    -> 0x4008087c (kpi)
+> kmod: bind kmalloc    -> 0x400895b4 (kpi)
+> kmod: .rela.init.text    -> .init.text  34 relocation(s)
+> kmod: .rela.exit.text    -> .exit.text  5 relocation(s)
+> kmod: .rela.data         -> .data       3 relocation(s)
+> kmod: image 0x41000000..0x41006000 6 section(s), 6 page(s), 42 reloc(s), 22 symbol(s), 5 import(s)
+> kmod: init init_module 0x41000000 (symbol), cleanup cleanup_module 0x41001000 (symbol)
+kmod: 2b-demo initialized (5 checks)
+kmod: word=123456789abcdef magic=deadbeef bss=0x41004000
+[kmod] "2b-demo" is live in slot 0 (1 module(s) loaded)
+[kmod] unloading "2b-demo" (6 page(s))
+kmod: 2b-demo unloaded
+[kmod] frames 24 -> 24 (module window released OK), 0 live
+[kmod] init_module("2b-fail") returned -22 (errno 22), rolling back
+[kmod] negative-return test: init returned -22 (EINVAL), rollback clean, frames 24 -> 24
+> kmod: missing symbol: kpi_nonexistent_helper
+[kmod] unresolved-symbol test: load refused, frames released: OK
+[kmod] MILESTONE 2B: PASS
+```
+
 ## Notes / scope
 
 * The specs state syscall *handler bodies* and the number→handler mapping live in
@@ -175,6 +286,13 @@ Hello from Kitsune EL0 (segments+chained fixups)!
   them.
 * Single core, no preemption, one user address space at a time. Frames of a
   previous user image are not reclaimed when a new image is loaded.
+* Module sections are page-aligned one per run, so permissions are exact at the
+  cost of padding; the module and heap windows are bump-allocated and never
+  reuse released virtual space. `SHN_COMMON`, compressed sections and
+  relocation types outside the supported set are rejected rather than guessed.
+* Variadic `printk` forwards the integer argument registers only: floating-point
+  varargs are not passed through, and width/precision modifiers are accepted
+  but ignored.
 
 ## Licence
 

@@ -554,6 +554,47 @@ pub unsafe fn update_user_page_attrs(va: u64, a: Attributes) -> bool {
     true
 }
 
+// ---------------------------------------------------------------------------
+// Kernel-space mapping API (module / heap windows)
+// ---------------------------------------------------------------------------
+
+/// Map one page `va -> pa` at an arbitrary EL1 virtual address.
+///
+/// Unlike [`map_user_page_at`] this accepts any address the TTBR0 tables can
+/// reach, which is what the loadable-module and kernel-heap windows need. The
+/// page is mapped with the EL1 permissions carried by `a`; EL0 never sees it.
+pub unsafe fn map_kernel_page_at(va: u64, pa: u64, a: Attributes) -> bool {
+    let root_pa = (*core::ptr::addr_of!(ALLOC)).ttbr0_root_pa;
+    if root_pa == 0 {
+        return false;
+    }
+    if !map_page(root_pa, va, pa, a) {
+        return false;
+    }
+    tlbi_vaae1is(va);
+    true
+}
+
+/// Remove an EL1 mapping without releasing the backing frame.
+pub unsafe fn unmap_kernel_page(va: u64) -> bool {
+    let root = (*core::ptr::addr_of!(ALLOC)).ttbr0_root_pa;
+    if root == 0 {
+        return false;
+    }
+    let ok = unmap_page(root, va);
+    if ok {
+        tlbi_vaae1is(va);
+    }
+    ok
+}
+
+/// Re-program the permission bits of an already-mapped page at any EL1
+/// virtual address (same operation as [`update_user_page_attrs`], named for the
+/// kernel windows).
+pub unsafe fn update_kernel_page_attrs(va: u64, a: Attributes) -> bool {
+    update_user_page_attrs(va, a)
+}
+
 /// Decode an existing user leaf descriptor into `(pa, ap, uxn)` for diagnostics.
 pub fn user_page_bits(va: u64) -> Option<(u64, u64, bool)> {
     let root = ttbr0_root_pa();
