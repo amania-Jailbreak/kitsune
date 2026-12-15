@@ -31,6 +31,7 @@ use crate::arch::saved_state::{self, ArmSavedState64};
 
 pub mod bsd;
 pub mod mach;
+pub mod mach_vm;
 
 /// Outcome of one syscall: either a value (carry clear) or an errno (carry set).
 #[repr(C)]
@@ -188,6 +189,81 @@ pub fn dispatch_mach(index: u32, args: &[u64; 8], _set_x0: &mut dyn FnMut(&mut A
     }
     // Unimplemented trap: return a generic failure code (kern_return_t failure).
     MachRet { value: 5, error: true }
+}
+
+/// Drive the BSD virtual-memory handlers (`mmap` #197, `mprotect` #74,
+/// `munmap` #73) through the real dispatcher with synthetic frames.
+///
+/// This runs after the MMU is up: it maps two pages, changes their protection,
+/// releases them, and checks that a second `munmap` of the same range reports
+/// EINVAL with the carry flag set.
+pub fn vm_dispatch_selftest() {
+    println!("---------------------------------------------");
+    println!("[syscall] BSD virtual-memory handlers (#197/#74/#73)");
+
+    // mmap(addr=0, len=8192, PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE)
+    let mut mmap_frame = ArmSavedState64::zeroed();
+    mmap_frame.x[16] = 197;
+    mmap_frame.x[0] = 0;
+    mmap_frame.x[1] = 8192;
+    mmap_frame.x[2] = 3; // PROT_READ | PROT_WRITE
+    mmap_frame.x[3] = 0x1002; // MAP_ANON | MAP_PRIVATE
+    mmap_frame.x[4] = u64::MAX; // fd = -1
+    mmap_frame.x[5] = 0;
+    dispatch_from_frame(&mut mmap_frame);
+    let base = mmap_frame.x[0];
+    let mapped_ok = (mmap_frame.cpsr & (saved_state::PSR_C as u32)) == 0 && base != 0;
+    println!("[syscall] -> x0={:#x} carry={}", base, !mapped_ok);
+
+    // mprotect(base, 8192, PROT_READ)
+    let mut prot_frame = ArmSavedState64::zeroed();
+    prot_frame.x[16] = 74;
+    prot_frame.x[0] = base;
+    prot_frame.x[1] = 8192;
+    prot_frame.x[2] = 1; // PROT_READ
+    dispatch_from_frame(&mut prot_frame);
+    let prot_ok = (prot_frame.cpsr & (saved_state::PSR_C as u32)) == 0;
+    println!("[syscall] -> x0={} carry={}", prot_frame.x[0], !prot_ok);
+
+    // munmap(base, 8192) must release both frames
+    let before = crate::mm::paging::frames_in_use();
+    let mut munmap_frame = ArmSavedState64::zeroed();
+    munmap_frame.x[16] = 73;
+    munmap_frame.x[0] = base;
+    munmap_frame.x[1] = 8192;
+    dispatch_from_frame(&mut munmap_frame);
+    let after = crate::mm::paging::frames_in_use();
+    let unmap_ok = (munmap_frame.cpsr & (saved_state::PSR_C as u32)) == 0 && after + 2 == before;
+    println!(
+        "[syscall] -> x0={} frames {} -> {} carry={}",
+        munmap_frame.x[0],
+        before,
+        after,
+        !unmap_ok
+    );
+
+    // munmap of the same range again: nothing left to unmap => EINVAL + carry
+    let mut again_frame = ArmSavedState64::zeroed();
+    again_frame.x[16] = 73;
+    again_frame.x[0] = base;
+    again_frame.x[1] = 8192;
+    dispatch_from_frame(&mut again_frame);
+    let err_ok = (again_frame.cpsr & (saved_state::PSR_C as u32)) != 0
+        && again_frame.x[0] as i32 == errno::EINVAL;
+    println!(
+        "[syscall] double munmap -> x0={} (EINVAL={}) carry={}",
+        again_frame.x[0],
+        errno::EINVAL,
+        err_ok
+    );
+    println!(
+        "[syscall] VM handler self-test: {}",
+        if mapped_ok && prot_ok && unmap_ok && err_ok {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
 }
 
 /// Print a status summary of the dispatch tables.

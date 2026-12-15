@@ -1,6 +1,6 @@
-//! ARM64 MMU: 4 KB granule page tables (L0..L3), static page allocator and
-//! virtual-memory mapping for the kernel (EL1-only, identity-mapped) and user
-//! space (EL0, TTBR0).
+//! ARM64 MMU: 4 KB granule page tables (L0..L3), static frame allocator,
+//! virtual-memory-area bookkeeping and the VM operations shared by the BSD and
+//! Mach system-call families.
 //!
 //! All descriptor bit definitions and the TCR/MAIR/TTBR layouts come from
 //! `specs/arm64_mmu_exceptions.jsonl`:
@@ -23,10 +23,13 @@
 pub mod desc;
 pub mod paging;
 pub mod uaccess;
+pub mod vm;
+pub mod vma;
 
-pub use desc::{Attributes, MemAttr, PageEncoder};
 pub use desc::PAGE_SIZE;
+pub use desc::{Attributes, MemAttr, PageEncoder};
 pub use paging::{
     init_mmu, map_kernel_regions, map_user_page, translate, unmap_user_page, user_base, user_size,
     USER_BASE, USER_SIZE,
 };
+pub use vma::VmaKind;

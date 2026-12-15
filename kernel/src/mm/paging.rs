@@ -1,4 +1,4 @@
-//! Page tables, static physical-page allocator, and MMU bring-up.
+//! Page tables, static physical-frame allocator, and MMU bring-up.
 //!
 //! Strategy for QEMU `virt`:
 //!   * The image is linked low (0x4008_0000). VA[55:48]==0, so all kernel and
@@ -6,12 +6,16 @@
 //!   * Kernel RAM  0x4000_0000..0x4100_0000 : Normal, EL1-only (AP=00), UXN=1.
 //!   * PL011 UART  0x0900_0000             : Device, EL1-only, PXN/UXN=1.
 //!   * User window 0x1000_0000..0x1400_0000: EL0 pages, permissions chosen by
-//!     the loader (USER_RX / USER_RW / USER_RO).
+//!     the loader / the VM layer (USER_RX / USER_RW / USER_RO).
 //!   * TTBR1 is programmed (T1SZ + a valid empty top table) so TCR_EL1 is fully
 //!     specified; the kernel does not place anything there.
 //!
-//! All page-table tables and physical pages come from a static pool inside the
+//! All page-table tables and physical frames come from static pools inside the
 //! kernel image's `.bss`, which is identity-mapped as part of kernel RAM.
+//!
+//! Frame allocation is a bitmap allocator over the pool so that contiguous
+//! multi-page runs can be reserved (`alloc_pages`) and released again
+//! (`free_pages`) when a user mapping is torn down.
 //!
 //! Licence: MIT OR Apache-2.0.
 
@@ -24,7 +28,7 @@ pub const USER_BASE: u64 = 0x1000_0000;
 pub const USER_SIZE: u64 = 0x0400_0000; // 64 MiB
 pub const USER_END: u64 = USER_BASE + USER_SIZE;
 
-/// Kernel RAM window that we identity-map (covers image, pool, boot stack).
+/// Kernel RAM window that we identity-map (covers image, pools, boot stack).
 pub const KERNEL_RAM_BASE: u64 = 0x4000_0000;
 pub const KERNEL_RAM_SIZE: u64 = 0x0100_0000; // 16 MiB (QEMU virt has 128MiB)
 
@@ -32,15 +36,15 @@ pub const KERNEL_RAM_SIZE: u64 = 0x0100_0000; // 16 MiB (QEMU virt has 128MiB)
 pub const UART_BASE: u64 = 0x0900_0000;
 
 // ---------------------------------------------------------------------------
-// Static physical-page / page-table allocator
+// Static physical-frame / page-table pools
 // ---------------------------------------------------------------------------
 
-/// Number of 4 KiB pages in the static pool. 256 pages = 1 MiB.
-const POOL_PAGES: usize = 256;
-/// Number of dedicated page-table pages. Each is 4 KiB.
-const TABLE_PAGES: usize = 64;
+/// Number of 4 KiB frames in the pool. 1024 pages = 4 MiB.
+pub const POOL_PAGES: usize = 1024;
+/// Number of dedicated page-table pages. Each is 4 KiB (512 entries).
+const TABLE_PAGES: usize = 128;
 
-/// Backing store for mapped physical pages.
+/// Backing store for mapped physical frames.
 #[repr(C, align(4096))]
 struct PagePool([u8; PAGE_SIZE * POOL_PAGES]);
 
@@ -51,20 +55,24 @@ struct TablePool([[u64; ENTRIES_PER_TABLE]; TABLE_PAGES]);
 static mut PAGE_POOL: PagePool = PagePool([0; PAGE_SIZE * POOL_PAGES]);
 static mut TABLE_POOL: TablePool = TablePool([[0; ENTRIES_PER_TABLE]; TABLE_PAGES]);
 
-/// Bump-allocator state.
+/// One bit per pool frame: 1 = allocated.
+const BITMAP_WORDS: usize = POOL_PAGES / 64;
+static mut PAGE_BITMAP: [u64; BITMAP_WORDS] = [0; BITMAP_WORDS];
+
+/// Bump-allocator state for page tables + the TTBR0 root pointer.
 struct Alloc {
-    /// next free physical page (index into PAGE_POOL)
-    page_next: usize,
     /// next free table (index into TABLE_POOL)
     table_next: usize,
     /// TTBR0 root table physical address (0 = not initialised)
     ttbr0_root_pa: u64,
+    /// Frames currently handed out (diagnostics).
+    frames_in_use: usize,
 }
 
 static mut ALLOC: Alloc = Alloc {
-    page_next: 0,
     table_next: 0,
     ttbr0_root_pa: 0,
+    frames_in_use: 0,
 };
 
 /// Physical address of a table slot at index `i`.
@@ -74,11 +82,31 @@ fn table_phys(i: usize) -> u64 {
     base + (i * TABLE_SIZE) as u64
 }
 
-/// Physical address of a page slot at index `i`.
+/// Physical address of a frame slot at index `i`.
 #[inline]
-fn page_phys(i: usize) -> u64 {
+fn frame_phys(i: usize) -> u64 {
     let base = unsafe { core::ptr::addr_of!(PAGE_POOL.0) as u64 };
     base + (i * PAGE_SIZE) as u64
+}
+
+#[inline]
+fn bitmap_get(i: usize) -> bool {
+    unsafe {
+        let bm = &*core::ptr::addr_of!(PAGE_BITMAP);
+        bm[i / 64] & (1u64 << (i % 64)) != 0
+    }
+}
+
+#[inline]
+fn bitmap_put(i: usize, used: bool) {
+    unsafe {
+        let bm = &mut *core::ptr::addr_of_mut!(PAGE_BITMAP);
+        if used {
+            bm[i / 64] |= 1u64 << (i % 64);
+        } else {
+            bm[i / 64] &= !(1u64 << (i % 64));
+        }
+    }
 }
 
 /// Allocate a zeroed page-table (returns its physical address).
@@ -90,22 +118,78 @@ unsafe fn alloc_table() -> Option<u64> {
     let idx = a.table_next;
     a.table_next += 1;
     let pa = table_phys(idx);
-    // Zero it via the identity mapping.
     core::ptr::write_bytes(pa as *mut u8, 0, TABLE_SIZE);
     Some(pa)
 }
 
-/// Allocate a zeroed 4 KiB data page (returns its physical address).
-pub unsafe fn alloc_page() -> Option<u64> {
-    let a = &mut *core::ptr::addr_of_mut!(ALLOC);
-    if a.page_next >= POOL_PAGES {
+/// Allocate `n` physically contiguous, zeroed 4 KiB frames.
+///
+/// Returns the physical address of the first frame, or `None` when the pool has
+/// no run that long left.
+pub unsafe fn alloc_pages(n: usize) -> Option<u64> {
+    if n == 0 || n > POOL_PAGES {
         return None;
     }
-    let idx = a.page_next;
-    a.page_next += 1;
-    let pa = page_phys(idx);
-    core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE);
-    Some(pa)
+    // First-fit scan for `n` consecutive free bits.
+    let mut start = 0usize;
+    'outer: while start + n <= POOL_PAGES {
+        for k in 0..n {
+            if bitmap_get(start + k) {
+                start += k + 1;
+                continue 'outer;
+            }
+        }
+        // Reserve the run.
+        for k in 0..n {
+            bitmap_put(start + k, true);
+        }
+        let pa = frame_phys(start);
+        core::ptr::write_bytes(pa as *mut u8, 0, n * PAGE_SIZE);
+        let a = &mut *core::ptr::addr_of_mut!(ALLOC);
+        a.frames_in_use += n;
+        return Some(pa);
+    }
+    None
+}
+
+/// Release `n` frames starting at physical address `pa`.
+pub unsafe fn free_pages(pa: u64, n: usize) {
+    if n == 0 || n > POOL_PAGES {
+        return;
+    }
+    let base = core::ptr::addr_of!(PAGE_POOL.0) as u64;
+    if pa < base {
+        return;
+    }
+    let off = (pa - base) as usize;
+    if off % PAGE_SIZE != 0 {
+        return;
+    }
+    let first = off / PAGE_SIZE;
+    if first + n > POOL_PAGES {
+        return;
+    }
+    for k in 0..n {
+        bitmap_put(first + k, false);
+    }
+    core::ptr::write_bytes(pa as *mut u8, 0, n * PAGE_SIZE);
+    let a = &mut *core::ptr::addr_of_mut!(ALLOC);
+    a.frames_in_use = a.frames_in_use.saturating_sub(n);
+}
+
+/// Allocate a single zeroed 4 KiB frame.
+pub unsafe fn alloc_page() -> Option<u64> {
+    alloc_pages(1)
+}
+
+/// Number of pool frames currently allocated.
+pub fn frames_in_use() -> usize {
+    unsafe { (*core::ptr::addr_of!(ALLOC)).frames_in_use }
+}
+
+/// Total frames in the pool.
+pub const fn frames_total() -> usize {
+    POOL_PAGES
 }
 
 // ---------------------------------------------------------------------------
@@ -119,8 +203,7 @@ unsafe fn table_at(pa: u64) -> &'static mut [u64; ENTRIES_PER_TABLE] {
 }
 
 /// Walk/create tables down to the given level for `va`, returning the table at
-/// `level` and its index. `levels_to_walk` indicates how many intermediate
-/// tables to create (0 = root already at level 0).
+/// `level` and its index.
 ///
 /// For a 4-level (L0..L3) map with T0SZ=16 (48-bit):
 ///   L0 idx = VA[47:39], L1 = VA[38:30], L2 = VA[29:21], L3 = VA[20:12].
@@ -147,7 +230,7 @@ unsafe fn ensure_table(
     Some((pa, index_at(level, va)))
 }
 
-/// Map a single 4 KiB page `va -> pa` with attributes `a` into TTBR0.
+/// Map a single 4 KiB page `va -> pa` with attributes `a` into the given root.
 pub unsafe fn map_page(root_pa: u64, va: u64, pa: u64, a: Attributes) -> bool {
     let (leaf_pa, idx) = match ensure_table(root_pa, va, 3) {
         Some(v) => v,
@@ -158,7 +241,7 @@ pub unsafe fn map_page(root_pa: u64, va: u64, pa: u64, a: Attributes) -> bool {
     true
 }
 
-/// Remove a user mapping (zero the leaf descriptor). Does not free pages.
+/// Remove a mapping (zero the leaf descriptor). Does not free pages.
 pub unsafe fn unmap_page(root_pa: u64, va: u64) -> bool {
     let mut pa = root_pa;
     for level in 0..3 {
@@ -177,6 +260,26 @@ pub unsafe fn unmap_page(root_pa: u64, va: u64) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Return the leaf descriptor for `va` (None when unmapped).
+pub unsafe fn leaf_descriptor(root_pa: u64, va: u64) -> Option<u64> {
+    let mut pa = root_pa;
+    for level in 0..3 {
+        let idx = index_at(level, va);
+        let desc = *((pa as *const u64).add(idx));
+        if !is_valid(desc) || !is_table_or_block(desc) {
+            return None;
+        }
+        pa = table_target(desc);
+    }
+    let idx = index_at(3, va);
+    let desc = *((pa as *const u64).add(idx));
+    if is_valid(desc) {
+        Some(desc)
+    } else {
+        None
     }
 }
 
@@ -232,8 +335,6 @@ pub unsafe fn init_mmu() {
     }
 
     // 2. Identity-map kernel RAM (Normal RW, EL1-only, non-executable by user).
-    //    Use KERNEL_RX-like attributes that also permit EL1 execute so the
-    //    kernel's own code keeps running.
     let kernel_attr = Attributes {
         ap: Ap::KernelRw,
         mem: MemAttr::Normal,
@@ -292,6 +393,12 @@ pub unsafe fn init_mmu() {
         USER_BASE,
         USER_END
     );
+    crate::println!(
+        "> mm: frame pool {} pages ({} MiB), {} free",
+        frames_total(),
+        frames_total() * PAGE_SIZE / (1024 * 1024),
+        frames_total() - frames_in_use()
+    );
 }
 
 /// Map `size` bytes of `pa` at `va` using 4 KiB pages with attributes `a`.
@@ -307,6 +414,30 @@ unsafe fn map_region(root: u64, va: u64, pa: u64, size: u64, a: Attributes) {
 /// separately so callers can re-map if desired.
 pub unsafe fn map_kernel_regions() {
     // No-op placeholder: init_mmu performs the identity mapping.
+}
+
+// ---------------------------------------------------------------------------
+// TLB maintenance
+// ---------------------------------------------------------------------------
+
+/// Invalidate one VA in the inner-shareable TLB and serialise.
+///
+/// Per the requirement: `tlbi vaae1is` + `dsb ish` + `isb`.
+pub unsafe fn tlbi_vaae1is(va: u64) {
+    let arg = (va >> 12) & 0x0000_ffff_ffff_ffff;
+    asm!(
+        "dsb ishst",
+        "tlbi vaae1is, {}",
+        "dsb ish",
+        "isb",
+        in(reg) arg,
+        options(nomem, nostack)
+    );
+}
+
+/// Invalidate the whole EL1/EL0 TLB.
+pub unsafe fn flush_tlb() {
+    asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nomem, nostack));
 }
 
 // ---------------------------------------------------------------------------
@@ -336,15 +467,27 @@ pub fn translate(va: u64) -> Option<u64> {
     Some((d & OA_MASK_4K) | (va & (PAGE_SIZE as u64 - 1)))
 }
 
-/// Map one user page at virtual address `va` (must lie in the user window) with
-/// the given attributes. Allocates a physical page and copies `data` into it
-/// (if `data` is Some). Returns the mapped VA on success.
-pub unsafe fn map_user_page(va: u64, a: Attributes, data: Option<&[u8]>) -> Option<u64> {
+/// Map one already-allocated frame at user virtual address `va`.
+pub unsafe fn map_user_page_at(va: u64, pa: u64, a: Attributes) -> bool {
     if va < USER_BASE || va + PAGE_SIZE as u64 > USER_END {
-        return None;
+        return false;
     }
     let root_pa = (*core::ptr::addr_of!(ALLOC)).ttbr0_root_pa;
     if root_pa == 0 {
+        return false;
+    }
+    if !map_page(root_pa, va, pa, a) {
+        return false;
+    }
+    tlbi_vaae1is(va);
+    true
+}
+
+/// Map one user page at virtual address `va` (must lie in the user window) with
+/// the given attributes. Allocates a physical frame and copies `data` into it
+/// (if `data` is Some). Returns the mapped VA on success.
+pub unsafe fn map_user_page(va: u64, a: Attributes, data: Option<&[u8]>) -> Option<u64> {
+    if va < USER_BASE || va + PAGE_SIZE as u64 > USER_END {
         return None;
     }
     let pa = alloc_page()?;
@@ -352,18 +495,73 @@ pub unsafe fn map_user_page(va: u64, a: Attributes, data: Option<&[u8]>) -> Opti
         let n = src.len().min(PAGE_SIZE);
         core::ptr::copy_nonoverlapping(src.as_ptr(), pa as *mut u8, n);
     }
-    if !map_page(root_pa, va, pa, a) {
+    if !map_user_page_at(va, pa, a) {
+        free_pages(pa, 1);
         return None;
     }
     Some(va)
 }
 
+/// Remove a user mapping (does not free the frame).
 pub unsafe fn unmap_user_page(va: u64) -> bool {
     let root = (*core::ptr::addr_of!(ALLOC)).ttbr0_root_pa;
     if root == 0 {
         return false;
     }
-    unmap_page(root, va)
+    let ok = unmap_page(root, va);
+    if ok {
+        tlbi_vaae1is(va);
+    }
+    ok
+}
+
+/// Remove a user mapping and release the frame that backed it.
+pub unsafe fn unmap_user_page_and_free(va: u64) -> bool {
+    let root = (*core::ptr::addr_of!(ALLOC)).ttbr0_root_pa;
+    if root == 0 {
+        return false;
+    }
+    let pa = match leaf_descriptor(root, va) {
+        Some(d) => d & OA_MASK_4K,
+        None => return false,
+    };
+    if !unmap_page(root, va) {
+        return false;
+    }
+    tlbi_vaae1is(va);
+    free_pages(pa, 1);
+    true
+}
+
+/// Re-program the permission bits of an existing user page.
+///
+/// The output address and memory-attribute index are preserved; only AP, PXN
+/// and UXN change. The TLB entry for `va` is invalidated afterwards.
+pub unsafe fn update_user_page_attrs(va: u64, a: Attributes) -> bool {
+    let root = (*core::ptr::addr_of!(ALLOC)).ttbr0_root_pa;
+    if root == 0 {
+        return false;
+    }
+    let old = match leaf_descriptor(root, va) {
+        Some(d) => d,
+        None => return false,
+    };
+    let pa = old & OA_MASK_4K;
+    if !map_page(root, va, pa, a) {
+        return false;
+    }
+    tlbi_vaae1is(va);
+    true
+}
+
+/// Decode an existing user leaf descriptor into `(pa, ap, uxn)` for diagnostics.
+pub fn user_page_bits(va: u64) -> Option<(u64, u64, bool)> {
+    let root = ttbr0_root_pa();
+    if root == 0 {
+        return None;
+    }
+    let d = unsafe { leaf_descriptor(root, va)? };
+    Some((d & OA_MASK_4K, (d >> PTE_AP_SHIFT) & 0x3, d & PTE_XN_UXN != 0))
 }
 
 // ---------------------------------------------------------------------------
@@ -380,9 +578,4 @@ pub fn user_size() -> u64 {
 /// Return the TTBR0 root physical address (0 if not initialised).
 pub fn ttbr0_root_pa() -> u64 {
     unsafe { (*core::ptr::addr_of!(ALLOC)).ttbr0_root_pa }
-}
-
-/// Flush the TLB (all, inner shareable) after page-table changes.
-pub unsafe fn flush_tlb() {
-    asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb", options(nomem, nostack));
 }

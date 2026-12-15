@@ -1,8 +1,17 @@
-//! BSD syscall handlers for the EL0 milestone.
+//! BSD syscall handlers.
 //!
-//! These implement the small set required to run the embedded Mach-O test
-//! program: `write`, `exit`, `getpid`, `issetugid`, `getuid`/`geteuid` and a few
-//! basic inquiry syscalls.
+//! These implement the set required to run the embedded Mach-O test program
+//! (`write`, `exit`, `getpid`, `issetugid`, `getuid`/`geteuid` and a few basic
+//! inquiry syscalls) plus the virtual-memory family (`mmap`, `munmap`,
+//! `mprotect`) that Milestone 2C needs.
+//!
+//! Syscall numbers and flag values follow `bsd_syscalls.jsonl`,
+//! `bsd_syscalls_extended.jsonl` (`mmap_prot_and_flags`) and `mach_ipc_vm.jsonl`
+//! (`vm_prot_t`); the flag semantics are the BSD `mmap(2)` ones:
+//!
+//!   mmap(addr, len, prot, flags, fd, pos)   #197
+//!   munmap(addr, len)                       #73
+//!   mprotect(addr, len, prot)               #74
 //!
 //! ABI (from `10_syscall_abi.jsonl` / `11_errno_convention.jsonl`):
 //!   - arguments in x0..x7, result in x0;
@@ -12,9 +21,12 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
+use crate::abi::constants::mmap_flags::{MAP_ANON, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
 use crate::abi::errno;
 use crate::drivers::uart;
 use crate::mm::uaccess;
+use crate::mm::vm::{self as vmops, PROT_ALL};
+use crate::mm::vma::VmaKind;
 use crate::syscall::{register_bsd, SyscallResult};
 
 // stdin / stdout / stderr are the console.
@@ -162,6 +174,141 @@ fn h_gettimeofday(args: &[u64; 8]) -> SyscallResult {
     SyscallResult::ok(0)
 }
 
+/// Render a `VM_PROT_*` mask as `rwx`.
+fn prot_str(prot: i32) -> [char; 3] {
+    [
+        if prot & 1 != 0 { 'r' } else { '-' },
+        if prot & 2 != 0 { 'w' } else { '-' },
+        if prot & 4 != 0 { 'x' } else { '-' },
+    ]
+}
+
+/// mmap(addr, len, prot, flags, fd, pos) — map anonymous zeroed memory.
+///
+/// The kernel has no file-backed objects yet, so `MAP_ANON` is required; a
+/// request without it is rejected with EINVAL rather than silently mapping
+/// unrelated file contents. `MAP_FIXED` honours the requested address (and
+/// replaces what was there), otherwise an unused page-aligned range in the user
+/// window is chosen and its base returned.
+fn h_mmap(args: &[u64; 8]) -> SyscallResult {
+    let addr = args[0];
+    let len = args[1];
+    let prot = args[2] as i32;
+    let flags = args[3] as i32;
+
+    if flags & MAP_ANON == 0 {
+        // No vnode-backed mappings: MAP_FILE / fd mappings are unsupported.
+        crate::println!(
+            "[syscall] mmap(flags={:#x}) rejected: MAP_ANON required",
+            flags
+        );
+        return SyscallResult::err(errno::EINVAL);
+    }
+    if len == 0 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    if prot & !PROT_ALL != 0 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    let _ = (MAP_SHARED, MAP_PRIVATE); // both are accepted for anonymous memory
+    let fixed = flags & MAP_FIXED != 0;
+    let p = prot_str(prot);
+    let res = unsafe {
+        vmops::map_anon(
+            addr,
+            len,
+            prot,
+            fixed,
+            VmaKind::Anon,
+            if fixed { "mmap.fixed" } else { "mmap" },
+        )
+    };
+    match res {
+        Ok(base) => {
+            crate::println!(
+                "[syscall] mmap(hint={:#x}, len={}, prot={}{}{}, flags={:#x}) -> {:#x}",
+                addr,
+                len,
+                p[0],
+                p[1],
+                p[2],
+                flags,
+                base
+            );
+            uart::flush();
+            SyscallResult::ok(base)
+        }
+        Err(e) => {
+            crate::println!(
+                "[syscall] mmap(hint={:#x}, len={}, prot={}{}{}) failed: errno={}",
+                addr,
+                len,
+                p[0],
+                p[1],
+                p[2],
+                e
+            );
+            uart::flush();
+            SyscallResult::err(e)
+        }
+    }
+}
+
+/// munmap(addr, len) — unmap `[addr, addr+len)` and release its frames.
+fn h_munmap(args: &[u64; 8]) -> SyscallResult {
+    let addr = args[0];
+    let len = args[1];
+    match unsafe { vmops::unmap(addr, len) } {
+        Ok(()) => {
+            crate::println!("[syscall] munmap(addr={:#x}, len={}) -> 0", addr, len);
+            uart::flush();
+            SyscallResult::ok(0)
+        }
+        Err(e) => {
+            crate::println!(
+                "[syscall] munmap(addr={:#x}, len={}) failed: errno={}",
+                addr,
+                len,
+                e
+            );
+            uart::flush();
+            SyscallResult::err(e)
+        }
+    }
+}
+
+/// mprotect(addr, len, prot) — rewrite page permissions of a live mapping.
+fn h_mprotect(args: &[u64; 8]) -> SyscallResult {
+    let addr = args[0];
+    let len = args[1];
+    let prot = args[2] as i32;
+    let p = prot_str(prot);
+    match unsafe { vmops::protect(addr, len, prot) } {
+        Ok(()) => {
+            crate::println!(
+                "[syscall] mprotect(addr={:#x}, len={}, prot={}{}{}) -> 0",
+                addr,
+                len,
+                p[0],
+                p[1],
+                p[2]
+            );
+            uart::flush();
+            SyscallResult::ok(0)
+        }
+        Err(e) => {
+            crate::println!(
+                "[syscall] mprotect(addr={:#x}, len={}) failed: errno={}",
+                addr,
+                len,
+                e
+            );
+            uart::flush();
+            SyscallResult::err(e)
+        }
+    }
+}
+
 /// Register the handlers used by the milestone. Called once during boot.
 pub fn install_demo_handlers() {
     register_bsd(1, h_exit); // exit
@@ -175,4 +322,7 @@ pub fn install_demo_handlers() {
     register_bsd(43, h_getegid); // getegid
     register_bsd(116, h_gettimeofday); // gettimeofday
     register_bsd(327, h_issetugid); // issetugid
+    register_bsd(73, h_munmap); // munmap
+    register_bsd(74, h_mprotect); // mprotect
+    register_bsd(197, h_mmap); // mmap
 }

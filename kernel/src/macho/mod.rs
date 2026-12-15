@@ -1,15 +1,17 @@
-//! Mach-O 64-bit header / segment parser skeleton.
+//! Mach-O 64-bit header / segment parser and chained-fixups resolver.
 //!
 //! The layout constants and structure sizes come verbatim from
 //! `macho_loader.jsonl` and `21_image_headers.jsonl`; this module reuses the
-//! asserted `abi::structs` types. It performs bounds-checked, read-only parsing
-//! of an in-memory Mach-O image and never executes or relocates anything.
+//! asserted `abi::structs` types. Parsing is bounds-checked and read-only;
+//! relocation lives in [`fixups`].
 //!
 //! Licence: MIT OR Apache-2.0.
 
 use crate::abi::constants::*;
 use crate::abi::structs::*;
 use core::mem::size_of;
+
+pub mod fixups;
 
 /// Maximum number of load commands we walk before bailing (safety).
 pub const MAX_LOAD_COMMANDS: u32 = 8192;

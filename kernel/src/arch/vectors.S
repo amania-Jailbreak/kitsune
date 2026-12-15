@@ -3,8 +3,9 @@
  *
  * 16 entries * 128 bytes, table aligned to 2048. VBAR_EL1 = __exception_vectors.
  *
- * Each entry sets (kind, origin) in x0/x1, hops to `exc_common`, which saves an
- * arm_saved_state64 frame (288 bytes) and calls
+ * Each entry stashes the guest's x0..x3 on the kernel stack, passes (kind,
+ * origin) in x0/x1 and hops to `exc_common`, which saves an arm_saved_state64
+ * frame (288 bytes) and calls
  *   rust_exception_handler(frame: *mut ArmSavedState64, kind: u32, origin: u32)
  *
  * Frame layout (arm_saved_state64, src/arch/saved_state.rs):
@@ -15,12 +16,21 @@
  *  272   far,      280 esr
  *  total = 288 bytes
  *
+ * Stack usage below the frame:
+ *   +288  kind (u32) / origin (u32) / pad        (16 bytes)
+ *   +304  stashed guest x0..x3                   (32 bytes)
+ *   FRAME_SIZE = 336 (16-byte aligned, so SP stays AAPCS-aligned)
+ *
  * SP handling:
  *   - origin 2/3 (lower EL, AArch64/AArch32): the interrupted context is EL0,
- *     its stack pointer lives in SP_EL0. We save SP_EL0 into frame.sp and run
- *     the handler on SP_EL1. On return we restore SP_EL0 and eret to EL0.
+ *     its stack pointer lives in SP_EL0. On exception entry from a lower EL the
+ *     CPU selects SP_EL1, so the frame and the stash live on the kernel stack;
+ *     SP_EL0 is saved into frame.sp and restored before eret.
  *   - origin 0 (current EL, SP0):  interrupted context uses SP_EL0 -> save it.
  *   - origin 1 (current EL, SPx):  interrupted uses SP_EL1 -> save sp+frame.
+ *
+ * No register is used as scratch for the guest GPRs, so every user register
+ * (including x27/x28) survives a syscall unchanged.
  *
  * User-exit trampoline:
  *   If the C handler sets `user_exit_requested`, exc_common does NOT eret to
@@ -30,8 +40,8 @@
  * Licence: MIT OR Apache-2.0.
  */
 
-/* Frame size = 288 (saved state) + 16 (scratch: kind, origin) = 304. */
-.equ FRAME_SIZE, 304
+.equ FRAME_SIZE, 336
+.equ STASH_SIZE, 32
 .equ OFF_SP,     248
 .equ OFF_PC,     256
 .equ OFF_CPSR,   264
@@ -75,14 +85,16 @@ ventry vec_serr_lower_a32
 .size __exception_vectors, . - __exception_vectors
 
 /*
- * Trampolines. Stash guest x0/x1 in x27/x28, then pass kind in x0, origin in
- * x1 and branch to exc_common. (x27/x28 are restored as-is; user code must not
- * rely on them surviving an SVC.)
+ * Trampolines. Push the guest's x0..x3 on the (kernel) stack, then pass kind in
+ * x0, origin in x1 and branch to exc_common. The guest registers are read back
+ * from the stash, so nothing is lost.
  */
 .macro make_entry kind, origin
     .balign 4
-    mov x27, x0
-    mov x28, x1
+    /* Pre-decrement pushes: the last push lands lowest, so push x2/x3 first to
+     * leave [sp] = x0/x1 and [sp+16] = x2/x3. */
+    stp x2, x3, [sp, #-16]!
+    stp x0, x1, [sp, #-16]!
     mov x0, #\kind
     mov x1, #\origin
     b   exc_common
@@ -110,7 +122,7 @@ vec_serr_lower_a32: make_entry 3, 3
 
 /* -------------------------------------------------------------------------
  * exc_common: save frame, call handler, restore, eret.
- * On entry: x0=kind, x1=origin, x27/x28 = original x0/x1.
+ * On entry: x0=kind, x1=origin, [sp..sp+32) = guest x0..x3.
  * ------------------------------------------------------------------------- */
 exc_common:
     sub sp, sp, #FRAME_SIZE
@@ -118,9 +130,13 @@ exc_common:
     str w0, [sp, #OFF_KIND]
     str w1, [sp, #OFF_ORIGIN]
 
-    /* x0..x28 (x0/x1 come from x27/x28) */
-    stp x27, x28, [sp, #0]      /* x0, x1 */
-    stp x2,  x3,  [sp, #16]
+    /* Guest x0..x3 come from the stash the vector stub pushed. */
+    add x9, sp, #FRAME_SIZE
+    ldp x0, x1, [x9]
+    ldp x2, x3, [x9, #16]
+
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
     stp x4,  x5,  [sp, #32]
     stp x6,  x7,  [sp, #48]
     stp x8,  x9,  [sp, #64]
@@ -133,24 +149,24 @@ exc_common:
     stp x22, x23, [sp, #176]
     stp x24, x25, [sp, #192]
     str x26,      [sp, #208]
-    stp x27, x28, [sp, #216]    /* x27/x28 (clobbered, informational) */
+    stp x27, x28, [sp, #216]
 
     /* fp, lr */
     stp x29, x30, [sp, #232]
 
     /* Save the interrupted stack pointer into frame.sp.
      * origin 2/3 (lower EL) or origin 0 (current EL, SP0): SP_EL0.
-     * origin 1 (current EL, SPx): SP_EL1 == sp + FRAME_SIZE. */
+     * origin 1 (current EL, SPx): SP_EL1 == sp + FRAME_SIZE + STASH_SIZE. */
     ldr w2, [sp, #OFF_ORIGIN]
     cbz w2, 1f                  /* origin==0 -> SP_EL0 */
     cmp w2, #1
-    b.eq 2f                     /* origin==1 -> SP+FRAME_SIZE */
+    b.eq 2f                     /* origin==1 -> SP + FRAME + STASH */
     /* origin==2 or 3: lower EL -> SP_EL0 */
 1:
     mrs x2, sp_el0
     b 3f
 2:
-    add x2, sp, #FRAME_SIZE
+    add x2, sp, #(FRAME_SIZE + STASH_SIZE)
 3:
     mrs x3, elr_el1
     stp x2, x3, [sp, #OFF_SP]   /* sp, pc */
@@ -196,20 +212,21 @@ exc_common:
     ldp x27, x28, [sp, #216]
     ldp x29, x30, [sp, #232]
     ldp x0,  x1,  [sp, #0]
+    ldp x2,  x3,  [sp, #16]
 
     /* For lower-EL returns, restore SP_EL0 from the saved frame. */
-    ldr w2, [sp, #OFF_ORIGIN]
-    cmp w2, #2
+    ldr w10, [sp, #OFF_ORIGIN]
+    cmp w10, #2
     b.lo 4f                     /* origins 0,1: not a lower-EL return */
-    ldr x2, [sp, #OFF_SP]
-    msr sp_el0, x2
+    ldr x10, [sp, #OFF_SP]
+    msr sp_el0, x10
 4:
-    add sp, sp, #FRAME_SIZE
+    add sp, sp, #(FRAME_SIZE + STASH_SIZE)
     eret
 
 /* -------------------------------------------------------------------------
  * user_exit_path: the user program called exit(); abandon the exception frame
- * and return to the kernel launcher via saved SP/PC globals.
+ * and return to the kernel launcher via the saved jmp_buf.
  * ------------------------------------------------------------------------- */
 user_exit_path:
     /* Consume the request so later exceptions do not re-trigger the handoff. */

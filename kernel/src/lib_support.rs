@@ -63,24 +63,80 @@ pub extern "C" fn kernel_main() -> ! {
     unsafe { crate::mm::init_mmu() };
     println!("[mm] MMU enabled. TCR_EL1 set, VBAR still {:#x}.", cpu::read_vbar_el1());
 
-    // 7. Load and run the embedded arm64 Mach-O test program at EL0.
+    // 7. Mach VM helpers + the Mach-trap reply path (needs the MMU up), then
+    //    the BSD VM syscall handlers through the real dispatcher.
     println!();
-    println!("[exec] loading embedded Mach-O test program ...");
+    unsafe { syscall::mach_vm::install_and_selftest() };
+    syscall::vm_dispatch_selftest();
+
+    // 8. Load and run the embedded multi-segment arm64 Mach-O test program at
+    //    EL0: segment mapping with an ASLR slide, chained-fixup relocation,
+    //    mmap/mprotect from the program itself, then exit(0). It runs twice —
+    //    once at a kernel-chosen ASLR base and once at an explicitly forced
+    //    base — to show that any load address works.
+    println!();
+    println!("[exec] loading embedded Mach-O test program (5 segments) ...");
     uart::flush();
-    let status = unsafe { crate::exec::run_test_program() };
+    let (aslr_status, aslr_img) = unsafe { crate::exec::run_test_program(None) };
+    uart::flush();
+    println!();
+    println!(
+        "[exec] re-loading the same image at a forced base {:#x} ...",
+        crate::mm::USER_BASE
+    );
+    uart::flush();
+    let (fixed_status, fixed_img) = unsafe {
+        crate::exec::run_test_program(Some(crate::mm::USER_BASE))
+    };
+    crate::exec::describe_regions();
+    crate::println!(
+        "> mm: frames in use after both EL0 runs: {}/{}",
+        crate::mm::paging::frames_in_use(),
+        crate::mm::paging::frames_total()
+    );
 
     println!();
     println!("==============================================");
-    if status == crate::exec::TEST_EXIT_CODE {
-        println!("[exec] EL0 program exited with status {} (EXPECTED).", status);
-        println!("[exec] MILESTONE 2A: PASS");
+    let mut ok = true;
+    for (label, status, img) in [
+        ("aslr ", aslr_status, aslr_img),
+        ("fixed", fixed_status, fixed_img),
+    ] {
+        match img {
+            Some(img) => {
+                let run_ok = status == crate::exec::TEST_EXIT_CODE
+                    && img.fixups.rebases >= 2
+                    && img.fixups.binds >= 2
+                    && img.segments >= 5;
+                ok &= run_ok;
+                println!(
+                    "[exec] {}: exit={} base={:#x} slide={} segments={} pages={} rebase={} bind={} ({} )",
+                    label,
+                    status,
+                    img.image_base,
+                    img.slide as i64,
+                    img.segments,
+                    img.mapped_pages,
+                    img.fixups.rebases,
+                    img.fixups.binds,
+                    if run_ok { "OK" } else { "NOT OK" }
+                );
+            }
+            None => {
+                ok = false;
+                println!("[exec] {}: image did not load", label);
+            }
+        }
+    }
+    if ok {
+        println!("[exec] MILESTONE 2C: PASS");
     } else {
-        println!("[exec] EL0 program exited with status {} (expected {}).", status, crate::exec::TEST_EXIT_CODE);
-        println!("[exec] MILESTONE 2A: FAIL");
+        println!("[exec] MILESTONE 2C: FAIL");
     }
     println!("==============================================");
+    uart::flush();
 
-    // 8. Exercise the EL1 exception vector table + register-frame dump.
+    // 9. Exercise the EL1 exception vector table + register-frame dump.
     crate::exception::trigger_breakpoint_selftest();
 
     println!("[boot] Kitsune foundation initialised. Entering idle loop.");
