@@ -3,3 +3,4 @@ kernel/target/
 target/
 *.img
 *.ipsw
+opencode.json
