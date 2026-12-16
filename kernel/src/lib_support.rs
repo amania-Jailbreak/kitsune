@@ -27,6 +27,14 @@ pub extern "C" fn kernel_main() -> ! {
     //     adds the EL0-only bits.
     unsafe { cpu::enable_el0_controls() };
 
+    // 1c. FEAT_PAuth (Armv8.3-A) and FEAT_BTI (Armv8.5-A): read the ID
+    //     registers and, when the CPU implements them, program the
+    //     pointer-authentication keys and opt EL0 in. Both writes are
+    //     read-modify-write on `SCTLR_EL1`, before `enable_mmu` adds its bits.
+    let crypto = cpu::crypto_features();
+    let pauth_enabled = unsafe { cpu::enable_pointer_auth(&crypto) };
+    let bti_enabled = unsafe { cpu::enable_bti(&crypto) };
+
     println!();
     println!("==============================================");
     println!("  {} kernel v{}", KERNEL_NAME, KERNEL_VERSION);
@@ -56,6 +64,33 @@ pub extern "C" fn kernel_main() -> ! {
         cpu::read_sctlr_el1(),
         (cpu::read_sctlr_el1() >> 14) & 1,
         (cpu::read_sctlr_el1() >> 15) & 1
+    );
+    println!(
+        "> ID_AA64ISAR1_EL1={:#010x} (APA={} API={} GPA={} GPI={})",
+        crypto.isar1,
+        crypto.apa(),
+        crypto.api(),
+        crypto.gpa(),
+        crypto.gpi()
+    );
+    println!(
+        "> ID_AA64ISAR2_EL1={:#010x} (APA3={} GPA3={}) ID_AA64PFR1_EL1={:#010x} (BT={})",
+        crypto.isar2,
+        crypto.apa3(),
+        crypto.gpa3(),
+        crypto.pfr1,
+        crypto.bt()
+    );
+    let ctl = cpu::read_sctlr_el1();
+    println!(
+        "> PAuth={} (EnIA={} EnIB={} EnDA={} EnDB={}) BTI={} (BT0={})",
+        if pauth_enabled { "enabled" } else { "unsupported" },
+        (ctl >> 31) & 1,
+        (ctl >> 30) & 1,
+        (ctl >> 27) & 1,
+        (ctl >> 13) & 1,
+        if bti_enabled { "enabled" } else { "unsupported" },
+        (ctl >> 35) & 1
     );
 
     // 2. Re-install the vector table via the typed helper (idempotent) and

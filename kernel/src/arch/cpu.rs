@@ -179,6 +179,249 @@ pub unsafe fn enable_el0_controls() {
     asm!("isb", options(nomem, nostack));
 }
 
+// ---- Pointer authentication (FEAT_PAuth) and BTI (FEAT_BTI) ---------------
+//
+// Armv8.3-A added pointer authentication, Armv8.5-A branch target
+// identification. `specs/` carries no record for either, so every field
+// position, mask and control bit below is the architectural definition from the
+// Arm Architecture Reference Manual (`ID_AA64ISAR1_EL1`, `ID_AA64ISAR2_EL1`,
+// `ID_AA64PFR1_EL1`, `SCTLR_EL1` and the `AP*Key` registers).
+
+/// Every `ID_AA64*` capability field is four bits wide and reads zero when the
+/// feature is absent.
+pub const ID_FIELD_MASK: u64 = 0xf;
+
+/// `ID_AA64ISAR1_EL1.GPA`, bits [27:24] and `.GPI`, bits [31:28]: generic-key
+/// pointer authentication.
+pub const ISAR1_GPA_SHIFT: u32 = 24;
+pub const ISAR1_GPI_SHIFT: u32 = 28;
+
+/// `ID_AA64ISAR1_EL1.APA`, bits [7:4] and `.API`, bits [11:8]: address-key
+/// pointer authentication.
+pub const ISAR1_APA_SHIFT: u32 = 4;
+pub const ISAR1_API_SHIFT: u32 = 8;
+
+/// `ID_AA64ISAR2_EL1.GPA3`, bits [11:8] and `.APA3`, bits [15:12]: the
+/// three-register form of the same two capability classes.
+pub const ISAR2_GPA3_SHIFT: u32 = 8;
+pub const ISAR2_APA3_SHIFT: u32 = 12;
+
+/// `ID_AA64PFR1_EL1.BT`, bits [3:0]: branch target identification.
+pub const PFR1_BT_SHIFT: u32 = 0;
+
+/// `SCTLR_EL1.EnIA`, bit 31: pointer authentication of instruction addresses
+/// with `APIAKey` (EL0 and EL1).
+pub const SCTLR_ENIA: u64 = 1 << 31;
+
+/// `SCTLR_EL1.EnIB`, bit 30: as `EnIA`, with `APIBKey`.
+pub const SCTLR_ENIB: u64 = 1 << 30;
+
+/// `SCTLR_EL1.EnDA`, bit 27: pointer authentication of data addresses with
+/// `APDAKey`.
+pub const SCTLR_ENDA: u64 = 1 << 27;
+
+/// `SCTLR_EL1.EnDB`, bit 13: as `EnDA`, with `APDBKey`.
+pub const SCTLR_ENDB: u64 = 1 << 13;
+
+/// `SCTLR_EL1.BT0`, bit 35: `BTI` is enabled for EL0, so an indirect branch to
+/// an EL0 page whose level-3 descriptor carries `GP` must land on a `BTI`
+/// instruction.
+pub const SCTLR_BT0: u64 = 1 << 35;
+
+/// Read `ID_AA64ISAR1_EL1` (instruction set attribute register 1).
+#[inline(always)]
+pub fn read_id_aa64isar1_el1() -> u64 {
+    let v: u64;
+    unsafe { asm!("mrs {}, id_aa64isar1_el1", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+/// Read `ID_AA64ISAR2_EL1` (instruction set attribute register 2).
+///
+/// The register is only defined from Armv8.4-A onwards; an older implementation
+/// may report it as zero or reject the access. The `S3_0_C0_C6_2` encoding is
+/// used instead of the alias so the build does not depend on how recent the
+/// assembler is.
+#[inline(always)]
+pub fn read_id_aa64isar2_el1() -> u64 {
+    let v: u64;
+    unsafe { asm!("mrs {}, S3_0_C0_C6_2", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+/// Read `ID_AA64PFR1_EL1` (processor feature register 1).
+#[inline(always)]
+pub fn read_id_aa64pfr1_el1() -> u64 {
+    let v: u64;
+    unsafe { asm!("mrs {}, id_aa64pfr1_el1", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+/// What the `FEAT_PAuth` / `FEAT_BTI` probe read out of the ID registers.
+///
+/// The raw words are kept so the boot log can print exactly what the CPU
+/// reported, and the accessors decode the architectural fields from them.
+#[derive(Clone, Copy, Default)]
+pub struct CryptoFeatures {
+    pub isar1: u64,
+    pub isar2: u64,
+    pub pfr1: u64,
+}
+
+impl CryptoFeatures {
+    fn field(word: u64, shift: u32) -> u64 {
+        (word >> shift) & ID_FIELD_MASK
+    }
+
+    /// `ID_AA64ISAR1_EL1.APA` [7:4].
+    pub fn apa(&self) -> u64 {
+        Self::field(self.isar1, ISAR1_APA_SHIFT)
+    }
+
+    /// `ID_AA64ISAR1_EL1.API` [11:8].
+    pub fn api(&self) -> u64 {
+        Self::field(self.isar1, ISAR1_API_SHIFT)
+    }
+
+    /// `ID_AA64ISAR1_EL1.GPA` [27:24].
+    pub fn gpa(&self) -> u64 {
+        Self::field(self.isar1, ISAR1_GPA_SHIFT)
+    }
+
+    /// `ID_AA64ISAR1_EL1.GPI` [31:28].
+    pub fn gpi(&self) -> u64 {
+        Self::field(self.isar1, ISAR1_GPI_SHIFT)
+    }
+
+    /// `ID_AA64ISAR2_EL1.GPA3` [11:8].
+    pub fn gpa3(&self) -> u64 {
+        Self::field(self.isar2, ISAR2_GPA3_SHIFT)
+    }
+
+    /// `ID_AA64ISAR2_EL1.APA3` [15:12].
+    pub fn apa3(&self) -> u64 {
+        Self::field(self.isar2, ISAR2_APA3_SHIFT)
+    }
+
+    /// `ID_AA64PFR1_EL1.BT` [3:0].
+    pub fn bt(&self) -> u64 {
+        Self::field(self.pfr1, PFR1_BT_SHIFT)
+    }
+
+    /// `FEAT_PAuth` is present when at least one of the six authentication
+    /// fields is non-zero (`0b0001` is what a plain Armv8.3-A implementation
+    /// reports; later architecture versions widen the field).
+    pub fn pauth(&self) -> bool {
+        self.apa() != 0
+            || self.api() != 0
+            || self.gpa() != 0
+            || self.gpi() != 0
+            || self.apa3() != 0
+            || self.gpa3() != 0
+    }
+
+    /// `FEAT_PAuth` with the address-key registers (`APIAKey`/`APIBKey`).
+    pub fn address_keys(&self) -> bool {
+        self.apa() != 0 || self.api() != 0 || self.apa3() != 0
+    }
+
+    /// `FEAT_PAuth` with the generic key (`APGAKey`).
+    pub fn generic_key(&self) -> bool {
+        self.gpa() != 0 || self.gpi() != 0 || self.gpa3() != 0
+    }
+
+    /// `FEAT_BTI` is present when `ID_AA64PFR1_EL1.BT` is non-zero.
+    pub fn bti(&self) -> bool {
+        self.bt() != 0
+    }
+}
+
+/// Probe the ID registers for pointer authentication and BTI.
+#[inline]
+pub fn crypto_features() -> CryptoFeatures {
+    CryptoFeatures {
+        isar1: read_id_aa64isar1_el1(),
+        isar2: read_id_aa64isar2_el1(),
+        pfr1: read_id_aa64pfr1_el1(),
+    }
+}
+
+// Fixed key material for the five 128-bit keys. The architecture only requires
+// that a key is not all zero (an all-zero key makes the signature of a pointer
+// whose modifier is also zero predictable); a real kernel draws them from a
+// boot entropy source, which this kernel does not have yet, so distinct
+// compile-time constants are used and the choice is reported at boot.
+const APIA_KEY_LO: u64 = 0x4b69_7473_756e_6541;
+const APIA_KEY_HI: u64 = 0x1f2e_3d4c_5b6a_7980;
+const APIB_KEY_LO: u64 = 0x4b69_7473_756e_6542;
+const APIB_KEY_HI: u64 = 0x2f3e_4d5c_6b7a_8901;
+const APDA_KEY_LO: u64 = 0x4b69_7473_756e_6544;
+const APDA_KEY_HI: u64 = 0x3f4e_5d6c_7b8a_9012;
+const APDB_KEY_LO: u64 = 0x4b69_7473_756e_6545;
+const APDB_KEY_HI: u64 = 0x4f5e_6d7c_8b9a_0123;
+const APGA_KEY_LO: u64 = 0x4b69_7473_756e_6547;
+const APGA_KEY_HI: u64 = 0x5f6e_7d8c_9ba0_1234;
+
+/// Program the five 128-bit keys.
+///
+/// The registers are written through their `S3_0_C2_C1_x` / `S3_0_C2_C2_x` /
+/// `S3_0_C2_C3_x` encodings rather than the `APIAKeyLo_EL1`-style aliases, so
+/// the source does not depend on how recently the assembler learned the names.
+///
+/// # Safety
+/// Writes EL1 system registers; requires `FEAT_PAuth` to be implemented.
+unsafe fn write_pauth_keys() {
+    asm!("msr S3_0_C2_C1_0, {}", in(reg) APIA_KEY_LO, options(nomem, nostack));
+    asm!("msr S3_0_C2_C1_1, {}", in(reg) APIA_KEY_HI, options(nomem, nostack));
+    asm!("msr S3_0_C2_C1_2, {}", in(reg) APIB_KEY_LO, options(nomem, nostack));
+    asm!("msr S3_0_C2_C1_3, {}", in(reg) APIB_KEY_HI, options(nomem, nostack));
+    asm!("msr S3_0_C2_C2_0, {}", in(reg) APDA_KEY_LO, options(nomem, nostack));
+    asm!("msr S3_0_C2_C2_1, {}", in(reg) APDA_KEY_HI, options(nomem, nostack));
+    asm!("msr S3_0_C2_C2_2, {}", in(reg) APDB_KEY_LO, options(nomem, nostack));
+    asm!("msr S3_0_C2_C2_3, {}", in(reg) APDB_KEY_HI, options(nomem, nostack));
+    asm!("msr S3_0_C2_C3_0, {}", in(reg) APGA_KEY_LO, options(nomem, nostack));
+    asm!("msr S3_0_C2_C3_1, {}", in(reg) APGA_KEY_HI, options(nomem, nostack));
+}
+
+/// Enable pointer authentication for EL0 and EL1 when the CPU implements it.
+///
+/// Writes the five keys and sets `SCTLR_EL1.EnIA|EnIB|EnDA|EnDB`; `SCTLR_EL1`
+/// is read-modify-written so the MMU/cache bits the kernel relies on survive.
+/// Returns `true` when the feature was detected and enabled.
+///
+/// # Safety
+/// Writes system registers; call once during boot, before any user context and
+/// before `enable_mmu` sets the bits it owns from the value it reads.
+pub unsafe fn enable_pointer_auth(f: &CryptoFeatures) -> bool {
+    if !f.pauth() {
+        return false;
+    }
+    write_pauth_keys();
+    let sctlr = read_sctlr_el1() | SCTLR_ENIA | SCTLR_ENIB | SCTLR_ENDA | SCTLR_ENDB;
+    asm!("msr sctlr_el1, {}", in(reg) sctlr, options(nomem, nostack));
+    asm!("isb", options(nomem, nostack));
+    true
+}
+
+/// Enable branch target identification at EL0 when the CPU implements it.
+///
+/// Sets `SCTLR_EL1.BT0`. Pages whose level-3 descriptor does not carry `GP`
+/// stay unguarded, so an indirect branch into ordinary image text is unaffected
+/// and `BTI` in a guarded page is only enforced where a mapping asks for it.
+/// Returns `true` when the feature was detected and enabled.
+///
+/// # Safety
+/// Writes `SCTLR_EL1`; call once during boot.
+pub unsafe fn enable_bti(f: &CryptoFeatures) -> bool {
+    if !f.bti() {
+        return false;
+    }
+    let sctlr = read_sctlr_el1() | SCTLR_BT0;
+    asm!("msr sctlr_el1, {}", in(reg) sctlr, options(nomem, nostack));
+    asm!("isb", options(nomem, nostack));
+    true
+}
+
 #[inline(always)]
 pub fn read_midr_el1() -> u64 {
     let v: u64;

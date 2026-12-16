@@ -12,6 +12,7 @@ against the specifications in `../specs/`.
 | PL011 UART (0x0900_0000) serial driver | `src/drivers/pl011.rs`, `src/drivers/uart.rs` | task brief |
 | ESR_EL1 decoding / register-frame dump | `src/exception/{mod,esr}.rs` | `esr_ec_encodings` |
 | EL0 architectural controls (`CPACR_EL1.FPEN`, `CNTKCTL_EL1.EL0PCTEN|EL0VCTEN`, `SCTLR_EL1.DZE|UCT`) | `src/arch/cpu.rs`, `src/boot/start.S` | ARMv8-A system-register definitions |
+| `FEAT_PAuth` / `FEAT_BTI` detection and EL0 opt-in (five 128-bit keys, `SCTLR_EL1.EnIA|EnIB|EnDA|EnDB`, `SCTLR_EL1.BT0`) | `src/arch/cpu.rs` | ARMv8.3-A / ARMv8.5-A system-register definitions |
 | ABI `#[repr(C)]` structs (with offset asserts) | `src/abi/structs.rs` | `abi_structs`, `macho_loader`, `mach_ipc_vm` |
 | Constants (LC_*, MH_*, vm_prot, msgh_bits, errno…) | `src/abi/constants.rs`, `src/abi/errno.rs` | spec tables |
 | BSD/Mach syscall & trap dispatch tables | `src/abi/dispatch.rs` | `bsd_syscalls_extended`, `mach_traps` |
@@ -128,9 +129,70 @@ Config lives in `.cargo/config.toml` (`target = "aarch64-unknown-none"`,
 ## Run
 
 ```sh
-qemu-system-aarch64 -machine virt -cpu cortex-a72 -nographic \
+qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
   -kernel target/aarch64-unknown-none/release/kitsune-kernel
 ```
+
+`-cpu max` is the recommended model because it is the one that implements
+`FEAT_PAuth` and `FEAT_BTI`, which is what the `arch::cpu` opt-in below acts on;
+`pauth-impdef=on` makes QEMU implement pointer authentication with the IMPDEF
+algorithm instead of the architected QARMA one. The older `-cpu cortex-a72`
+(Armv8.0-A) still runs every milestone and simply reports
+`PAuth=unsupported BTI=unsupported`.
+
+## `arch::cpu`: EL0 architectural controls, `FEAT_PAuth` and `FEAT_BTI`
+
+`kernel_main` calls three `arch::cpu` steps before the MMU comes up, each a
+read-modify-write so later bits are preserved:
+
+1. `enable_el0_controls` — `CPACR_EL1.FPEN`, `CNTKCTL_EL1.EL0PCTEN|EL0VCTEN`,
+   `SCTLR_EL1.DZE|UCT`.
+2. `enable_pointer_auth` — only when the ID registers report `FEAT_PAuth`.
+3. `enable_bti` — only when the ID registers report `FEAT_BTI`.
+
+Detection reads `ID_AA64ISAR1_EL1` (`APA` [7:4], `API` [11:8], `GPA` [27:24],
+`GPI` [31:28]), `ID_AA64ISAR2_EL1` (`GPA3` [11:8], `APA3` [15:12]) and
+`ID_AA64PFR1_EL1` (`BT` [3:0]); `PAuth` is present when any of the six
+authentication fields is non-zero, `BTI` when `BT` is non-zero. Nothing is
+written on a CPU that reports them absent, so an Armv8.0-A core keeps its old
+`SCTLR_EL1`. `ID_AA64ISAR2_EL1` is only defined from Armv8.4-A onwards and is
+read through its `S3_0_C0_C6_2` encoding; `cortex-a72` reports it as zero here.
+
+When `FEAT_PAuth` is present the kernel writes all five 128-bit keys —
+`APIAKey`, `APIBKey`, `APDAKey`, `APDBKey`, `APGAKey` — through the
+`S3_0_C2_C1_0`…`S3_0_C2_C3_1` encodings (not the `APIAKeyLo_EL1`-style aliases,
+so the build does not depend on how recent the assembler is), with distinct
+non-zero constants: the architecture only requires a key that is not all zero,
+and there is no entropy source in the kernel yet, so the material is fixed and
+reported. Then `SCTLR_EL1.EnIA|EnIB|EnDA|EnDB` (bits 31, 30, 27, 13) is set and
+`isb` executed. `FEAT_BTI` sets `SCTLR_EL1.BT0` (bit 35) only: no mapping in this
+kernel sets the page-descriptor `GP` bit, so `BTI` stays a no-op at EL0 and no
+indirect branch acquires a landing-pad requirement.
+
+Boot output on `-cpu max,pauth-impdef=on`:
+
+```text
+> ID_AA64ISAR1_EL1=0x111211110211502 (APA=0 API=5 GPA=0 GPI=1)
+> ID_AA64ISAR2_EL1=0x1120000000110012 (APA3=0 GPA3=0) ID_AA64PFR1_EL1=0x10101012000121 (BT=1)
+> PAuth=enabled (EnIA=1 EnIB=1 EnDA=1 EnDB=1) BTI=enabled (BT0=1)
+```
+
+and on `-cpu cortex-a72`:
+
+```text
+> ID_AA64ISAR1_EL1=0x00000000 (APA=0 API=0 GPA=0 GPI=0)
+> ID_AA64ISAR2_EL1=0x00000000 (APA3=0 GPA3=0) ID_AA64PFR1_EL1=0x00000000 (BT=0)
+> PAuth=unsupported (EnIA=0 EnIB=0 EnDA=0 EnDB=0) BTI=unsupported (BT0=0)
+```
+
+The `En*`/`BT0` columns are read back out of `SCTLR_EL1`, not echoed from the
+request. With the bits set, the whole run (2C/2B/3A/3B plus the payload) passes
+unchanged. A temporary EL0 program dropped into the dylinker's place confirmed
+that `pacibsp` (`0xd503237f`) and `autibsp` (`0xd50323ff`) execute at EL0 without
+a trap, that the first tags `LR` in its high bytes and that the second restores
+it exactly. `0xdac1a7fe`/`0xdac1bffe` are *not* `pacibsp`/`autibsp`: they are not
+pointer-authentication encodings at all and arrive as `EC=0x00`, which the trace
+shows as `insn=0xdac1a7fe`.
 
 ## External payload (`KITSUNE_PAYLOAD_DIR`)
 
@@ -222,7 +284,7 @@ payload path can be exercised with no external binary at all:
 
 ```sh
 KITSUNE_PAYLOAD_DIR=target/dummy_payload cargo build --release
-qemu-system-aarch64 -machine virt -cpu cortex-a72 -nographic \
+qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
   -kernel target/aarch64-unknown-none/release/kitsune-kernel
 ```
 
@@ -708,8 +770,17 @@ layer really does operate on the extended space rather than on a window.
   only the format ids, so the published non-PAC field layout is used (noted in
   `src/macho/fixups.rs`).
 * PAC-authenticated pointers are decoded and materialised as plain addresses:
-  QEMU `cortex-a72` has no pointer authentication, and the spec's bind targets
-  are ordinary stub addresses.
+  the chained-fixup resolver never verifies or strips a signature (the spec's
+  bind targets are ordinary stub addresses), and this holds whether or not the
+  CPU has `FEAT_PAuth`. The kernel does opt EL0/EL1 into pointer authentication
+  when the CPU implements it, but no instruction in the images `build.rs`
+  generates is signed.
+* `specs/` has no record for pointer authentication or BTI, so `src/arch/cpu.rs`
+  carries the field positions, `SCTLR_EL1` control bits and the `AP*Key`
+  system-register encodings straight from the Armv8.3-A/Armv8.5-A architecture
+  standard. The keys are fixed non-zero constants rather than random material
+  (the kernel has no entropy source yet), and a CPU that reports neither feature
+  gets no `SCTLR_EL1` write at all.
 * Pages whose `page_start` entry has the `START_MULTI` bit (shared-cache
   multi-start) are counted and skipped; no image this kernel loads produces
   them.
