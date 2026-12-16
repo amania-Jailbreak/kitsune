@@ -310,6 +310,34 @@ pub fn record_mach(index: u32, args: &[u64; 8], elr: u64, value: u64, handled: b
     );
 }
 
+/// Log one `FEAT_PAuth_LR` word that the kernel executed on behalf of EL0
+/// because the core reports it as an undefined instruction.
+///
+/// The degradation rules neither sign nor verify anything, so the record only
+/// has to say which of the six words was skipped, at which image offset, and
+/// where EL0 continues: `+4` for the `PAC*`/`AUT*` forms, the value already in
+/// `X30` for the `RET*` forms. `insn=` is the word read back out of the user
+/// page, so the record shows the encoding the rule matched.
+pub fn pauth_lr_emulated(applied: &crate::exception::pauth_lr::Applied) {
+    use crate::exception::pauth_lr::Action;
+    if !enabled() {
+        return;
+    }
+    let mut cbuf = [0u8; 40];
+    crate::println!(
+        "[trace] EL0 undefined instruction {} at {} (insn={:#010x}, ELR_EL1={:#018x}) -> {} {:#x}",
+        applied.mnemonic,
+        caller(applied.pc, &mut cbuf),
+        applied.insn,
+        applied.pc,
+        match applied.action {
+            Action::Skip => "resume",
+            Action::ReturnViaX30 => "branch to x30",
+        },
+        applied.resume
+    );
+}
+
 /// Log an exception taken from EL0 that is not an `svc` (fault, undefined
 /// instruction, …) and count it.
 ///

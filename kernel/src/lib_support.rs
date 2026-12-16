@@ -81,6 +81,16 @@ pub extern "C" fn kernel_main() -> ! {
         crypto.pfr1,
         crypto.bt()
     );
+    println!(
+        "> ID_AA64ISAR3_EL1={:#010x} (PACM={}) -> FEAT_PAuth_LR {}",
+        crypto.isar3,
+        crypto.pacm(),
+        if crypto.pauth_lr() {
+            "implemented"
+        } else {
+            "absent (the six LR forms are emulated at EL0)"
+        }
+    );
     let ctl = cpu::read_sctlr_el1();
     println!(
         "> PAuth={} (EnIA={} EnIB={} EnDA={} EnDB={}) BTI={} (BT0={})",
@@ -214,6 +224,15 @@ pub extern "C" fn kernel_main() -> ! {
     let exec_3b = unsafe { crate::exec::milestone3b::run() };
     uart::flush();
     let _ = exec_3b;
+
+    // 11b. FEAT_PAuth_LR: the six link-register authentication forms, which a
+    //      core without the feature reports as undefined instructions, are run
+    //      at EL0 to prove the degradation rules (no-op / return via X30) and
+    //      that a genuine undefined instruction still ends the context.
+    println!();
+    let pauth_lr_ok = unsafe { crate::exec::pauth_lr_run::run() };
+    uart::flush();
+    let _ = pauth_lr_ok;
 
     // 12. External payload: when the build was pointed at a tree with
     //     `KITSUNE_PAYLOAD_DIR`, boot its executable through the payload VFS

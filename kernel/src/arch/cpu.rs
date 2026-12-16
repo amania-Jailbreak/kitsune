@@ -209,6 +209,11 @@ pub const ISAR2_APA3_SHIFT: u32 = 12;
 /// `ID_AA64PFR1_EL1.BT`, bits [3:0]: branch target identification.
 pub const PFR1_BT_SHIFT: u32 = 0;
 
+/// `ID_AA64ISAR3_EL1.PACM`, bits [15:12]: `PSTATE.PACM`, which exists only when
+/// `FEAT_PAuth_LR` is implemented (`arm64_pauth_lr_emulation.jsonl`,
+/// `feature_requirement.identification`).
+pub const ISAR3_PACM_SHIFT: u32 = 12;
+
 /// `SCTLR_EL1.EnIA`, bit 31: pointer authentication of instruction addresses
 /// with `APIAKey` (EL0 and EL1).
 pub const SCTLR_ENIA: u64 = 1 << 31;
@@ -257,6 +262,20 @@ pub fn read_id_aa64pfr1_el1() -> u64 {
     v
 }
 
+/// Read `ID_AA64ISAR3_EL1` (instruction set attribute register 3).
+///
+/// The register carries `FEAT_PAuth_LR`'s `PACM` field. It is newer still than
+/// `ID_AA64ISAR2_EL1`, so it is read through its `S3_0_C0_C6_3` encoding rather
+/// than the alias, for the same reason: an implementation that predates the
+/// register reads zero, which the feature specification defines as "not
+/// implemented".
+#[inline(always)]
+pub fn read_id_aa64isar3_el1() -> u64 {
+    let v: u64;
+    unsafe { asm!("mrs {}, S3_0_C0_C6_3", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
 /// What the `FEAT_PAuth` / `FEAT_BTI` probe read out of the ID registers.
 ///
 /// The raw words are kept so the boot log can print exactly what the CPU
@@ -265,6 +284,8 @@ pub fn read_id_aa64pfr1_el1() -> u64 {
 pub struct CryptoFeatures {
     pub isar1: u64,
     pub isar2: u64,
+    /// `ID_AA64ISAR3_EL1`, probed for `FEAT_PAuth_LR`.
+    pub isar3: u64,
     pub pfr1: u64,
 }
 
@@ -308,6 +329,18 @@ impl CryptoFeatures {
         Self::field(self.pfr1, PFR1_BT_SHIFT)
     }
 
+    /// `ID_AA64ISAR3_EL1.PACM` [15:12].
+    pub fn pacm(&self) -> u64 {
+        Self::field(self.isar3, ISAR3_PACM_SHIFT)
+    }
+
+    /// `FEAT_PAuth_LR` is present when `PACM` is non-zero. A zero field is
+    /// read as absent even though an older register layout also reads zero
+    /// (`feature_requirement.detection_caveat`).
+    pub fn pauth_lr(&self) -> bool {
+        self.pacm() != 0
+    }
+
     /// `FEAT_PAuth` is present when at least one of the six authentication
     /// fields is non-zero (`0b0001` is what a plain Armv8.3-A implementation
     /// reports; later architecture versions widen the field).
@@ -342,8 +375,21 @@ pub fn crypto_features() -> CryptoFeatures {
     CryptoFeatures {
         isar1: read_id_aa64isar1_el1(),
         isar2: read_id_aa64isar2_el1(),
+        isar3: read_id_aa64isar3_el1(),
         pfr1: read_id_aa64pfr1_el1(),
     }
+}
+
+/// True when the CPU reports `FEAT_PAuth_LR` as implemented.
+///
+/// The undefined-instruction path consults this before it degrades one of the
+/// six link-register forms: the degradation rules are only valid while the
+/// feature is absent (`arm64_pauth_lr_emulation.jsonl`,
+/// `degradation_preconditions`).
+#[inline]
+pub fn pauth_lr_implemented() -> bool {
+    let isar3 = read_id_aa64isar3_el1();
+    CryptoFeatures::field(isar3, ISAR3_PACM_SHIFT) != 0
 }
 
 // Fixed key material for the five 128-bit keys. The architecture only requires

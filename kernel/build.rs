@@ -1323,6 +1323,197 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
     a.finish()
 }
 
+// ---------------------------------------------------------------------------
+// FEAT_PAuth_LR — the EL0 page the degradation rules are tested with
+// ---------------------------------------------------------------------------
+//
+// One 4 KiB page of position-dependent EL0 code with four entry points. The
+// words under test are the `mask`/`value` pairs of
+// `specs/arm64_pauth_lr_emulation.jsonl` (`insn_encoding`), and the block at
+// offset 0 is the positive path the spec's `degradation_semantics` describes:
+//
+// ```asm
+//     adr x21, obs               ; observation area, the page after the code
+//     adr x30, after_ret
+//     PACIBSPPC                  ; 0xdac1a7fe — no-op, resume at +4
+//     movz x9, #1
+//     str  x9, [x21, #8]         ; reached only if the resume was exactly +4
+//     AUTIBSPPC #-0xc            ; immediate names the PACIBSPPC at 0x008
+//     movz x9, #2
+//     str  x9, [x21, #16]        ; reached only if the resume was exactly +4
+//     RETABSPPC #-0x18           ; no-op authentication, branch to x30 (0x038)
+//     movz x9, #0xbad0           ; the RET did not branch: a failure
+//     str  x9, [x21, #0]
+//     ... exit(1)
+// after_ret:
+//     adr  x10, after_ret
+//     cmp  x30, x10              ; x30 survived both PAC/AUT forms unchanged
+//     b.ne fail
+//     movz x9, #0x5150
+//     str  x9, [x21, #0]         ; the RET landed on the labelled instruction
+//     ... exit(0)
+// ```
+//
+// The other three entry points are the negative controls: `udf #0`
+// (`0x00000000`), and the two words the spec's `test_vector` list expects to
+// stay undefined because one fixed bit is wrong (`0xdac1a7ff`, `0xdac1a3ee`).
+// Each stores a marker first, so the kernel can tell "stopped at the word" from
+// "the word was wrongly skipped".
+//
+// Offsets must match `exec::pauth_lr_run`.
+
+/// Entry point of the positive path.
+const PLR_ENTRY_PAC: usize = 0x000;
+/// Entry point of the `udf #0` negative control.
+const PLR_ENTRY_UNDEFINED: usize = 0x200;
+/// Entry point of `PACIBSPPC` with bit 0 set.
+const PLR_ENTRY_NEAR_PAC: usize = 0x300;
+/// Entry point of `PACIASPPC` with bit 4 cleared.
+const PLR_ENTRY_NEAR_AUT: usize = 0x400;
+/// Word offset of the observation area: the second page of the mapping, so the
+/// code page can be stripped to read+execute before it runs and the markers
+/// still have somewhere writable to go.
+const PLR_OBS: u64 = 0x1000;
+
+/// `cmp xN, xM` (SUBS XZR, XN, XM).
+fn cmp_x_reg(rn: u32, rm: u32) -> u32 {
+    0xeb00_001f | (rm << 16) | (rn << 5)
+}
+
+/// Build one page of EL0 code for the `FEAT_PAuth_LR` degradation test.
+fn pauth_lr_test_program() -> Vec<u8> {
+    const X9: u32 = 9;
+    const X10: u32 = 10;
+    const X16: u32 = 16;
+    const X21: u32 = 21;
+    const X30: u32 = 30;
+
+    // Offsets inside the positive block, in bytes.
+    const PAC_AT: u64 = 0x08;
+    const AUT_AT: u64 = 0x14;
+    const RET_AT: u64 = 0x20;
+    const AFTER_RET: u64 = 0x38;
+
+    // `imm16` at bits [20:5] names the signing site: `(this - signing) / 4`.
+    let imm16 = |at: u64, signing: u64| (((at - signing) / 4) as u32 & 0xffff) << 5;
+
+    let mut page = vec![0u8; 4096];
+
+    // ---- block 0: PACIBSPPC / AUTIBSPPC / RETABSPPC, the positive path ----
+    let mut a = Asm::new(0);
+    a.adr(X21, PLR_OBS)
+        .adr(X30, AFTER_RET)
+        .emit(0xdac1_a7fe) // PACIBSPPC
+        .emit(movz_x(X9, 1))
+        .emit(str_x(X9, X21, 8))
+        .emit(0xf3a0_001f | imm16(AUT_AT, PAC_AT)) // AUTIBSPPC, key B
+        .emit(movz_x(X9, 2))
+        .emit(str_x(X9, X21, 16))
+        .emit(0x5520_001f | imm16(RET_AT, PAC_AT)) // RETABSPPC, key B
+        .emit(movz_x(X9, 0xbad0))
+        .emit(str_x(X9, X21, 0))
+        .emit(movz_x(0, 1))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80));
+    a.label("after_ret");
+    a.adr(X10, AFTER_RET)
+        .emit(cmp_x_reg(X30, X10))
+        .bcond(COND_NE, "fail")
+        .emit(movz_x(X9, 0x5150))
+        .emit(str_x(X9, X21, 0))
+        .emit(movz_x(0, 0))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80));
+    a.label("fail");
+    a.emit(movz_x(0, 2))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let positive = a.finish();
+    // The immediate fields above are computed from these offsets, so a sequence
+    // change that moved a word must be caught here rather than at runtime.
+    assert_eq!(positive[(PAC_AT / 4) as usize], 0xdac1_a7fe);
+    assert_eq!(positive[(AUT_AT / 4) as usize], 0xf3a0_001f | (3 << 5));
+    assert_eq!(positive[(RET_AT / 4) as usize], 0x5520_001f | (6 << 5));
+    assert_eq!(positive[(AFTER_RET / 4) as usize], 0x1000_000a);
+    assert!(positive.len() * 4 <= PLR_ENTRY_UNDEFINED - PLR_ENTRY_PAC);
+    put(&mut page, PLR_ENTRY_PAC, &words_bytes(&positive));
+
+    // ---- blocks 0x200/0x300/0x400: undefined words, one marker each ----
+    // Each block stores 7 into the observation area, then executes its word. A
+    // word the kernel wrongly skipped would fall through to the `0xdead` store
+    // and `exit(0)`, which the kernel reports as a mismatch.
+    let undefined_block = |base: u64, word: u32| -> Vec<u8> {
+        let mut a = Asm::new(base);
+        a.adr(X21, PLR_OBS)
+            .emit(movz_x(X9, 7))
+            .emit(str_x(X9, X21, 0))
+            .emit(word)
+            .emit(movz_x(X9, 0xdead))
+            .emit(str_x(X9, X21, 0))
+            .emit(movz_x(0, 0))
+            .emit(movz_x(X16, 1))
+            .emit(svc(0x80))
+            .emit(brk(0));
+        a.finish()
+            .iter()
+            .flat_map(|w| le32(*w))
+            .collect::<Vec<u8>>()
+    };
+    for (base, word) in [
+        (PLR_ENTRY_UNDEFINED, 0x0000_0000), // udf #0
+        (PLR_ENTRY_NEAR_PAC, 0xdac1_a7ff),  // PACIBSPPC with bit 0 set
+        (PLR_ENTRY_NEAR_AUT, 0xdac1_a3ee),  // PACIASPPC with bit 4 cleared
+    ] {
+        let block = undefined_block(base as u64, word);
+        assert!(block.len() <= 0x100);
+        put(&mut page, base, &block);
+    }
+    page
+}
+
+/// Mask/value of the six `FEAT_PAuth_LR` encodings, straight from
+/// `arm64_pauth_lr_emulation.jsonl`.
+const PAUTH_LR_RULES: [(u32, u32); 6] = [
+    (0xffff_ffff, 0xdac1_a7fe), // PACIBSPPC
+    (0xffff_ffff, 0xdac1_a3fe), // PACIASPPC
+    (0xffe0_001f, 0xf3a0_001f), // AUTIBSPPC
+    (0xffe0_001f, 0xf380_001f), // AUTIASPPC
+    (0xffe0_001f, 0x5520_001f), // RETABSPPC
+    (0xffe0_001f, 0x5500_001f), // RETAASPPC
+];
+
+/// Build-time check of the generated page: every word under test must be the
+/// encoding the specification records, the three negative controls must match no
+/// rule, and the two `PAC` forms must stay distinguishable by their key bit.
+fn verify_pauth_lr_test(page: &[u8]) {
+    let word = |off: usize| -> u32 {
+        u32::from_le_bytes([page[off], page[off + 1], page[off + 2], page[off + 3]])
+    };
+    let matches = |w: u32| PAUTH_LR_RULES.iter().any(|&(m, v)| w & m == v);
+
+    assert_eq!(page.len(), 4096, "the EL0 test page must be one page");
+    assert_eq!(word(PLR_ENTRY_PAC + 0x08), 0xdac1_a7fe, "PACIBSPPC");
+    // The two immediate forms name the PAC site at 0x008: field 3 and 6.
+    assert_eq!(word(PLR_ENTRY_PAC + 0x14), 0xf3a0_007f, "AUTIBSPPC");
+    assert_eq!(word(PLR_ENTRY_PAC + 0x20), 0x5520_00df, "RETABSPPC");
+    assert!(matches(word(PLR_ENTRY_PAC + 0x14)) && matches(word(PLR_ENTRY_PAC + 0x20)));
+    // The two PAC forms differ only in the key-select bit, which the 32-bit mask
+    // covers, so a word can never stand for both.
+    assert!(matches(0xdac1_a3fe) && !matches(0xdac1_a7ff) && !matches(0xdac1_a3ee));
+    assert!(!matches(0x0000_0000), "udf #0 must match no rule");
+    assert_eq!(word(PLR_ENTRY_UNDEFINED + 0x0c), 0x0000_0000, "udf #0");
+    assert_eq!(word(PLR_ENTRY_NEAR_PAC + 0x0c), 0xdac1_a7ff);
+    assert_eq!(word(PLR_ENTRY_NEAR_AUT + 0x0c), 0xdac1_a3ee);
+    assert!(!matches(word(PLR_ENTRY_NEAR_PAC + 0x0c)));
+    assert!(!matches(word(PLR_ENTRY_NEAR_AUT + 0x0c)));
+    // Hint-space relatives never raise an undefined instruction, so they are not
+    // part of this table (PACIASP, PACIBSP, AUTIASP, AUTIBSP, PACM).
+    for hint in [0xd503_233f, 0xd503_237f, 0xd503_23bf, 0xd503_23ff, 0xd503_24ff] {
+        assert!(!matches(hint), "hint-space word {hint:#010x} matched a rule");
+    }
+}
+
 /// `__LINKEDIT` chained-fixups blob with `seg_count` segments and no chains.
 fn empty_fixups_blob(seg_count: usize) -> Vec<u8> {
     const HEADER_LEN: usize = 28;
@@ -1800,6 +1991,13 @@ fn main() {
         let path = out_dir.join(file);
         fs::write(&path, image).expect("write universal image");
     }
+
+    // ---- FEAT_PAuth_LR: the page of EL0 code the degradation rules run ----
+    let pauth_lr = pauth_lr_test_program();
+    verify_pauth_lr_test(&pauth_lr);
+    let path = out_dir.join("pauth_lr_test.bin");
+    fs::write(&path, &pauth_lr).expect("write pauth_lr_test.bin");
+    println!("cargo:pauth_lr_test={}", path.display());
 }
 
 // ---------------------------------------------------------------------------

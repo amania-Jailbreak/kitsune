@@ -41,6 +41,7 @@
 pub mod dyld;
 pub mod images;
 pub mod milestone3b;
+pub mod pauth_lr_run;
 pub mod payload;
 pub mod payload_run;
 pub mod stack;

@@ -13,6 +13,7 @@ against the specifications in `../specs/`.
 | ESR_EL1 decoding / register-frame dump | `src/exception/{mod,esr}.rs` | `esr_ec_encodings` |
 | EL0 architectural controls (`CPACR_EL1.FPEN`, `CNTKCTL_EL1.EL0PCTEN|EL0VCTEN`, `SCTLR_EL1.DZE|UCT`) | `src/arch/cpu.rs`, `src/boot/start.S` | ARMv8-A system-register definitions |
 | `FEAT_PAuth` / `FEAT_BTI` detection and EL0 opt-in (five 128-bit keys, `SCTLR_EL1.EnIA|EnIB|EnDA|EnDB`, `SCTLR_EL1.BT0`) | `src/arch/cpu.rs` | ARMv8.3-A / ARMv8.5-A system-register definitions |
+| `FEAT_PAuth_LR` degradation: the six link-register forms degrade to a no-op / return-to-`X30` instead of ending an EL0 context | `src/exception/pauth_lr.rs`, `src/exec/pauth_lr_run.rs` | `arm64_pauth_lr_emulation.jsonl` |
 | ABI `#[repr(C)]` structs (with offset asserts) | `src/abi/structs.rs` | `abi_structs`, `macho_loader`, `mach_ipc_vm` |
 | Constants (LC_*, MH_*, vm_prot, msgh_bits, errno…) | `src/abi/constants.rs`, `src/abi/errno.rs` | spec tables |
 | BSD/Mach syscall & trap dispatch tables | `src/abi/dispatch.rs` | `bsd_syscalls_extended`, `mach_traps` |
@@ -153,10 +154,14 @@ read-modify-write so later bits are preserved:
 Detection reads `ID_AA64ISAR1_EL1` (`APA` [7:4], `API` [11:8], `GPA` [27:24],
 `GPI` [31:28]), `ID_AA64ISAR2_EL1` (`GPA3` [11:8], `APA3` [15:12]) and
 `ID_AA64PFR1_EL1` (`BT` [3:0]); `PAuth` is present when any of the six
-authentication fields is non-zero, `BTI` when `BT` is non-zero. Nothing is
-written on a CPU that reports them absent, so an Armv8.0-A core keeps its old
-`SCTLR_EL1`. `ID_AA64ISAR2_EL1` is only defined from Armv8.4-A onwards and is
-read through its `S3_0_C0_C6_2` encoding; `cortex-a72` reports it as zero here.
+authentication fields is non-zero, `BTI` when `BT` is non-zero. The same snapshot
+carries `ID_AA64ISAR3_EL1` (`PACM` [15:12]), which exists only when
+`FEAT_PAuth_LR` is implemented; it is used by the degradation path below, not by
+an enable step. Nothing is written on a CPU that reports the features absent, so
+an Armv8.0-A core keeps its old `SCTLR_EL1`. `ID_AA64ISAR2_EL1` is only defined
+from Armv8.4-A onwards and is read through its `S3_0_C0_C6_2` encoding;
+`ID_AA64ISAR3_EL1` likewise through `S3_0_C0_C6_3`, and both `cortex-a72` and
+`-cpu max` report them as zero here.
 
 When `FEAT_PAuth` is present the kernel writes all five 128-bit keys —
 `APIAKey`, `APIBKey`, `APDAKey`, `APDBKey`, `APGAKey` — through the
@@ -174,6 +179,7 @@ Boot output on `-cpu max,pauth-impdef=on`:
 ```text
 > ID_AA64ISAR1_EL1=0x111211110211502 (APA=0 API=5 GPA=0 GPI=1)
 > ID_AA64ISAR2_EL1=0x1120000000110012 (APA3=0 GPA3=0) ID_AA64PFR1_EL1=0x10101012000121 (BT=1)
+> ID_AA64ISAR3_EL1=0x10000010 (PACM=0) -> FEAT_PAuth_LR absent (the six LR forms are emulated at EL0)
 > PAuth=enabled (EnIA=1 EnIB=1 EnDA=1 EnDB=1) BTI=enabled (BT0=1)
 ```
 
@@ -182,6 +188,7 @@ and on `-cpu cortex-a72`:
 ```text
 > ID_AA64ISAR1_EL1=0x00000000 (APA=0 API=0 GPA=0 GPI=0)
 > ID_AA64ISAR2_EL1=0x00000000 (APA3=0 GPA3=0) ID_AA64PFR1_EL1=0x00000000 (BT=0)
+> ID_AA64ISAR3_EL1=0x00000000 (PACM=0) -> FEAT_PAuth_LR absent (the six LR forms are emulated at EL0)
 > PAuth=unsupported (EnIA=0 EnIB=0 EnDA=0 EnDB=0) BTI=unsupported (BT0=0)
 ```
 
@@ -190,9 +197,105 @@ request. With the bits set, the whole run (2C/2B/3A/3B plus the payload) passes
 unchanged. A temporary EL0 program dropped into the dylinker's place confirmed
 that `pacibsp` (`0xd503237f`) and `autibsp` (`0xd50323ff`) execute at EL0 without
 a trap, that the first tags `LR` in its high bytes and that the second restores
-it exactly. `0xdac1a7fe`/`0xdac1bffe` are *not* `pacibsp`/`autibsp`: they are not
-pointer-authentication encodings at all and arrive as `EC=0x00`, which the trace
-shows as `insn=0xdac1a7fe`.
+it exactly. `0xdac1a7fe` is *not* `pacibsp`: it is `PACIBSPPC`, one of the six
+`FEAT_PAuth_LR` forms, which a core without that feature reports as an undefined
+instruction (`EC=0x00`, `insn=0xdac1a7fe`) — see the next section.
+
+## `FEAT_PAuth_LR`: the six link-register forms at EL0
+
+`FEAT_PAuth_LR` (Armv9.5-A family, optional) adds six instructions that
+authenticate `X30` against a combination of `SP` and a code address. All six are
+**UNDEFINED** on a core without the feature, and they sit outside the hint space,
+so a core cannot treat them as no-ops the way it treats `pacibsp`. Everything
+below comes from `specs/arm64_pauth_lr_emulation.jsonl`.
+
+| Mnemonic | Encoding (`value`, `mask`) | Effect here |
+|---|---|---|
+| `PACIBSPPC` | `0xdac1a7fe`, `0xffffffff` | no-op, resume at `ELR_EL1 + 4` |
+| `PACIASPPC` | `0xdac1a3fe`, `0xffffffff` | no-op, resume at `ELR_EL1 + 4` |
+| `AUTIBSPPC` | `0xf3a0001f`, `0xffe0001f` | no-op, resume at `ELR_EL1 + 4` |
+| `AUTIASPPC` | `0xf380001f`, `0xffe0001f` | no-op, resume at `ELR_EL1 + 4` |
+| `RETABSPPC` | `0x5520001f`, `0xffe0001f` | continue at `X30` |
+| `RETAASPPC` | `0x5500001f`, `0xffe0001f` | continue at `X30` |
+
+`exception::pauth_lr` holds the rule table and `rust_exception_handler` consults
+it on a synchronous exception that is an unknown-reason undefined instruction
+(`EC == 0`, `IL == 1`, `ISS == 0`) taken from **EL0**. The word is read back out
+of the user page with `esr::instruction_word` and matched with the rule's own
+full mask, so the key-select bit is part of the comparison and the two masks are
+never exchanged between the classes. Both halves of the mechanism are skipped
+together — no signature is created and none is verified — which is why `RET*`
+needs no key and no knowledge of the signing site: the address in `X30` was never
+tagged. `X30`, `SP` and `PSTATE` keep their values; the word in memory is never
+rewritten.
+
+Everything else keeps the fatal path, by construction:
+
+* any other `EC` — including `EC` 9 (a trapped authentication instruction) and
+  `EC` 0x1c (a verification failure), which are authentication events rather
+  than undefined instructions;
+* an `EC == 0` exception taken at EL1, where an undefined instruction stays
+  fatal (the origin check is the only gate, and there is no self-test for it
+  because it would halt the kernel by design);
+* a word that matches no rule with its full mask: `udf #0` (`0x00000000`),
+  `0xdac1a7ff` (`PACIBSPPC` with bit 0 set) and `0xdac1a3ee` (`PACIASPPC` with
+  bit 4 cleared), all three of which the specification's `test_vector` list
+  expects to remain undefined;
+* the eight hint-space relatives (`PACIAZ` 24 … `AUTIBSP` 31) and `PACM`
+  (`0xd50324ff`): they never raise an undefined instruction at all and need no
+  handler.
+
+The rules are applied only while `ID_AA64ISAR3_EL1.PACM` reads zero; a CPU that
+implements the feature executes the words itself and the kernel stays out of the
+way. `cargo build --release` needs no external assembler: `build.rs` emits the
+EL0 test page (`pauth_lr_test.bin`) with its own emitter and verifies every word
+against the spec masks before the kernel is compiled.
+
+`exec::pauth_lr_run` maps one read+execute code page plus one writable
+observation page, drops to EL0 four times and checks what each context did:
+
+```text
+[exec] FEAT_PAuth_LR: PACIBSPPC/PACIASPPC/AUTIBSPPC/AUTIASPPC/RETABSPPC/RETAASPPC at EL0
+> pauth_lr: PACM=0 -> FEAT_PAuth_LR absent, the kernel degrades the six words
+> pauth_lr: code 0x180000000 (4096 byte(s), uxn=false after the protect) + observation page 0x180001000, stack [0x16fdfc000..0x16fe00000) sp=0x16fdfffa8
+
+[exec] case 1: PACIBSPPC -> AUTIBSPPC -> RETABSPPC
+[trace] EL0 undefined instruction PACIBSPPC at 0x180000008 (insn=0xdac1a7fe, ELR_EL1=0x0000000180000008) -> resume 0x18000000c
+[trace] EL0 undefined instruction AUTIBSPPC at 0x180000014 (insn=0xf3a0007f, ELR_EL1=0x0000000180000014) -> resume 0x180000018
+[trace] EL0 undefined instruction RETABSPPC at 0x180000020 (insn=0x552000df, ELR_EL1=0x0000000180000020) -> branch to x30 0x180000038
+[trace] bsd #1   exit(0x0, 0x0, 0x0, 0x0, 0x0, 0x0) <- 0x180000058 -> 0x0
+> pauth_lr: exit=0 EL0 faults=0 obs(ret)=0x5150 obs(after PAC)=1 obs(after AUT)=2 ok
+> pauth_lr: no fault, both no-op forms resumed at instruction+4, the RET form continued at X30
+
+[trace] EL0 fault UNCATEGORIZED at 0x18000020c (FAR_EL1=0x0000000000001000, ELR_EL1=0x000000018000020c, ESR_EL1=0x0000000002000000, insn=0x00000000)
+[exec] case: udf #0 (insn=0x00000000) -> exit=139 EL0 faults=1 obs=7 ok, stays undefined
+[trace] EL0 fault UNCATEGORIZED at 0x18000030c (FAR_EL1=0x0000000000001000, ELR_EL1=0x000000018000030c, ESR_EL1=0x0000000002000000, insn=0xdac1a7ff)
+[exec] case: PACIBSPPC with bit 0 set (insn=0xdac1a7ff) -> exit=139 EL0 faults=1 obs=7 ok, stays undefined
+[trace] EL0 fault UNCATEGORIZED at 0x18000040c (FAR_EL1=0x0000000000001000, ELR_EL1=0x000000018000040c, ESR_EL1=0x0000000002000000, insn=0xdac1a3ee)
+[exec] case: PACIASPPC with bit 4 cleared (insn=0xdac1a3ee) -> exit=139 EL0 faults=1 obs=7 ok, stays undefined
+
+> pauth_lr: teardown released 6 frame(s), 4 page table(s) -> 0/1024 frames, 14/128 tables (baseline 0/14)
+> pauth_lr: frame and page-table leak: none
+[exec] PAUTH_LR: PASS
+```
+
+The positive block stores a marker **directly behind** each of the three words,
+so the log cannot pass by skipping 8 bytes instead of 4: the two `PAC`/`AUT`
+markers (`1` and `2`) only appear if the resume was exactly `+4`, and the block
+compares `X30` with `after_ret`'s own address before it exits 0 — a no-op that
+had tagged the register, or a `RET` that had copied the authenticated value back,
+would fail the comparison. The `AUTIBSPPC` operand names the `PACIBSPPC` site
+(`imm16 = 3`, i.e. `-0xc`) and `RETABSPPC` names it too (`imm16 = 6`, `-0x18`),
+so the encoding is the pair the specification's `pairing_rule` describes even
+though the degradation never looks at it. Each negative control stores `7`
+before its word, which is what distinguishes "the context stopped at the word"
+(`exit=139`, one EL0 fault, `obs=7`) from "the word was wrongly skipped".
+
+`ESR_EL1=0x0000000002000000` in those three records is the undefined-instruction
+event itself: `EC=0`, `IL=1`, `ISS=0`, with `ELR_EL1` on the word rather than on
+the instruction after it. A traced payload that contains such words is affected
+in the same way: the skip is logged as `[trace] EL0 undefined instruction …` and
+the run continues, while every other undefined instruction still ends it.
 
 ## External payload (`KITSUNE_PAYLOAD_DIR`)
 
@@ -244,6 +347,7 @@ boot is unchanged.
 [trace #7] bsd #5 (open) args=(0x110001840, 0x0, 0x0, 0x16fdffe70, 0x0, 0x0) at dyld+0x10e8 -> 0x3
 [trace #19] mach -15 (_kernelrpc_mach_vm_map_trap) args=(...) at dyld+0x1260 -> 0x0
 [trace] EL0 fault DABORT_EL0 at dyld+0x1310 (FAR_EL1=0x1000, ELR_EL1=0x110001310, ESR_EL1=0x92000006, insn=0xf940016c)
+[trace] EL0 undefined instruction PACIBSPPC at dyld+0x2108 (insn=0xdac1a7fe, ELR_EL1=0x110002108) -> resume 0x11000210c
 ```
 
 `#N` is the record's position, `at image+offset` is `ELR_EL1` resolved against the
@@ -270,6 +374,13 @@ otherwise). That distinguishes a fetch from a data page (`insn=0x00000000` or a
 word that is no valid encoding) from an instruction the kernel does not let EL0
 run — `insn=0xd53be009` is `mrs x9, CNTFRQ_EL0` with `CNTKCTL_EL1` left at zero,
 which arrives as `EC=0x18 MSR_TRAP`.
+
+A word belonging to the `FEAT_PAuth_LR` group is logged instead of dumped, because
+the kernel executes it on EL0's behalf rather than stopping the context: the line
+names the mnemonic, the address, the word that matched and where EL0 continues
+(`resume <addr>` for the `PAC*`/`AUT*` forms, `branch to x30 <addr>` for the
+`RET*` forms). It does not take a `#N` record number, so the syscall numbering is
+unaffected.
 
 ### Self-test tree
 
@@ -781,6 +892,16 @@ layer really does operate on the extended space rather than on a window.
   standard. The keys are fixed non-zero constants rather than random material
   (the kernel has no entropy source yet), and a CPU that reports neither feature
   gets no `SCTLR_EL1` write at all.
+* `specs/` *does* carry the `FEAT_PAuth_LR` group
+  (`arm64_pauth_lr_emulation.jsonl`): the six masks/values, the
+  undefined-instruction syndrome, the resume rules and the preconditions in
+  `src/exception/pauth_lr.rs` are that record. `build.rs` repeats the mask table
+  only to check the page it generates, and it also asserts the block offsets that
+  the two `imm16` operands are computed from.
+* The degradation is a deliberate, documented loss: a skipped `PACIBSPPC` also
+  drops the implicit branch-target check the instruction would have performed
+  (`bti_interaction.emulation_note`). That is acceptable here because no mapping
+  sets the page-descriptor `GP` bit, so `BTI` enforces nothing at EL0 either way.
 * Pages whose `page_start` entry has the `START_MULTI` bit (shared-cache
   multi-start) are counted and skipped; no image this kernel loads produces
   them.

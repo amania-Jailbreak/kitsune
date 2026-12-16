@@ -10,6 +10,7 @@ use crate::drivers::uart;
 use core::fmt::Write;
 
 pub mod esr;
+pub mod pauth_lr;
 
 pub use esr::{ExceptionClass, decode_ec};
 
@@ -121,6 +122,21 @@ pub unsafe extern "C" fn rust_exception_handler(
                 let sel = crate::syscall::selector_from_esr(frame.esr, frame.x16());
                 crate::syscall::dispatch_from_frame(frame, sel);
                 return;
+            }
+            // FEAT_PAuth_LR: a core without the feature reports the six
+            // link-register forms as undefined instructions (`EC` 0, `IL` 1,
+            // `ISS` 0) with `ELR_EL1` on the word itself. The degradation rules
+            // turn such a word into the no-op / return-to-`X30` step the
+            // instruction would have been, and only for an AArch64 lower-EL
+            // exception whose word matches a rule after its own full mask.
+            // Everything else — any other `EC`, an `EC` 0 taken at EL1, and
+            // every word outside the six encodings — keeps falling through to
+            // the fatal path below.
+            if matches!(origin, ExceptionOrigin::LowerElA64) {
+                if let Some(applied) = pauth_lr::emulate(frame) {
+                    crate::syscall::trace::pauth_lr_emulated(&applied);
+                    return;
+                }
             }
             // Probe mode: an EL0 abort is recorded and the faulting instruction
             // is skipped, so a test can prove that a range is unmapped without
