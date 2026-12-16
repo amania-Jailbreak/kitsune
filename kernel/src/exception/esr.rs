@@ -12,6 +12,11 @@
 //! (`__PAGEZERO`, an unmapped `mmap` hole) arrives as EC 32/36:
 //!   * 0b100100 (36) = Data Abort from a lower Exception level
 //!   * 0b100000 (32) = Instruction Abort from a lower Exception level
+//!
+//! Besides the EC decode this module can fetch the instruction word at
+//! `ELR_EL1` ([`instruction_word`]), which the EL0 fault trace appends as
+//! `insn=0x…` so a data-page fetch and a disallowed instruction are
+//! distinguishable from the log alone.
 
 /// Exception class (EC) values relevant to this kernel.
 #[repr(u32)]
@@ -133,4 +138,38 @@ pub fn iss(esr: u64) -> u32 {
 #[inline]
 pub fn il(esr: u64) -> bool {
     (esr >> 25) & 1 != 0
+}
+
+/// Size of one A64 instruction, in bytes.
+pub const INSN_SIZE: u64 = 4;
+
+/// Read the 32-bit instruction word that `ELR_EL1` points at, when that address
+/// lies in a user page that is mapped *and* executable at EL0.
+///
+/// The word separates the two shapes an EL0 fault dump otherwise cannot tell
+/// apart: a fetch from a data page (`insn=0x00000000`, or garbage that is not a
+/// valid encoding) versus a real instruction this kernel refuses to let EL0 run
+/// (`insn=0xd53be000` = `MRS x0, CNTVCT_EL0` with `CNTKCTL_EL1.EL0VCTEN` clear,
+/// for example).
+///
+/// `None` means the address is not a mapped, user-executable GPR page — the
+/// trace says `insn=n/a` rather than guessing.
+///
+/// # Safety
+/// Never dereferences the address directly. The read goes through the TTBR0
+/// walk in `mm::paging::translate`, so an unmapped `pc` returns `None` instead
+/// of faulting inside the fault handler.
+pub fn instruction_word(pc: u64) -> Option<u32> {
+    if pc & (INSN_SIZE - 1) != 0 {
+        return None;
+    }
+    // `user_page_bits` yields `(pa, ap, uxn)` for a valid EL0 leaf descriptor;
+    // `uxn == 0` means EL0 may fetch instructions from the page.
+    let (_pa, _ap, uxn) = crate::mm::paging::user_page_bits(pc)?;
+    if uxn {
+        return None;
+    }
+    let mut bytes = [0u8; INSN_SIZE as usize];
+    unsafe { crate::mm::vm::read_user(pc, &mut bytes)? };
+    Some(u32::from_le_bytes(bytes))
 }

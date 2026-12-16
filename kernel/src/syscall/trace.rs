@@ -313,20 +313,36 @@ pub fn record_mach(index: u32, args: &[u64; 8], elr: u64, value: u64, handled: b
 /// Log an exception taken from EL0 that is not an `svc` (fault, undefined
 /// instruction, …) and count it.
 ///
-/// The dump names the faulting image offset and every register that the frame
-/// carries, so a crash inside a foreign binary can be placed in that binary
-/// without a debugger.
+/// The dump names the faulting image offset, every register that the frame
+/// carries, and the instruction word at `ELR_EL1` (`insn=0x…`, or `insn=n/a`
+/// when that address is not a mapped user-executable page), so a crash inside a
+/// foreign binary can be placed in that binary without a debugger.
 pub fn user_fault(frame: &ArmSavedState64, ec_name: &str) {
     let c = unsafe { &mut *core::ptr::addr_of_mut!(COUNTERS) };
     c.faults += 1;
     let mut cbuf = [0u8; 40];
+    let mut ibuf = [0u8; 16];
+    let insn = {
+        use core::fmt::Write;
+        let mut w = crate::exec::stack::StrBuf::new(&mut ibuf);
+        match crate::exception::esr::instruction_word(frame.pc) {
+            Some(word) => {
+                let _ = write!(w, "insn={:#010x}", word);
+            }
+            None => {
+                let _ = write!(w, "insn=n/a");
+            }
+        }
+        w.len()
+    };
     crate::println!(
-        "[trace] EL0 fault {} at {} (FAR_EL1={:#018x}, ELR_EL1={:#018x}, ESR_EL1={:#018x})",
+        "[trace] EL0 fault {} at {} (FAR_EL1={:#018x}, ELR_EL1={:#018x}, ESR_EL1={:#018x}, {})",
         ec_name,
         caller(frame.pc, &mut cbuf),
         frame.far,
         frame.pc,
-        frame.esr
+        frame.esr,
+        crate::exec::stack::written(&ibuf[..insn])
     );
     crate::println!("[trace]   pc={:#018x} sp={:#018x} cpsr={:#010x}", frame.pc, frame.sp, frame.cpsr);
     for row in 0..8 {

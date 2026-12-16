@@ -21,6 +21,12 @@ pub extern "C" fn kernel_main() -> ! {
     // 1. Bring the console up.
     uart::init();
 
+    // 1b. Opt EL0 into the architectural controls a user program expects:
+    //     FP/SIMD, the counter-timer registers and CTR_EL0/DC ZVA. `start.S`
+    //     has already set CPACR_EL1.FPEN so that Rust code may use NEON; this
+    //     adds the EL0-only bits.
+    unsafe { cpu::enable_el0_controls() };
+
     println!();
     println!("==============================================");
     println!("  {} kernel v{}", KERNEL_NAME, KERNEL_VERSION);
@@ -36,6 +42,20 @@ pub extern "C" fn kernel_main() -> ! {
     println!(
         "> CNTPCT_EL0 = {}",
         cpu::cntpct_el0()
+    );
+    println!(
+        "> CPACR_EL1={:#x} (FPEN={:#x}) CNTKCTL_EL1={:#x} (EL0PCTEN={} EL0VCTEN={})",
+        cpu::read_cpacr_el1(),
+        (cpu::read_cpacr_el1() >> 20) & 0x3,
+        cpu::read_cntkctl_el1(),
+        cpu::read_cntkctl_el1() & 1,
+        (cpu::read_cntkctl_el1() >> 1) & 1
+    );
+    println!(
+        "> SCTLR_EL1={:#018x} (DZE={} UCT={})",
+        cpu::read_sctlr_el1(),
+        (cpu::read_sctlr_el1() >> 14) & 1,
+        (cpu::read_sctlr_el1() >> 15) & 1
     );
 
     // 2. Re-install the vector table via the typed helper (idempotent) and

@@ -112,6 +112,73 @@ pub fn read_sctlr_el1() -> u64 {
     v
 }
 
+/// Read CPACR_EL1 (architectural feature access control).
+#[inline(always)]
+pub fn read_cpacr_el1() -> u64 {
+    let v: u64;
+    unsafe { asm!("mrs {}, cpacr_el1", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+/// Read CNTKCTL_EL1 (counter-timer kernel control).
+#[inline(always)]
+pub fn read_cntkctl_el1() -> u64 {
+    let v: u64;
+    unsafe { asm!("mrs {}, cntkctl_el1", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+// ---- EL0-facing architectural control bits -------------------------------
+//
+// A user program is allowed to use these registers only when the kernel opts
+// in; otherwise the access traps to EL1 as a synchronous exception even though
+// the instruction itself is perfectly ordinary.
+
+/// `CPACR_EL1.FPEN`, bits [21:20] = `0b11`: no FP/SIMD trap at EL0 or EL1.
+pub const CPACR_FPEN_EL0_EL1: u64 = 0b11 << 20;
+
+/// `CNTKCTL_EL1.EL0PCTEN`, bit 0: EL0 may read `CNTPCT_EL0`.
+pub const CNTKCTL_EL0PCTEN: u64 = 1 << 0;
+
+/// `CNTKCTL_EL1.EL0VCTEN`, bit 1: EL0 may read `CNTVCT_EL0` (and `CNTFRQ_EL0`).
+pub const CNTKCTL_EL0VCTEN: u64 = 1 << 1;
+
+/// `SCTLR_EL1.DZE`, bit 14: EL0 may execute `DC ZVA`.
+pub const SCTLR_DZE: u64 = 1 << 14;
+
+/// `SCTLR_EL1.UCT`, bit 15: EL0 may read `CTR_EL0`.
+pub const SCTLR_UCT: u64 = 1 << 15;
+
+/// Enable the architectural controls an EL0 user program needs.
+///
+/// * `CPACR_EL1.FPEN` — FP/SIMD (NEON) is not trapped from EL0 or EL1. The
+///   compiler emits NEON for bulk copies and formatting, so this must also be
+///   set before any Rust code runs (see `boot/start.S`).
+/// * `CNTKCTL_EL1.EL0PCTEN|EL0VCTEN` — EL0 reads of `CNTPCT_EL0`,
+///   `CNTVCT_EL0` and `CNTFRQ_EL0` are permitted. Without them the read traps
+///   to EL1 as an unallocated synchronous exception.
+/// * `SCTLR_EL1.DZE|UCT` — EL0 may use `DC ZVA` and read `CTR_EL0` (cache-line
+///   geometry), which memset-style helpers check at startup.
+///
+/// All three registers are read-modify-written, so bits the kernel already
+/// relies on (MMU enable, cache enable, …) are preserved.
+///
+/// # Safety
+/// Writes system registers that change what EL0 may do; call once during boot
+/// before any user context is entered.
+pub unsafe fn enable_el0_controls() {
+    let cpacr = read_cpacr_el1() | CPACR_FPEN_EL0_EL1;
+    asm!("msr cpacr_el1, {}", in(reg) cpacr, options(nomem, nostack));
+
+    let cntkctl = read_cntkctl_el1() | CNTKCTL_EL0PCTEN | CNTKCTL_EL0VCTEN;
+    asm!("msr cntkctl_el1, {}", in(reg) cntkctl, options(nomem, nostack));
+
+    let sctlr = read_sctlr_el1() | SCTLR_DZE | SCTLR_UCT;
+    asm!("msr sctlr_el1, {}", in(reg) sctlr, options(nomem, nostack));
+
+    asm!("isb", options(nomem, nostack));
+}
+
 #[inline(always)]
 pub fn read_midr_el1() -> u64 {
     let v: u64;

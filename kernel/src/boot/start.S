@@ -22,7 +22,11 @@ _start:
     /* 1b. Enable FP/SIMD at EL0 and EL1 (CPACR_EL1.FPEN = 0b11, bits 21:20).
      * The Rust compiler emits NEON instructions for bulk moves (memset/copies)
      * and for formatted output; without this every such access raises
-     * EC=0x07 TRAP_SIMD_FP. */
+     * EC=0x07 TRAP_SIMD_FP.
+     *
+     * The remaining EL0 controls (CNTKCTL_EL1.EL0PCTEN|EL0VCTEN and
+     * SCTLR_EL1.DZE|UCT) are opt-ins that only matter once a user context runs,
+     * so `arch::cpu::enable_el0_controls` sets them at the top of kernel_main. */
     mov x0, #(0x3 << 20)
     msr cpacr_el1, x0
     isb

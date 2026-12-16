@@ -11,6 +11,7 @@ against the specifications in `../specs/`.
 | EL1 exception vector table (16 entries × 128 B) + frame save | `src/arch/vectors.S`, `src/arch/vectors.rs` | `exception_vector`, `arm_saved_state64` |
 | PL011 UART (0x0900_0000) serial driver | `src/drivers/pl011.rs`, `src/drivers/uart.rs` | task brief |
 | ESR_EL1 decoding / register-frame dump | `src/exception/{mod,esr}.rs` | `esr_ec_encodings` |
+| EL0 architectural controls (`CPACR_EL1.FPEN`, `CNTKCTL_EL1.EL0PCTEN|EL0VCTEN`, `SCTLR_EL1.DZE|UCT`) | `src/arch/cpu.rs`, `src/boot/start.S` | ARMv8-A system-register definitions |
 | ABI `#[repr(C)]` structs (with offset asserts) | `src/abi/structs.rs` | `abi_structs`, `macho_loader`, `mach_ipc_vm` |
 | Constants (LC_*, MH_*, vm_prot, msgh_bits, errno…) | `src/abi/constants.rs`, `src/abi/errno.rs` | spec tables |
 | BSD/Mach syscall & trap dispatch tables | `src/abi/dispatch.rs` | `bsd_syscalls_extended`, `mach_traps` |
@@ -180,7 +181,7 @@ boot is unchanged.
 ```text
 [trace #7] bsd #5 (open) args=(0x110001840, 0x0, 0x0, 0x16fdffe70, 0x0, 0x0) at dyld+0x10e8 -> 0x3
 [trace #19] mach -15 (_kernelrpc_mach_vm_map_trap) args=(...) at dyld+0x1260 -> 0x0
-[trace] EL0 fault DABORT_EL0 at dyld+0x1310 (FAR_EL1=0x1000, ELR_EL1=0x110001310, ESR_EL1=0x92000006)
+[trace] EL0 fault DABORT_EL0 at dyld+0x1310 (FAR_EL1=0x1000, ELR_EL1=0x110001310, ESR_EL1=0x92000006, insn=0xf940016c)
 ```
 
 `#N` is the record's position, `at image+offset` is `ELR_EL1` resolved against the
@@ -200,7 +201,13 @@ prints the reason and the totals, and tears the address space down:
 ```
 
 An EL0 abort dumps `FAR_EL1`/`ELR_EL1`/`ESR_EL1`, the faulting `image+offset`,
-`pc`/`sp`/`cpsr` and `x0..x30` before stopping the same way (status 139).
+`pc`/`sp`/`cpsr` and `x0..x30` before stopping the same way (status 139). The
+same line carries `insn=0x…`: the 32-bit word at `ELR_EL1`, read through the
+TTBR0 walk only when that address is a mapped EL0-executable page (`insn=n/a`
+otherwise). That distinguishes a fetch from a data page (`insn=0x00000000` or a
+word that is no valid encoding) from an instruction the kernel does not let EL0
+run — `insn=0xd53be009` is `mrs x9, CNTFRQ_EL0` with `CNTKCTL_EL1` left at zero,
+which arrives as `EC=0x18 MSR_TRAP`.
 
 ### Self-test tree
 
