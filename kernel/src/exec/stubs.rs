@@ -26,9 +26,10 @@ use crate::mm::desc::{Attributes, PAGE_SIZE};
 use crate::mm::paging::{alloc_pages, map_user_page_at};
 use crate::mm::vma::{self, Vma, VmaKind};
 
-/// Fixed user address of the stub page (inside the user window, above the image
-/// area and below the initial stack).
-pub const STUB_BASE: u64 = 0x1380_0000;
+/// Fixed user address of the stub page: above the main executable and linker
+/// slots, below the initial stack (`USRSTACK64`) and far below the anonymous
+/// region.
+pub const STUB_BASE: u64 = 0x0000_0001_5000_0000;
 /// The page is one 4 KiB read-execute mapping.
 pub const STUB_SIZE: u64 = PAGE_SIZE as u64;
 

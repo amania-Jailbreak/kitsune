@@ -24,6 +24,57 @@ pub const USER_FAULT_STATUS: i32 = 139;
 /// record and ends the user context instead of halting the kernel.
 static mut USER_FAULT_RECOVERY: bool = false;
 
+/// Maximum number of probes a single user context may take before the kernel
+/// stops resuming it.
+pub const MAX_PROBES: usize = 8;
+
+/// One EL0 abort the kernel recovered from: `(ESR_EL1, FAR_EL1, ELR_EL1)`.
+#[derive(Clone, Copy, Default)]
+pub struct Probe {
+    pub esr: u64,
+    pub far: u64,
+    pub elr: u64,
+    /// Exception class as decoded from the ESR.
+    pub ec: u32,
+}
+
+static mut PROBES: [Probe; MAX_PROBES] = [Probe {
+    esr: 0,
+    far: 0,
+    elr: 0,
+    ec: 0,
+}; MAX_PROBES];
+static mut PROBE_COUNT: usize = 0;
+/// When set, an EL0 abort is recorded as a probe and execution resumes at the
+/// instruction after the faulting one.
+static mut PROBE_RECOVERY: bool = false;
+
+/// Enable or disable recoverable EL0 abort probing.
+pub fn set_probe_recovery(on: bool) {
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(PROBE_RECOVERY), on);
+    }
+    if on {
+        clear_probes();
+    }
+}
+
+/// Forget every recorded probe.
+pub fn clear_probes() {
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(PROBE_COUNT), 0);
+    }
+}
+
+/// The probes recorded since the last [`clear_probes`].
+pub fn probes() -> &'static [Probe] {
+    unsafe {
+        let n = core::ptr::read_volatile(core::ptr::addr_of!(PROBE_COUNT));
+        let all = &*core::ptr::addr_of!(PROBES);
+        &all[..n.min(MAX_PROBES)]
+    }
+}
+
 /// Enable or disable EL0 fault recovery (used around traced image runs).
 pub fn set_user_fault_recovery(on: bool) {
     unsafe {
@@ -71,6 +122,33 @@ pub unsafe extern "C" fn rust_exception_handler(
                 crate::syscall::dispatch_from_frame(frame, sel);
                 return;
             }
+            // Probe mode: an EL0 abort is recorded and the faulting instruction
+            // is skipped, so a test can prove that a range is unmapped without
+            // ending the user context. Bounded by `MAX_PROBES`.
+            if is_user && probe_recovery() && is_lower_el_abort(ec) {
+                let n = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PROBE_COUNT)) };
+                if n < MAX_PROBES {
+                    unsafe {
+                        let probes = &mut *core::ptr::addr_of_mut!(PROBES);
+                        probes[n] = Probe {
+                            esr: frame.esr,
+                            far: frame.far,
+                            elr: frame.pc,
+                            ec: ec.as_u32(),
+                        };
+                        core::ptr::write_volatile(core::ptr::addr_of_mut!(PROBE_COUNT), n + 1);
+                    }
+                    crate::println!(
+                        "[fault] EL0 {} at {:#x} (FAR={:#x}) -> recorded, resuming at {:#x}",
+                        ec.name(),
+                        frame.pc,
+                        frame.far,
+                        frame.pc.wrapping_add(4)
+                    );
+                    frame.pc = frame.pc.wrapping_add(4);
+                    return;
+                }
+            }
             // While a foreign image is being traced, an EL0 fault is reported
             // and the image is ended instead of halting the kernel.
             if is_user && user_fault_recovery() {
@@ -106,6 +184,20 @@ pub unsafe extern "C" fn rust_exception_handler(
             dump_exception(frame, kind, origin, ec);
         }
     }
+}
+
+/// True while probe recovery is enabled.
+pub fn probe_recovery() -> bool {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PROBE_RECOVERY)) }
+}
+
+/// True when the class is an abort taken from a lower exception level.
+#[inline]
+fn is_lower_el_abort(ec: ExceptionClass) -> bool {
+    matches!(
+        ec,
+        ExceptionClass::DAbortEl0 | ExceptionClass::IAbortEl0
+    )
 }
 
 #[inline]

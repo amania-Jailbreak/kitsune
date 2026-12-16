@@ -37,23 +37,15 @@ use crate::exec::{self, MappedImage, MAIN_BASE};
 use crate::macho::fat::{self, FatSlice};
 use crate::macho::fixups::{self, FixupOverview};
 use crate::macho::MachOImage;
-use crate::mm::vma;
 
-/// User-space slot reserved for the dynamic linker.
-///
-/// The reference layout puts the linker above the main image and below the
-/// syscall stub page (`0x1380_0000`), so it gets the next free window slot after
-/// [`MAIN_BASE`].
-pub const DYLD_BASE: u64 = 0x1100_0000;
+/// User-space slot reserved for the dynamic linker: the `0x…1100_0000` page of
+/// the 64-bit user window, immediately above the main executable's slot.
+pub const DYLD_BASE: u64 = 0x0000_0001_1000_0000;
 
 /// Path the kernel serves the linker from (embedded file table).
 pub const DYLD_PATH: &str = "/usr/lib/dyld";
 /// Path of the embedded main executable.
 pub const MAIN_PATH: &str = "/usr/bin/true";
-
-/// `pfz=` value: the commpage base from `specs/dyld_runtime_abi.jsonl`
-/// (`commpage_base`). The page itself is not mapped yet (see the README).
-pub const COMMPAGE_BASE: u64 = 0x0000_000F_FFFF_C000;
 
 /// Universal container holding the main executable.
 pub static MAIN_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kitsune_main.fat"));
@@ -284,8 +276,15 @@ pub unsafe fn run() -> bool {
     ok &= main_ov.map(|o| o.chain_pages > 0 && o.applicable).unwrap_or(false);
 
     // ---- 3. map both images into one fresh address space ----
-    vma::reset();
-    exec::images::reset();
+    //
+    // An image switch hands the previous space back in full: frames, page tables
+    // and bookkeeping.
+    let (released_frames, released_tables) = exec::release_address_space();
+    crate::println!(
+        "> 3a: released the previous address space: {} frame(s), {} page table(s)",
+        released_frames,
+        released_tables
+    );
     crate::println!();
     crate::println!("[exec] mapping {} at {:#x}", MAIN_PATH, MAIN_BASE);
     let main = match exec::map_image_only(MAIN_IMAGE, MAIN_BASE) {
@@ -306,6 +305,23 @@ pub unsafe fn run() -> bool {
             return false;
         }
     };
+    // ---- 3. commpage: the page `pfz=` points at ----
+    let commpage = match crate::mm::commpage::install() {
+        Some(base) => base,
+        None => {
+            crate::println!("[exec] commpage mapping failed");
+            crate::println!("[exec] MILESTONE 3A: FAIL");
+            return false;
+        }
+    };
+    crate::mm::commpage::describe();
+    ok &= commpage == crate::mm::commpage::BASE;
+    crate::println!(
+        "> 3a: commpage mapped at {:#x} ({} byte(s), r-x for EL0)",
+        commpage,
+        crate::mm::commpage::SIZE
+    );
+
     ok &= main.image_base == MAIN_BASE;
     ok &= linker.image_base == DYLD_BASE && linker.filetype == MH_DYLINKER;
     ok &= linker.entry == DYLD_BASE + thread_pc.unwrap_or(u64::MAX);
@@ -338,7 +354,10 @@ pub unsafe fn run() -> bool {
     let mut b_mainstack = [0u8; 128];
     let mut b_thport = [0u8; 96];
     let mut b_security = [0u8; 96];
-    let pfz = render!(b_pfz, "pfz=0x{:x}", COMMPAGE_BASE);
+    // `pfz=` carries the commpage text area. Milestone 3A reports the specified
+    // base without mapping it; Milestone 3B maps the page and runs an EL0 reader
+    // against it.
+    let pfz = render!(b_pfz, "pfz=0x{:x}", crate::mm::commpage::BASE);
     // `stack_guard`: one random value whose second byte is masked to zero.
     let guard = seed & !0xff00u64;
     let guard_s = render!(b_guard, "stack_guard=0x{:x}", guard);
@@ -463,6 +482,9 @@ pub unsafe fn run() -> bool {
 
     crate::syscall::trace::begin();
     crate::exception::set_user_fault_recovery(true);
+    // The linker's program deliberately loads from `__PAGEZERO`; probe recovery
+    // records the abort and resumes at the next instruction.
+    crate::exception::set_probe_recovery(true);
     crate::arch::clear_exit_request();
     crate::arch::run_user(
         linker.entry,
@@ -472,6 +494,7 @@ pub unsafe fn run() -> bool {
         layout.envp,
         layout.apple,
     );
+    crate::exception::set_probe_recovery(false);
     crate::exception::set_user_fault_recovery(false);
     crate::syscall::trace::end();
 

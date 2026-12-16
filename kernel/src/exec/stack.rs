@@ -31,8 +31,12 @@
 //! Licence: MIT OR Apache-2.0.
 
 use crate::mm::desc::{Attributes, PAGE_SIZE};
-use crate::mm::paging::{alloc_pages, map_user_page_at, translate, USER_END};
+use crate::mm::paging::{alloc_pages, map_user_page_at, translate};
 use crate::mm::vma::{self, Vma, VmaKind};
+
+/// Default stack top (`USRSTACK64` in `lc_main_contract`): the initial stack
+/// grows downward from here before any ASLR slide.
+pub const USRSTACK64: u64 = 0x0000_0001_6fe0_0000;
 
 /// Maximum number of argv/envp/apple entries the builder accepts.
 pub const MAX_VEC: usize = 16;
@@ -144,7 +148,7 @@ pub fn written(buf: &[u8]) -> &str {
 /// page-aligned, `base` is `top - pages * PAGE_SIZE`.
 pub fn geometry(pages: usize) -> (u64, u64) {
     let pages = if pages == 0 { DEFAULT_STACK_PAGES } else { pages };
-    let top = USER_END;
+    let top = USRSTACK64;
     (top - (pages * PAGE_SIZE) as u64, top)
 }
 

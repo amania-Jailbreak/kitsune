@@ -18,6 +18,11 @@
 use super::desc::PAGE_SIZE;
 use super::paging::{USER_BASE, USER_END};
 
+/// First address the anonymous allocator hands out. Image slots, the linker,
+/// the syscall stubs and the initial stack all live below it, so a `mmap` can
+/// never collide with them.
+pub const USER_ANON_BASE: u64 = 0x0000_0001_8000_0000;
+
 /// Maximum number of simultaneously tracked regions.
 pub const MAX_VMAS: usize = 48;
 
@@ -35,6 +40,8 @@ pub enum VmaKind {
     Anon = 3,
     /// A `__PAGEZERO`-style guard region (no pages, never translated).
     Guard = 4,
+    /// The commpage (`mm::commpage`).
+    Comm = 5,
 }
 
 impl VmaKind {
@@ -45,6 +52,7 @@ impl VmaKind {
             VmaKind::Stubs => "stubs",
             VmaKind::Anon => "anon",
             VmaKind::Guard => "guard",
+            VmaKind::Comm => "commpage",
         }
     }
 }
@@ -154,7 +162,12 @@ pub fn insert(v: Vma) -> bool {
         end: ceil_page(v.end),
         ..v
     };
-    if v.start >= v.end || v.start < USER_BASE || v.end > USER_END {
+    // A guard region reserves address space without a frame, so it may cover
+    // the `__PAGEZERO` range below the first user address; everything else has
+    // to live inside the user window.
+    let in_user_window = v.start >= USER_BASE && v.end <= USER_END;
+    let guard = v.kind == VmaKind::Guard && v.end <= USER_END;
+    if v.start >= v.end || !(in_user_window || guard) {
         return false;
     }
     let t = table();
@@ -313,7 +326,7 @@ pub fn describe() {
     crate::println!("> vma: {} region(s) resident", count());
     for v in iter() {
         crate::println!(
-            "> vma:   [0x{:08x}..0x{:08x}) {:<8} prot={}{}{} ({})",
+            "> vma:   [0x{:012x}..0x{:012x}) {:<8} prot={}{}{} ({})",
             v.start,
             v.end,
             v.kind.name(),

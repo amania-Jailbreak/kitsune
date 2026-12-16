@@ -615,12 +615,25 @@ pub static BSD_SYSCALLS: [SyscallEntry; BSD_SYSCALL_COUNT] = [
 ];
 
 /// Table of Mach traps indexed by |svc_number|.
+/// The trap descriptor table (`mach_traps.jsonl`,
+/// `mach_trap_descriptor.trap_table_entry_semantics`): index, svc number, name
+/// and the architecture-independent logical argument count.
 pub static MACH_TRAPS: &[MachTrapEntry] = &[
+    MachTrapEntry { index: 10, svc_number: -10, name: "_kernelrpc_mach_vm_allocate_trap", nargs: 4 },
+    MachTrapEntry { index: 12, svc_number: -12, name: "_kernelrpc_mach_vm_deallocate_trap", nargs: 3 },
+    MachTrapEntry { index: 14, svc_number: -14, name: "_kernelrpc_mach_vm_protect_trap", nargs: 5 },
+    MachTrapEntry { index: 15, svc_number: -15, name: "_kernelrpc_mach_vm_map_trap", nargs: 6 },
+    MachTrapEntry { index: 16, svc_number: -16, name: "_kernelrpc_mach_port_allocate_trap", nargs: 3 },
+    MachTrapEntry { index: 18, svc_number: -18, name: "_kernelrpc_mach_port_deallocate_trap", nargs: 2 },
+    MachTrapEntry { index: 19, svc_number: -19, name: "_kernelrpc_mach_port_mod_refs_trap", nargs: 4 },
     MachTrapEntry { index: 26, svc_number: -26, name: "mach_reply_port", nargs: 0 },
     MachTrapEntry { index: 27, svc_number: -27, name: "thread_self_trap", nargs: 0 },
     MachTrapEntry { index: 28, svc_number: -28, name: "task_self_trap", nargs: 0 },
+    MachTrapEntry { index: 29, svc_number: -29, name: "host_self_trap", nargs: 0 },
     MachTrapEntry { index: 31, svc_number: -31, name: "mach_msg_trap", nargs: 7 },
+    MachTrapEntry { index: 32, svc_number: -32, name: "mach_msg_overwrite_trap", nargs: 8 },
     MachTrapEntry { index: 47, svc_number: -47, name: "mach_msg2_trap", nargs: 8 },
+    MachTrapEntry { index: 50, svc_number: -50, name: "thread_get_special_reply_port", nargs: 0 },
 ];
 
 /// Look up a BSD syscall by number.

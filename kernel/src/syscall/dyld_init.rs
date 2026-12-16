@@ -7,9 +7,11 @@
 //!     `mach_traps.jsonl` (`mach_trap`, `mach_trap_descriptor`);
 //!   * `sysctl` MIB tree and rules — `bsd_syscalls_extended.jsonl`
 //!     (`sysctl_mib`, `sysctl_resolution`, `sysctl_absent_key`, flags);
-//!   * code-signing ops and status bits — `csops_ops`, `cs_status_flags`,
-//!     `csops_rules`;
+//!   * code-signing ops, buffer formats, status bits and permission model —
+//!     `csops_ops`, `csops_buffer`, `cs_status_flags`, `csops_rules`;
 //!   * `kdebug` stub tolerance — `kdebug_contract`;
+//!   * `csrctl` ops and `shared_region_check_np` return values — `syscall_abi`
+//!     records 483 and 294 in `bsd_syscalls_extended.jsonl`;
 //!   * `kern_return_t` values — `mach_ipc_vm.jsonl`.
 //!
 //! Anything not registered falls through the dispatcher, which logs the number,
@@ -33,15 +35,59 @@ use crate::syscall::{mach_vm, register_bsd, register_mach, vfs, SyscallResult};
 const MAX_PATH: usize = 1024; // MAXPATHLEN, per `syscall_error_rules` for 274
 /// `S_IFREG | 0444`: a regular read-only file (POSIX file-type bits).
 const S_IFREG_RDONLY: u16 = 0o100444;
-/// `CS_OPS_STATUS` (`csops_ops`).
-const CS_OPS_STATUS: i32 = 0;
-/// `CS_OPS_CDHASH` / `CS_OPS_CDHASH_WITH_INFO` (`csops_ops`).
-const CS_OPS_CDHASH: i32 = 5;
-const CS_OPS_CDHASH_WITH_INFO: i32 = 18;
-/// `CS_ADHOC` (`cs_status_flags`): the embedded images carry no signature.
+
+/// The only process this kernel has; `csops` and the id syscalls report it.
+const SELF_PID: i32 = 1;
+
+// -- `csops_ops` -------------------------------------------------------------
+const CS_OPS_STATUS: u32 = 0;
+const CS_OPS_MARKINVALID: u32 = 1;
+const CS_OPS_MARKHARD: u32 = 2;
+const CS_OPS_MARKKILL: u32 = 3;
+const CS_OPS_CDHASH: u32 = 5;
+const CS_OPS_PIDOFFSET: u32 = 6;
+const CS_OPS_ENTITLEMENTS_BLOB: u32 = 7;
+const CS_OPS_MARKRESTRICT: u32 = 8;
+const CS_OPS_SET_STATUS: u32 = 9;
+const CS_OPS_BLOB: u32 = 10;
+const CS_OPS_IDENTITY: u32 = 11;
+const CS_OPS_CLEARINSTALLER: u32 = 12;
+const CS_OPS_CLEARPLATFORM: u32 = 13;
+const CS_OPS_TEAMID: u32 = 14;
+const CS_OPS_CLEAR_LV: u32 = 15;
+const CS_OPS_DER_ENTITLEMENTS_BLOB: u32 = 16;
+const CS_OPS_VALIDATION_CATEGORY: u32 = 17;
+const CS_OPS_CDHASH_WITH_INFO: u32 = 18;
+
+// -- `cs_status_flags` -------------------------------------------------------
+/// `CS_VALID`: the image carries a verified signature (it does not).
+const CS_VALID: u32 = 0x0000_0001;
+/// `CS_ADHOC`: the embedded images are ad-hoc, i.e. unsigned.
 const CS_ADHOC: u32 = 0x0000_0002;
+/// `CS_RESTRICT` / `CS_FORCED_LV` are the only mutable bits this kernel keeps.
+const CS_RESTRICT: u32 = 0x0000_0800;
+const CS_FORCED_LV: u32 = 0x0000_0010;
 /// `CS_CDHASH_LEN` (`cs_status_flags.derived_rules`).
 const CS_CDHASH_LEN: usize = 20;
+
+// -- `csrctl` (`syscall_abi` 483) --------------------------------------------
+const CSR_SYSCALL_CHECK: u32 = 0;
+const CSR_SYSCALL_GET_ACTIVE_CONFIG: u32 = 1;
+/// Active configuration: no system-integrity restriction is enforced, so every
+/// non-empty mask reports `EPERM` from `CSR_SYSCALL_CHECK`.
+const CSR_ACTIVE_CONFIG: u32 = 0;
+
+// -- `kdebug_contract` -------------------------------------------------------
+const KDEBUG_TYPEFILTER: u32 = 177;
+const KDEBUG_TRACE_STRING: u32 = 178;
+const KDEBUG_TRACE64: u32 = 179;
+const KDEBUG_TRACE: u32 = 180;
+/// kdebug event class reserved for the kernel (`error_rules`).
+const KDEBUG_CLASS_SYSTEM: u32 = 7;
+/// `DBG_FUNC_START`/`DBG_FUNC_END` qualifiers carried by the low debugid bits.
+const KDEBUG_FUNC_QUALIFIERS: u32 = 0x3;
+/// The one string id this kernel issues from `kdebug_trace_string`.
+const KDEBUG_STRING_ID: u64 = 1;
 
 // -- sysctl constants, all from `sysctl_mib` records -------------------------
 const CTL_KERN: i32 = 1;
@@ -76,7 +122,7 @@ const HW_TARGET: i32 = 26;
 const HW_PRODUCT: i32 = 27;
 
 /// Physical memory this kernel manages (its own frame pool plus windows).
-const PHYS_MEM_BYTES: u64 = 64 * 1024 * 1024;
+const PHYS_MEM_BYTES: u64 = crate::mm::commpage::PHYS_MEM_BYTES;
 /// `hw.byteorder`: 4321 is big-endian, 1234 little-endian.
 const BYTEORDER_LITTLE: u32 = 1234;
 
@@ -206,7 +252,17 @@ fn h_open(args: &[u64; 8]) -> SyscallResult {
             crate::println!("[vfs] open(\"{}\", flags={:#x}) -> fd {}", path, args[1], fd);
             SyscallResult::ok(fd as u64)
         }
-        Err(e) => SyscallResult::err(e),
+        Err(e) => {
+            // The requested path is traced before the failure, so the transcript
+            // shows exactly which file a loader asked for.
+            crate::println!(
+                "[vfs] open(\"{}\", flags={:#x}) -> errno {} (not in the embedded file table)",
+                path,
+                args[1],
+                e
+            );
+            SyscallResult::err(e)
+        }
     }
 }
 
@@ -281,7 +337,10 @@ fn h_stat(args: &[u64; 8]) -> SyscallResult {
     };
     match vfs::lookup(path) {
         Some(data) => publish_stat(args[1], data.len() as u64, path_id(path)),
-        None => SyscallResult::err(errno::ENOENT),
+        None => {
+            crate::println!("[vfs] stat(\"{}\") -> ENOENT", path);
+            SyscallResult::err(errno::ENOENT)
+        }
     }
 }
 
@@ -292,55 +351,265 @@ fn h_fstatat(args: &[u64; 8]) -> SyscallResult {
         Some("") | None => h_fstat(&[args[0], args[2], 0, 0, 0, 0, 0, 0]),
         Some(path) => match vfs::lookup(path) {
             Some(data) => publish_stat(args[2], data.len() as u64, path_id(path)),
-            None => SyscallResult::err(errno::ENOENT),
+            None => {
+                crate::println!("[vfs] fstatat(\"{}\") -> ENOENT", path);
+                SyscallResult::err(errno::ENOENT)
+            }
         },
     }
 }
 
 // ---------------------------------------------------------------------------
-// code signing (`csops_ops`, `cs_status_flags`, `csops_rules`)
+// code signing (`csops_ops`, `csops_buffer`, `cs_status_flags`, `csops_rules`)
 // ---------------------------------------------------------------------------
-fn h_csops(args: &[u64; 8]) -> SyscallResult {
-    let ops = args[1] as i32;
+//
+// The kernel serves one embedded, unsigned process, so the *content* of the
+// code-signing answers is fixed: no cdhash, no entitlements, no team id, no
+// identity. What the specification pins down — and what this layer therefore
+// implements exactly — is the op numbering, the buffer formats, the exact-versus-
+// minimum size rules, and the errno each situation produces.
+
+/// Code-signing status word of the current process.
+static mut CS_STATUS: u32 = CS_ADHOC;
+/// Validation category reported for the embedded images (the specification
+/// defines the field, not its value).
+static mut VALIDATION_CATEGORY: u32 = 0;
+
+fn cs_status() -> u32 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(CS_STATUS)) }
+}
+
+fn set_cs_status(v: u32) {
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(CS_STATUS), v);
+    }
+}
+
+fn validation_category() -> u32 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(VALIDATION_CATEGORY)) }
+}
+
+/// Copy a `u32` out of user space.
+unsafe fn user_u32(addr: u64) -> Option<u32> {
+    let mut b = [0u8; 4];
+    vm::read_user(addr, &mut b)?;
+    Some(u32::from_le_bytes(b))
+}
+
+/// Publish a `u32`.
+fn write_u32(addr: u64, v: u32) -> SyscallResult {
+    match unsafe { vm::write_user(addr, &v.to_le_bytes()) } {
+        Some(_) => SyscallResult::ok(0),
+        None => SyscallResult::err(errno::EFAULT),
+    }
+}
+
+/// Publish a `u64`.
+fn write_u64(addr: u64, v: u64) -> SyscallResult {
+    match unsafe { vm::write_user(addr, &v.to_le_bytes()) } {
+        Some(_) => SyscallResult::ok(0),
+        None => SyscallResult::err(errno::EFAULT),
+    }
+}
+
+/// `TEAMID`/`IDENTITY` buffer form (`csops_buffer`): an 8-byte header whose first
+/// four bytes are zero and whose next four hold the total length
+/// (`8 + strlen + 1`) in network byte order, followed by the NUL-terminated
+/// string.
+fn cs_publish_string(addr: u64, size: usize, text: &str) -> Result<(), i32> {
+    let total = 8 + text.len() + 1;
+    if total > 64 {
+        return Err(errno::ENAMETOOLONG);
+    }
+    if size < 8 {
+        return Err(errno::ERANGE);
+    }
+    if addr == 0 {
+        return Err(errno::EINVAL);
+    }
+    let mut buf = [0u8; 64];
+    buf[4..8].copy_from_slice(&(total as u32).to_be_bytes());
+    let n = text.len().min(63);
+    buf[8..8 + n].copy_from_slice(&text.as_bytes()[..n]);
+    // Header first (always, even when the buffer cannot hold the body), then the
+    // body, then the size verdict.
+    let header = core::cmp::min(size, 8);
+    if unsafe { vm::write_user(addr, &buf[..header]) }.is_none() {
+        return Err(errno::EFAULT);
+    }
+    if size < total {
+        return Err(errno::ERANGE);
+    }
+    if unsafe { vm::write_user(addr + 8, &buf[8..8 + n + 1]) }.is_none() {
+        return Err(errno::EFAULT);
+    }
+    Ok(())
+}
+
+fn csops_common(args: &[u64; 8], audittoken: bool) -> SyscallResult {
+    let pid = args[0] as i32;
+    let ops = args[1] as u32;
     let addr = args[2];
     let size = args[3] as usize;
+
+    // "pid == 0 addresses the calling process"; the kernel has exactly one.
+    if pid != 0 && pid != SELF_PID {
+        crate::println!("[csops] ops={} pid={} -> ESRCH", ops, pid);
+        return SyscallResult::err(errno::ESRCH);
+    }
+    if audittoken && args[4] != 0 {
+        // `audit_token_t` is 8 u32 values; index 5 carries the pid.
+        match unsafe { user_u32(args[4] + 5 * 4) } {
+            Some(p) if p as i32 == SELF_PID => {}
+            Some(p) => {
+                crate::println!("[csops] audit token pid={} -> ESRCH", p);
+                return SyscallResult::err(errno::ESRCH);
+            }
+            None => return SyscallResult::err(errno::EFAULT),
+        }
+    }
+
     match ops {
         CS_OPS_STATUS => {
+            // "a null buffer performs no write and still succeeds".
             if addr == 0 {
-                // A null buffer performs no write and still succeeds.
                 return SyscallResult::ok(0);
             }
-            if size < 4 || !uaccess::validate_user_buffer(addr, 4) {
+            // The status is composed from kernel state: the images are ad-hoc,
+            // carry no platform identity and are never CS_FORCED_LV, so
+            // CS_REQUIRE_LV needs no adjustment.
+            let status = cs_status();
+            crate::println!("[csops] CS_OPS_STATUS -> {:#x} (ad-hoc)", status);
+            write_u32(addr, status)
+        }
+        CS_OPS_CDHASH => {
+            if size != CS_CDHASH_LEN {
+                crate::println!(
+                    "[csops] CS_OPS_CDHASH needs exactly {} byte(s), caller passed {} -> EINVAL",
+                    CS_CDHASH_LEN,
+                    size
+                );
                 return SyscallResult::err(errno::EINVAL);
             }
-            // The embedded images are ad-hoc: no signature, no enforcement.
-            let status = CS_ADHOC;
-            if unsafe { vm::write_user(addr, &status.to_le_bytes()) }.is_none() {
-                return SyscallResult::err(errno::EFAULT);
+            // No text vnode and no signature, so no hash exists.
+            crate::println!("[csops] CS_OPS_CDHASH -> EINVAL (embedded image has no cdhash)");
+            SyscallResult::err(errno::EINVAL)
+        }
+        CS_OPS_CDHASH_WITH_INFO => {
+            if size != CS_CDHASH_LEN + 1 {
+                crate::println!(
+                    "[csops] CS_OPS_CDHASH_WITH_INFO needs exactly {} byte(s), caller passed {} -> EINVAL",
+                    CS_CDHASH_LEN + 1,
+                    size
+                );
+                return SyscallResult::err(errno::EINVAL);
             }
-            crate::println!("[csops] CS_OPS_STATUS -> {:#x} (ad-hoc)", status);
+            crate::println!(
+                "[csops] CS_OPS_CDHASH_WITH_INFO -> EINVAL (embedded image has no cdhash)"
+            );
+            SyscallResult::err(errno::EINVAL)
+        }
+        CS_OPS_ENTITLEMENTS_BLOB | CS_OPS_DER_ENTITLEMENTS_BLOB => {
+            if size < 8 {
+                crate::println!(
+                    "[csops] ops={} needs at least 8 byte(s), caller passed {} -> ERANGE",
+                    ops,
+                    size
+                );
+                return SyscallResult::err(errno::ERANGE);
+            }
+            // "a null blob writes an 8-byte zeroed header and succeeds", but the
+            // target must be CS_VALID or CS_DEBUGGED first.
+            if addr == 0 || unsafe { vm::write_user(addr, &[0u8; 8]) }.is_some() {
+                if cs_status() & CS_VALID == 0 {
+                    crate::println!(
+                        "[csops] ops={} -> EINVAL (image is not CS_VALID and carries no blob)",
+                        ops
+                    );
+                    return SyscallResult::err(errno::EINVAL);
+                }
+                return SyscallResult::ok(0);
+            }
+            SyscallResult::err(errno::EFAULT)
+        }
+        CS_OPS_TEAMID => match cs_publish_string(addr, size, "") {
+            // An embedded image carries no team identifier, so the published
+            // string is empty; the header still reports its own length.
+            Ok(()) => {
+                crate::println!("[csops] CS_OPS_TEAMID -> header only (no team id)");
+                SyscallResult::ok(0)
+            }
+            Err(e) => SyscallResult::err(e),
+        },
+        CS_OPS_IDENTITY => {
+            if size < 8 {
+                return SyscallResult::err(errno::ERANGE);
+            }
+            crate::println!("[csops] CS_OPS_IDENTITY -> ENOENT (embedded image has no identity)");
+            SyscallResult::err(errno::ENOENT)
+        }
+        CS_OPS_PIDOFFSET => {
+            if addr == 0 || size < 8 {
+                return SyscallResult::err(errno::EINVAL);
+            }
+            let off = crate::exec::images::slice_offset();
+            crate::println!("[csops] CS_OPS_PIDOFFSET -> {:#x} (active slice)", off);
+            write_u64(addr, off)
+        }
+        CS_OPS_VALIDATION_CATEGORY => {
+            if addr == 0 || size < 4 {
+                return SyscallResult::err(errno::EINVAL);
+            }
+            write_u32(addr, validation_category())
+        }
+        CS_OPS_SET_STATUS => {
+            if addr == 0 || size < 4 {
+                return SyscallResult::err(errno::EINVAL);
+            }
+            match unsafe { user_u32(addr) } {
+                Some(v) => {
+                    set_cs_status(v);
+                    crate::println!("[csops] CS_OPS_SET_STATUS <- {:#x}", v);
+                    SyscallResult::ok(0)
+                }
+                None => SyscallResult::err(errno::EFAULT),
+            }
+        }
+        CS_OPS_MARKRESTRICT => {
+            set_cs_status(cs_status() | CS_RESTRICT);
+            crate::println!("[csops] CS_OPS_MARKRESTRICT -> {:#x}", cs_status());
             SyscallResult::ok(0)
         }
-        CS_OPS_CDHASH | CS_OPS_CDHASH_WITH_INFO => {
-            // No code hash is available for an embedded image.
-            let want = if ops == CS_OPS_CDHASH {
-                CS_CDHASH_LEN
-            } else {
-                CS_CDHASH_LEN + 1
-            };
+        CS_OPS_CLEAR_LV => {
+            set_cs_status(cs_status() & !(CS_FORCED_LV | 0x0000_2000));
+            crate::println!("[csops] CS_OPS_CLEAR_LV -> {:#x}", cs_status());
+            SyscallResult::ok(0)
+        }
+        CS_OPS_BLOB => {
+            crate::println!("[csops] CS_OPS_BLOB -> EINVAL (embedded image has no blob)");
+            SyscallResult::err(errno::EINVAL)
+        }
+        CS_OPS_MARKINVALID | CS_OPS_MARKHARD | CS_OPS_MARKKILL | CS_OPS_CLEARINSTALLER
+        | CS_OPS_CLEARPLATFORM => {
             crate::println!(
-                "[csops] ops={} needs {} byte(s), caller passed {}",
-                ops,
-                want,
-                size
+                "[csops] ops={} -> EINVAL (embedded image has no mutable signature state)",
+                ops
             );
             SyscallResult::err(errno::EINVAL)
         }
         other => {
-            crate::println!("[csops] ops={} not implemented", other);
+            crate::println!("[csops] ops={} not defined by the spec -> EINVAL", other);
             SyscallResult::err(errno::EINVAL)
         }
     }
+}
+
+fn h_csops(args: &[u64; 8]) -> SyscallResult {
+    csops_common(args, false)
+}
+
+fn h_csops_audittoken(args: &[u64; 8]) -> SyscallResult {
+    csops_common(args, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -358,7 +627,7 @@ fn kern_value(id: i32, old: u64, oldlenp: u64) -> Option<SyscallResult> {
         KERN_ARGMAX => publish_u32(old, oldlenp, 2048),
         KERN_SECURELEVEL => publish_u32(old, oldlenp, 0),
         KERN_HOSTNAME => publish(old, oldlenp, b"kitsune\0"),
-        KERN_USRSTACK64 => publish_u64(old, oldlenp, crate::mm::paging::USER_END - 16),
+        KERN_USRSTACK64 => publish_u64(old, oldlenp, crate::exec::stack::USRSTACK64),
         _ => return None,
     })
 }
@@ -541,31 +810,196 @@ fn h_sysctlbyname(args: &[u64; 8]) -> SyscallResult {
 // ---------------------------------------------------------------------------
 // miscellaneous bootstrap calls
 // ---------------------------------------------------------------------------
+/// `shared_region_check_np` (`syscall_abi` 294).
+///
+/// A kernel with no shared cache answers exactly like a macOS kernel whose cache
+/// is not configured: `EINVAL`, which is what makes dyld fall back to mapping
+/// individual dylibs. The two sentinel argument values are answered first.
 fn h_shared_region_check_np(args: &[u64; 8]) -> SyscallResult {
-    // No shared region exists in this kernel; a caller learns that by the
-    // failure and falls back to loading images from the file table.
-    let _ = args;
-    crate::println!("[dyld] shared_region_check_np -> no shared region (ENOENT)");
-    SyscallResult::err(errno::ENOENT)
+    let start_address = args[0];
+    if start_address == u64::MAX {
+        // "forbids any further map_with_linking use in that process; returns 0".
+        crate::println!("[dyld] shared_region_check_np(0xffffffffffffffff) -> 0 (map_with_linking forbidden)");
+        return SyscallResult::ok(0);
+    }
+    if start_address == 0 {
+        // "notifies already-unmapped and drops the reference; returns 0".
+        crate::println!("[dyld] shared_region_check_np(0) -> 0 (shared region reference dropped)");
+        return SyscallResult::ok(0);
+    }
+    if !uaccess::validate_user_buffer(start_address, 8) {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    crate::println!("[dyld] shared_region_check_np -> EINVAL (no shared cache configured)");
+    SyscallResult::err(errno::EINVAL)
 }
 
 fn h_bsdthread_register(args: &[u64; 8]) -> SyscallResult {
     crate::println!(
-        "[dyld] bsdthread_register(start_routine={:#x}, wq_routine={:#x}) -> 0",
+        "[dyld] bsdthread_register(threadstart={:#x}, wqthread={:#x}, flags={:#x}, stack_hint={:#x}, targetconc={:#x}, dq_offset={}, tsd_offset={}) -> 0",
         args[0],
-        args[1]
+        args[1],
+        args[2],
+        args[3],
+        args[4],
+        args[5],
+        args[6]
     );
     SyscallResult::ok(0)
 }
 
 fn h_thread_selfid(_args: &[u64; 8]) -> SyscallResult {
+    // One thread, one stable id.
     SyscallResult::ok(0x4b49_5453_0001)
 }
 
-/// `kdebug_trace` and its siblings succeed silently while tracing is off
-/// (`kdebug_contract.stub_tolerance`).
-fn h_kdebug_trace(_args: &[u64; 8]) -> SyscallResult {
+fn h_getpid(_args: &[u64; 8]) -> SyscallResult {
+    SyscallResult::ok(SELF_PID as u64)
+}
+
+fn h_getuid(_args: &[u64; 8]) -> SyscallResult {
     SyscallResult::ok(0)
+}
+
+fn h_geteuid(_args: &[u64; 8]) -> SyscallResult {
+    SyscallResult::ok(0)
+}
+
+fn h_getgid(_args: &[u64; 8]) -> SyscallResult {
+    SyscallResult::ok(0)
+}
+
+fn h_getegid(_args: &[u64; 8]) -> SyscallResult {
+    SyscallResult::ok(0)
+}
+
+/// `issetugid`: the embedded process is never privileged.
+fn h_issetugid(_args: &[u64; 8]) -> SyscallResult {
+    SyscallResult::ok(0)
+}
+
+/// `csrctl` (`syscall_abi` 483): two ops, an exact 4-byte buffer, and the active
+/// configuration value this kernel reports.
+fn h_csrctl(args: &[u64; 8]) -> SyscallResult {
+    let op = args[0] as u32;
+    let addr = args[1];
+    let size = args[2];
+    if op != CSR_SYSCALL_CHECK && op != CSR_SYSCALL_GET_ACTIVE_CONFIG {
+        crate::println!("[csrctl] op={} not defined by the spec -> ENOSYS", op);
+        return SyscallResult::err(errno::ENOSYS);
+    }
+    if addr == 0 || size != 4 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    match op {
+        CSR_SYSCALL_CHECK => match unsafe { user_u32(addr) } {
+            Some(mask) => {
+                let enabled = mask & CSR_ACTIVE_CONFIG == mask;
+                crate::println!(
+                    "[csrctl] CSR_SYSCALL_CHECK(mask={:#x}) -> {}",
+                    mask,
+                    if enabled { "0" } else { "EPERM" }
+                );
+                if enabled {
+                    SyscallResult::ok(0)
+                } else {
+                    SyscallResult::err(errno::EPERM)
+                }
+            }
+            None => SyscallResult::err(errno::EFAULT),
+        },
+        _ => write_u32(addr, CSR_ACTIVE_CONFIG),
+    }
+}
+
+/// `kdebug_typefilter` (177): reports the (empty) type-filter buffer.
+fn h_kdebug_typefilter(args: &[u64; 8]) -> SyscallResult {
+    // "addr == 0 or size == 0 gives EINVAL"; tracing disabled means no filter
+    // exists, so both outputs are published as zero.
+    if args[0] == 0 || args[1] == 0 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    if unsafe { vm::write_user_u64(args[0], 0) }.is_none()
+        || unsafe { vm::write_user_u64(args[1], 0) }.is_none()
+    {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    SyscallResult::ok(0)
+}
+
+/// `kdebug_trace_string` (178).
+fn h_kdebug_trace_string(args: &[u64; 8]) -> SyscallResult {
+    let debugid = args[0] as u32;
+    let str_id = args[1];
+    let str_ptr = args[2];
+    if debugid & KDEBUG_FUNC_QUALIFIERS != 0 {
+        crate::println!(
+            "[kdebug] trace_string(debugid={:#x}) -> EINVAL (function qualifier)",
+            debugid
+        );
+        return SyscallResult::err(errno::EINVAL);
+    }
+    if str_id != 0 {
+        // Only the id this kernel issued is known; releasing it succeeds, any
+        // other id has no matching signature tag.
+        if str_id == KDEBUG_STRING_ID {
+            return SyscallResult::ok(0);
+        }
+        crate::println!("[kdebug] trace_string(str_id={:#x}) -> EINVAL (unknown id)", str_id);
+        return SyscallResult::err(errno::EINVAL);
+    }
+    if str_ptr == 0 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    let mut buf = [0u8; 273];
+    let text = match read_cstr(str_ptr, &mut buf) {
+        Some(t) => t,
+        None => return SyscallResult::err(errno::EINVAL),
+    };
+    // "a string shorter than 2 bytes including its NUL gives EINVAL", longer
+    // than 272 bytes is truncated rather than refused.
+    if text.is_empty() {
+        crate::println!("[kdebug] trace_string(\"\") -> EINVAL (string too short)");
+        return SyscallResult::err(errno::EINVAL);
+    }
+    crate::println!("[kdebug] trace_string(\"{}\") -> id {}", text, KDEBUG_STRING_ID);
+    SyscallResult::ok(KDEBUG_STRING_ID)
+}
+
+/// `kdebug_trace64` (179) and `kdebug_trace` (180): silent success while tracing
+/// is disabled, `EPERM` for the kernel-reserved event class
+/// (`kdebug_contract.stub_tolerance` / `error_rules`).
+fn h_kdebug_trace(args: &[u64; 8]) -> SyscallResult {
+    let code = args[0] as u32;
+    if code >> 24 == KDEBUG_CLASS_SYSTEM {
+        crate::println!(
+            "[kdebug] trace(code={:#x}) -> EPERM (kernel-reserved class)",
+            code
+        );
+        return SyscallResult::err(errno::EPERM);
+    }
+    SyscallResult::ok(0)
+}
+
+/// `getattrlist` (220): the path is resolved through the embedded file table so a
+/// missing file reports `ENOENT`; a present file has no attribute buffer in this
+/// kernel, so it answers `ENOTSUP`.
+fn h_getattrlist(args: &[u64; 8]) -> SyscallResult {
+    let mut buf = [0u8; MAX_PATH];
+    let path = match read_cstr(args[0], &mut buf) {
+        Some(p) => p,
+        None => return SyscallResult::err(errno::EFAULT),
+    };
+    match vfs::lookup(path) {
+        Some(_) => {
+            crate::println!("[vfs] getattrlist(\"{}\") -> ENOTSUP (no attribute buffer)", path);
+            SyscallResult::err(errno::ENOTSUP)
+        }
+        None => {
+            crate::println!("[vfs] getattrlist(\"{}\") -> ENOENT", path);
+            SyscallResult::err(errno::ENOENT)
+        }
+    }
 }
 
 fn h_getentropy(args: &[u64; 8]) -> SyscallResult {
@@ -671,6 +1105,62 @@ fn h_mach_vm_protect(args: &[u64; 8]) -> u64 {
     }
 }
 
+/// `_kernelrpc_mach_vm_map_trap(target_task, address*, size, mask,
+/// flags, new_address)` — index 15.
+///
+/// The `mask` argument carries the `vm_prot_t` bits. A requested address of 0
+/// means "anywhere", matching `mach_vm_allocate`'s `VM_FLAGS_ANYWHERE` handling.
+fn h_mach_vm_map(args: &[u64; 8]) -> u64 {
+    let addr_ptr = args[1];
+    let size = args[2];
+    let mask = args[3] as i32;
+    let mut addr = match unsafe { vm::read_user_u64(addr_ptr) } {
+        Some(v) => v,
+        None => return kern_return::INVALID_ARGUMENT as u64,
+    };
+    let anywhere = addr == 0;
+    if !anywhere && !crate::mm::vma::is_free(addr, addr.saturating_add(size)) {
+        // A fixed request over a live region is refused, not relocated.
+        return kern_return::NO_SPACE as u64;
+    }
+    let kr = unsafe { mach_vm::mach_vm_allocate(&mut addr, size, anywhere) };
+    if kr == kern_return::SUCCESS {
+        if unsafe { vm::write_user_u64(addr_ptr, addr) }.is_none() {
+            return kern_return::INVALID_ARGUMENT as u64;
+        }
+        if mask & !vm::PROT_ALL != 0 {
+            return kern_return::INVALID_ARGUMENT as u64;
+        }
+        return match unsafe { vm::protect(addr, size, mask) } {
+            Ok(()) => kern_return::SUCCESS as u64,
+            Err(e) => vm::errno_to_kern_return(e) as u64,
+        };
+    }
+    kr as u64
+}
+
+/// `mach_msg_trap` (index 31) and `mach_msg_overwrite_trap` (index 32).
+///
+/// Both hand the message to the private request/reply framing in
+/// `syscall::mach_vm`. The specification does not define `mach_msg_return_t`
+/// values, so the kernel reports its `kern_return_t` table here.
+fn h_mach_msg(args: &[u64; 8]) -> u64 {
+    let msg = args[0];
+    let send_size = args[2] as u32;
+    let rcv_size = args[3] as u32;
+    unsafe { mach_vm::handle_mach_msg(msg, send_size, rcv_size) as u64 }
+}
+
+/// `mach_msg2_trap` (index 47): the packed 64-bit option form is not implemented.
+///
+/// The arguments arrive as packed LO/HI halves of the message header
+/// (`mach_traps.jsonl`), which this kernel has no IPC object to interpret. The
+/// call is logged and answered with the failure status so a caller can fall back.
+fn h_mach_msg2(_args: &[u64; 8]) -> u64 {
+    crate::println!("[mach] mach_msg2_trap (packed 64-bit form) not implemented -> FAILURE");
+    kern_return::FAILURE as u64
+}
+
 /// Register every handler above. Called once during boot.
 pub fn install() {
     register_bsd(5, h_open); // open
@@ -688,14 +1178,27 @@ pub fn install() {
     register_bsd(469, h_fstatat); // fstatat
     register_bsd(470, h_fstatat); // fstatat64
     register_bsd(169, h_csops); // csops
-    register_bsd(170, h_csops); // csops_audittoken
+    register_bsd(170, h_csops_audittoken); // csops_audittoken
     register_bsd(202, h_sysctl); // sysctl
+    register_bsd(220, h_getattrlist); // getattrlist
     register_bsd(274, h_sysctlbyname); // sys_sysctlbyname
     register_bsd(294, h_shared_region_check_np); // shared_region_check_np
     register_bsd(366, h_bsdthread_register); // bsdthread_register
     register_bsd(372, h_thread_selfid); // thread_selfid
-    register_bsd(180, h_kdebug_trace); // kdebug_trace
+    register_bsd(483, h_csrctl); // csrctl
     register_bsd(500, h_getentropy); // getentropy
+    // Identity and ownership: one process, uid/gid 0, never privileged.
+    register_bsd(20, h_getpid); // getpid
+    register_bsd(24, h_getuid); // getuid
+    register_bsd(25, h_geteuid); // geteuid
+    register_bsd(43, h_getegid); // getegid
+    register_bsd(47, h_getgid); // getgid
+    register_bsd(327, h_issetugid); // issetugid
+    // kdebug family (`kdebug_contract.numbers`).
+    register_bsd(177, h_kdebug_typefilter); // kdebug_typefilter
+    register_bsd(178, h_kdebug_trace_string); // kdebug_trace_string
+    register_bsd(179, h_kdebug_trace); // kdebug_trace64
+    register_bsd(180, h_kdebug_trace); // kdebug_trace
 
     // Port-returning traps (`mach_trap_descriptor`, `returns_port` = 1).
     register_mach(26, h_mach_reply_port);
@@ -707,7 +1210,12 @@ pub fn install() {
     register_mach(10, h_mach_vm_allocate);
     register_mach(12, h_mach_vm_deallocate);
     register_mach(14, h_mach_vm_protect);
+    register_mach(15, h_mach_vm_map);
     register_mach(16, h_mach_port_allocate);
     register_mach(18, h_mach_port_noop);
     register_mach(19, h_mach_port_noop);
+    // Message traps.
+    register_mach(31, h_mach_msg);
+    register_mach(32, h_mach_msg);
+    register_mach(47, h_mach_msg2);
 }

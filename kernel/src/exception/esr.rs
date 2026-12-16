@@ -6,6 +6,12 @@
 //!     PTRAUTH_INSTR_TRAP 9, BTI_FAIL 13, ILLEGAL_INSTR_SET 14,
 //!     SVC_32 17, HVC_32 18, SVC_64 21, HVC_64 22, MSR_TRAP 24,
 //!     PAC_FAIL 28, IABORT_EL1 33, DABORT_EL1 37, SP_ALIGN 38, BRK_AARCH64 60.
+//!
+//! The record lists the same-EL (EL1) abort variants only. The lower-EL
+//! variants of the same architected field are added here because a user fault
+//! (`__PAGEZERO`, an unmapped `mmap` hole) arrives as EC 32/36:
+//!   * 0b100100 (36) = Data Abort from a lower Exception level
+//!   * 0b100000 (32) = Instruction Abort from a lower Exception level
 
 /// Exception class (EC) values relevant to this kernel.
 #[repr(u32)]
@@ -23,7 +29,9 @@ pub enum ExceptionClass {
     Hvc64 = 22,
     MsrTrap = 24,
     PacFail = 28,
+    IAbortEl0 = 32,
     IAbortEl1 = 33,
+    DAbortEl0 = 36,
     DAbortEl1 = 37,
     SpAlign = 38,
     BrkAArch64 = 60,
@@ -49,7 +57,9 @@ impl ExceptionClass {
             22 => Self::Hvc64,
             24 => Self::MsrTrap,
             28 => Self::PacFail,
+            32 => Self::IAbortEl0,
             33 => Self::IAbortEl1,
+            36 => Self::DAbortEl0,
             37 => Self::DAbortEl1,
             38 => Self::SpAlign,
             60 => Self::BrkAArch64,
@@ -72,7 +82,9 @@ impl ExceptionClass {
             Self::Hvc64 => 22,
             Self::MsrTrap => 24,
             Self::PacFail => 28,
+            Self::IAbortEl0 => 32,
             Self::IAbortEl1 => 33,
+            Self::DAbortEl0 => 36,
             Self::DAbortEl1 => 37,
             Self::SpAlign => 38,
             Self::BrkAArch64 => 60,
@@ -94,7 +106,9 @@ impl ExceptionClass {
             Self::Hvc64 => "HVC_64",
             Self::MsrTrap => "MSR_TRAP",
             Self::PacFail => "PAC_FAIL",
+            Self::IAbortEl0 => "IABORT_EL0",
             Self::IAbortEl1 => "IABORT_EL1",
+            Self::DAbortEl0 => "DABORT_EL0",
             Self::DAbortEl1 => "DABORT_EL1",
             Self::SpAlign => "SP_ALIGN",
             Self::BrkAArch64 => "BRK_AARCH64",

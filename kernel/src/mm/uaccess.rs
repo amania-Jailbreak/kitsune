@@ -1,10 +1,10 @@
 //! User-space memory access helpers.
 //!
 //! When the kernel runs at EL1 with the user's TTBR0, a user pointer can be
-//! dereferenced directly (kernel can read user pages, subject to PAN). For this
-//! milestone we validate that the pointer lies inside the user window and that
-//! the target range is mapped, then copy byte-by-byte. This prevents the kernel
-//! from faulting on a bad user pointer and lets `write` return EFAULT.
+//! dereferenced directly (kernel can read user pages, subject to PAN). We
+//! validate that the pointer lies inside the 48-bit user window and that the
+//! target range is mapped, then copy byte-by-byte. This prevents the kernel from
+//! faulting on a bad user pointer and lets `write` return EFAULT.
 //!
 //! Licence: MIT OR Apache-2.0.
 

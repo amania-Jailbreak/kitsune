@@ -29,6 +29,22 @@ const EMPTY: Range = Range {
 
 static mut RANGES: [Range; MAX_IMAGES] = [EMPTY; MAX_IMAGES];
 
+/// Byte offset of the selected Mach-O slice inside the file the loader was given
+/// (0 for a thin image). `csops CS_OPS_PIDOFFSET` reports this value.
+static mut SLICE_OFFSET: u64 = 0;
+
+/// Record the offset of the slice the loader selected.
+pub fn set_slice_offset(offset: u64) {
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(SLICE_OFFSET), offset);
+    }
+}
+
+/// Offset of the selected slice inside its container.
+pub fn slice_offset() -> u64 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SLICE_OFFSET)) }
+}
+
 /// Default display name for an image of the given `filetype`.
 pub fn image_name_for(filetype: u32) -> &'static str {
     match filetype {
@@ -47,6 +63,7 @@ pub fn reset() {
             *slot = EMPTY;
         }
     }
+    set_slice_offset(0);
 }
 
 /// Record an image range under its default name.
@@ -100,7 +117,7 @@ pub fn describe_all() {
                 continue;
             }
             crate::println!(
-                "> images: {:<6} [0x{:08x}..0x{:08x})",
+                "> images: {:<6} [0x{:012x}..0x{:012x})",
                 slot.name,
                 slot.base,
                 slot.end

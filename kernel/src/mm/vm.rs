@@ -17,8 +17,9 @@
 use super::desc::{Attributes, Ap, MemAttr, PAGE_SIZE, SH_INNER_SHAREABLE};
 use super::paging::{
     alloc_pages, free_pages, map_user_page_at, translate, update_user_page_attrs,
-    unmap_user_page_and_free, USER_END,
+    unmap_user_page_and_free,
 };
+use super::paging::{USER_BASE, USER_END};
 use super::vma::{self, Vma, VmaKind};
 
 /// `vm_prot_t` / `PROT_*` bits.
@@ -100,7 +101,7 @@ pub unsafe fn map_anon(
         if hint == 0 || hint % PAGE_SIZE as u64 != 0 {
             return Err(crate::abi::errno::EINVAL);
         }
-        if hint < crate::mm::paging::USER_BASE || hint + len > USER_END {
+        if hint < USER_BASE || hint + len > USER_END {
             return Err(crate::abi::errno::ENOMEM);
         }
         // MAP_FIXED replaces whatever was there.
@@ -110,19 +111,19 @@ pub unsafe fn map_anon(
         hint
     } else if hint != 0 {
         let h = hint & !(PAGE_SIZE as u64 - 1);
-        if h >= crate::mm::paging::USER_BASE
+        if h >= USER_BASE
             && h + len <= USER_END
             && vma::is_free(h, h + len)
         {
             h
         } else {
-            match vma::find_free(crate::mm::paging::USER_BASE, len) {
+            match vma::find_free(vma::USER_ANON_BASE, len) {
                 Some(a) => a,
                 None => return Err(crate::abi::errno::ENOMEM),
             }
         }
     } else {
-        match vma::find_free(crate::mm::paging::USER_BASE, len) {
+        match vma::find_free(vma::USER_ANON_BASE, len) {
             Some(a) => a,
             None => return Err(crate::abi::errno::ENOMEM),
         }
@@ -167,7 +168,7 @@ pub unsafe fn unmap(addr: u64, len: u64) -> Result<(), i32> {
     if addr % PAGE_SIZE as u64 != 0 {
         return Err(crate::abi::errno::EINVAL);
     }
-    if addr < crate::mm::paging::USER_BASE || addr >= USER_END {
+    if addr < USER_BASE || addr >= USER_END {
         return Err(crate::abi::errno::EINVAL);
     }
     let end = core::cmp::min(ceil_page(addr + len), USER_END);
@@ -203,7 +204,7 @@ pub unsafe fn protect(addr: u64, len: u64, prot: i32) -> Result<(), i32> {
     if prot & !PROT_ALL != 0 {
         return Err(crate::abi::errno::EINVAL);
     }
-    if addr < crate::mm::paging::USER_BASE || addr >= USER_END {
+    if addr < USER_BASE || addr >= USER_END {
         return Err(crate::abi::errno::ENOMEM);
     }
     let end = core::cmp::min(ceil_page(addr + len), USER_END);

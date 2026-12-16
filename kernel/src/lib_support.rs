@@ -153,7 +153,14 @@ pub extern "C" fn kernel_main() -> ! {
     uart::flush();
     let _ = exec_3a;
 
-    // 11. Exercise the EL1 exception vector table + register-frame dump.
+    // 11. Milestone 3B: the full 48-bit user address space, the commpage at its
+    //     fixed address, and the dyld bootstrap surface driven from EL0.
+    println!();
+    let exec_3b = unsafe { crate::exec::milestone3b::run() };
+    uart::flush();
+    let _ = exec_3b;
+
+    // 12. Exercise the EL1 exception vector table + register-frame dump.
     crate::exception::trigger_breakpoint_selftest();
 
     println!("[boot] Kitsune foundation initialised. Entering idle loop.");

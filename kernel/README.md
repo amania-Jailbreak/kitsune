@@ -68,6 +68,28 @@ against the specifications in `../specs/`.
 | Mach traps: port traps 26/27/28/29/50, kernel RPC VM traps 10/12/14, port allocate/deallocate | `src/syscall/dyld_init.rs` | `mach_traps` descriptor table, `mach_ipc_vm` results |
 | Universal containers + `MH_EXECUTE` / `MH_DYLINKER` images generated at build time | `build.rs` | — |
 
+### Milestone 3B — 48-bit user space, commpage and the `dyld` bootstrap surface
+
+| Area | Files | Spec source |
+|---|---|---|
+| Full TTBR0 48-bit user window (`0x1_0000_0000..0x1_0000_0000_0000`) with L1/L2/L3 tables allocated and released on demand (bitmap table allocator) | `src/mm/paging.rs` | `tt_geometry`, `table_descriptor_bits` |
+| Leak-free teardown: every EL0 leaf frame and every emptied page table returns to the pool | `src/mm/paging.rs` (`release_user_space`, `prune_tables`), `src/exec/mod.rs` (`release_address_space`) | `tt_geometry` |
+| `__PAGEZERO` as a frame-less reserved range (`VMA` kind `guard`), access traps as `DABORT_EL0` | `src/exec/mod.rs`, `src/mm/vma.rs` | `segment_mapping`, `esr_ec_encodings` |
+| Commpage at the fixed VA `0xf_ffff_c000`: dedicated frame, spec field layout, `r-x` for EL0 (`AP=0b11`, `UXN` clear) | `src/mm/commpage.rs`, `build.rs` (generated `commpage_spec.rs`) | `commpage_base`, all 23 `commpage_field` records |
+| `pfz=` in `apple[]` points at the mapped commpage (the record's "commpage text area") | `src/exec/stack.rs`, `src/exec/dyld.rs`, `src/exec/milestone3b.rs` | `apple_vector` (order 1) |
+| Recoverable EL0 abort probe (records `ESR`/`FAR`/`ELR`, resumes at `PC+4`, bounded) | `src/exception/mod.rs`, `src/exception/esr.rs` | `esr_ec_encodings` (+ the architected lower-EL abort encodings) |
+| `shared_region_check_np` 294 with `EINVAL`/`ENOMEM` fallback semantics and both sentinel arguments | `src/syscall/dyld_init.rs` | `syscall_abi` 294 |
+| `csops` 169 / `csops_audittoken` 170 for every defined op, with the exact/minimum buffer rules | `src/syscall/dyld_init.rs` | `csops_ops`, `csops_buffer`, `cs_status_flags`, `csops_rules` |
+| `csrctl` 483, `kdebug` family 177–180, `getpid`/`getuid`/`geteuid`/`getgid`/`getegid`/`issetugid`/`thread_selfid`/`bsdthread_register` | `src/syscall/dyld_init.rs` | `syscall_abi`, `kdebug_contract` |
+| Path tracing on every file lookup (`open`/`stat`/`fstatat`/`getattrlist`), then `ENOENT` | `src/syscall/dyld_init.rs`, `src/syscall/vfs.rs` | `syscall_error_rules` |
+| Mach traps 15/31/32/47 added; the full 15-entry descriptor table names every trap in the trace | `src/syscall/dyld_init.rs`, `src/abi/dispatch.rs` | `mach_trap_descriptor.trap_table_entry_semantics` |
+| 3B run: layout, commpage read-back, `__PAGEZERO` fault, leak check | `src/exec/milestone3b.rs` | — |
+
+The commpage base, its page size and all 23 field offsets are **generated** from
+`specs/dyld_runtime_abi.jsonl` by `build.rs` into `$OUT_DIR/commpage_spec.rs`; the
+kernel source contains no transcribed copy of them, and the build fails if a
+record disappears.
+
 Every constant on this path comes from a `specs/` record: the container magics are
 the only exception (`specs/` has no universal-binary record), and `build.rs` both
 writes and verifies the container layout the kernel parses.
@@ -76,6 +98,20 @@ writes and verifies the container layout the kernel parses.
 
 Every ABI struct carries `const _: () = assert!(...)` checks pinning its size,
 alignment and documented field offsets, so a layout regression fails the build.
+
+The user address space is the full TTBR0 window (`T0SZ = 16`, 48-bit VA). Regions
+never overlap, and 3B verifies that at runtime:
+
+| Region | Address | Size | Notes |
+|---|---|---|---|
+| `__PAGEZERO` | `0x0` | 4 GiB | reserved, no frame; EL0 access is a data abort |
+| kernel RAM / UART / module+heap windows | `0x0900_0000`, `0x4000_0000`, `0x4100_0000`, `0x4200_0000` | — | EL1 only |
+| main executable slot (`MAIN_BASE`) | `0x0000_0001_0000_0000` | image span | ASLR only for the 2C path |
+| dynamic linker slot (`DYLD_BASE`) | `0x0000_0001_1000_0000` | image span | |
+| syscall stub page (`STUB_BASE`) | `0x0000_0001_5000_0000` | 4 KiB | `r-x`, 2C path |
+| initial stack | top `USRSTACK64 = 0x0000_0001_6fe0_0000` | 16 KiB default | grows down |
+| anonymous region (`USER_ANON_BASE`) | `0x0000_0001_8000_0000` | first fit upwards | `mmap`, `mach_vm_allocate` |
+| commpage (`commpage_base`) | `0x0000_000f_ffff_c000` | 16 KiB (spec) | `r-x`, `pfz=` points here |
 
 ## Build
 
@@ -125,7 +161,7 @@ On top of 2A, the kernel now owns a real user address space:
   applying rebases (`slide` or image-base relative) and binds from the
   `DYLD_CHAINED_IMPORT` table.
 * **Stub symbols** – `src/exec/stubs.rs` maps one r-x page of EL0 trampolines
-  (`_write`, `_exit`, `_strlen`, `___stack_chk_fail`) at 0x1380_0000 and binds
+  (`_write`, `_exit`, `_strlen`, `___stack_chk_fail`) at 0x1_5000_0000 and binds
   imports to them; unknown imports bind to an `unresolved` handler.
 
 ### Embedded test binary
@@ -150,43 +186,85 @@ so the slide-application path is exercised both ways.
 Expected (abridged) serial output:
 
 ```text
-> mm: frame pool 1024 pages (4 MiB), 1024 free
----------------------------------------------
-[mach] mach_vm_allocate(size=8192, anywhere) -> kr=0 addr=0x10000000
+[mach] mach_vm_* helpers
+[mach] mach_vm_allocate(size=8192, anywhere) -> kr=0 addr=0x180000000
 [mach] mach_vm_protect(RO) -> kr=0 leaf(ap=3, uxn=true)
-[mach] mach_msg(allocate via trap) -> rc=0 kr=0 addr=0x10002000
-[mach] error paths: allocate(anywhere) kr=0 @0x10000000, allocate(fixed, busy) kr=3 (NO_SPACE=3), ...
+[mach] mach_vm_protect(RW) -> kr=0
+[mach] mach_msg(allocate via trap) -> rc=0 kr=0 addr=0x180002000
+[mach] mach_vm_deallocate -> kr=0 / kr=0 (frames in use: 0/1024)
+[mach] error paths: allocate(anywhere) kr=0 @0x180000000, allocate(fixed, busy) kr=3 (NO_SPACE=3), deallocate(unmapped) kr=4 (INVALID_ARGUMENT=4), release kr=0
+---------------------------------------------
 [syscall] BSD virtual-memory handlers (#197/#74/#73)
-[syscall] mmap(hint=0x0, len=8192, prot=rw-, flags=0x1002) -> 0x10000000
-[syscall] munmap(addr=0x10000000, len=8192) -> 0
+[syscall] mmap(hint=0x0, len=8192, prot=rw-, flags=0x1002) -> 0x180000000
+[syscall] -> x0=0x180000000 carry=false
+[syscall] mprotect(addr=0x180000000, len=8192, prot=r--) -> 0
+[syscall] -> x0=0 carry=false
+[syscall] munmap(addr=0x180000000, len=8192) -> 0
 [syscall] -> x0=0 frames 2 -> 0 carry=false
+[syscall] munmap(addr=0x180000000, len=8192) failed: errno=22
 [syscall] double munmap -> x0=22 (EINVAL=22) carry=true
 [syscall] VM handler self-test: PASS
 
 [exec] loading embedded Mach-O test program (5 segments) ...
-> exec: __PAGEZERO     vmaddr 0x0..0x100000000 guard (reserved, not mapped)
-> exec: __TEXT         [0x11700000..0x11702000) r-x file=0x0+0x1838 (bss zero-filled)
-> exec: __DATA_CONST   [0x11702000..0x11703000) rw- file=0x2000+0x18 (bss zero-filled)
-> exec: __DATA         [0x11703000..0x11705000) rw- file=0x3000+0x10 (bss zero-filled)
-> exec: __LINKEDIT     [0x11705000..0x11706000) r-- file=0x4000+0x7f (bss zero-filled)
-> exec: stubs          [0x13800000..0x13801000) r-x (1 page, 4 symbol(s))
-> exec: bind _write -> 0x13800000 (user stub)
-> exec: bind _strlen -> 0x13800040 (user stub)
+> exec: __PAGEZERO     vmaddr 0x0..0x100000000 guard (reserved, no frame)
+> exec: __TEXT         [0x101100000..0x101102000) r-x file=0x0+0x1838 (bss zero-filled)
+> exec: __DATA_CONST   [0x101102000..0x101103000) rw- file=0x2000+0x18 (bss zero-filled)
+> exec: __DATA         [0x101103000..0x101105000) rw- file=0x3000+0x10 (bss zero-filled)
+> exec: __LINKEDIT     [0x101105000..0x101106000) r-- file=0x4000+0x7f (bss zero-filled)
+> exec: stubs          [0x150000000..0x150001000) r-x (1 page, 4 symbol(s))
+> exec: LC_DYLD_CHAINED_FIXUPS at file 0x4000 (127 bytes, relative to __LINKEDIT.fileoff=0x4000)
+> exec: bind _write -> 0x150000000 (user stub)
+> exec: bind _strlen -> 0x150000040 (user stub)
 > exec: fixups applied: 2 page chain(s), 2 rebase(s), 2 bind(s), 0 unresolved
-> exec: __DATA_CONST -> r-- after relocation [0x11702000..0x11703000)
-[syscall] mmap(hint=0x0, len=4096, prot=rw-, flags=0x1002) -> 0x10000000
+> exec: __DATA_CONST -> r-- after relocation [0x101102000..0x101103000)
+> exec: slide=17825792 (0x1100000) image_base=0x101100000 segments=5 pages=7
+> exec: launching EL0 program (entry=0x101101000, sp=0x16fdfff80, argc=1, argv=0x16fdfff88, envp=0x16fdfff98)
+---------------------------------------------
+[syscall] mmap(hint=0x0, len=4096, prot=rw-, flags=0x1002) -> 0x180000000
 Hello from Kitsune EL0 (segments+chained fixups)!
-[syscall] mprotect(addr=0x10000000, len=4096, prot=r--) -> 0
+[syscall] mprotect(addr=0x180000000, len=4096, prot=r--) -> 0
 [syscall] exit(status=0) — returning to kernel.
-...
-[exec] aslr : exit=0 base=0x11700000 slide=-4002414592 segments=5 pages=7 rebase=2 bind=2 (OK )
-[exec] fixed: exit=0 base=0x10000000 slide=-4026531840 segments=5 pages=7 rebase=2 bind=2 (OK )
+
+[exec] re-loading the same image at a forced base 0x100000000 ...
+> exec: __PAGEZERO     vmaddr 0x0..0x100000000 guard (reserved, no frame)
+> exec: __TEXT         [0x100000000..0x100002000) r-x file=0x0+0x1838 (bss zero-filled)
+> exec: __DATA_CONST   [0x100002000..0x100003000) rw- file=0x2000+0x18 (bss zero-filled)
+> exec: __DATA         [0x100003000..0x100005000) rw- file=0x3000+0x10 (bss zero-filled)
+> exec: __LINKEDIT     [0x100005000..0x100006000) r-- file=0x4000+0x7f (bss zero-filled)
+> exec: stubs          [0x150000000..0x150001000) r-x (1 page, 4 symbol(s))
+> exec: LC_DYLD_CHAINED_FIXUPS at file 0x4000 (127 bytes, relative to __LINKEDIT.fileoff=0x4000)
+> exec: bind _write -> 0x150000000 (user stub)
+> exec: bind _strlen -> 0x150000040 (user stub)
+> exec: fixups applied: 2 page chain(s), 2 rebase(s), 2 bind(s), 0 unresolved
+> exec: __DATA_CONST -> r-- after relocation [0x100002000..0x100003000)
+> exec: slide=0 (0x0) image_base=0x100000000 segments=5 pages=7
+> exec: launching EL0 program (entry=0x100001000, sp=0x16fdfff80, argc=1, argv=0x16fdfff88, envp=0x16fdfff98)
+---------------------------------------------
+[syscall] mmap(hint=0x0, len=4096, prot=rw-, flags=0x1002) -> 0x180000000
+Hello from Kitsune EL0 (segments+chained fixups)!
+[syscall] mprotect(addr=0x180000000, len=4096, prot=r--) -> 0
+[syscall] exit(status=0) — returning to kernel.
+> vma: 8 region(s) resident
+> vma:   [0x000000000000..0x000100000000) guard    prot=--- (__PAGEZERO)
+> vma:   [0x000100000000..0x000100002000) segment  prot=r-x (__TEXT)
+> vma:   [0x000100002000..0x000100003000) segment  prot=r-- (__DATA_CONST)
+> vma:   [0x000100003000..0x000100005000) segment  prot=rw- (__DATA)
+> vma:   [0x000100005000..0x000100006000) segment  prot=r-- (__LINKEDIT)
+> vma:   [0x000150000000..0x000150001000) stubs    prot=r-x (stubs)
+> vma:   [0x00016fdfc000..0x00016fe00000) stack    prot=rw- (stack)
+> vma:   [0x000180000000..0x000180001000) anon     prot=r-- (mmap)
+> mm: frames in use after both EL0 runs: 12/1024
+
+==============================================
+[exec] aslr : exit=0 base=0x101100000 slide=17825792 segments=5 pages=7 rebase=2 bind=2 (OK )
+[exec] fixed: exit=0 base=0x100000000 slide=0 segments=5 pages=7 rebase=2 bind=2 (OK )
 [exec] MILESTONE 2C: PASS
 ```
 
-`slide` is signed: the user window (0x1000_0000) sits below the image's preferred
-`__TEXT` address (0x1_0000_0000), so the slide is a large negative offset and
-`vmaddr + slide` wraps into the window.
+`slide` is `base - __TEXT.vmaddr`, so the ASLR run lands somewhere above
+`MAIN_BASE` inside the first 768 MiB of the user window, and the forced run at
+`0x1_0000_0000` has a slide of 0. The 3B run then releases that address space in
+full before building its own.
 
 ## Milestone 2B result
 
@@ -291,51 +369,94 @@ kmod: 2b-demo unloaded
 ## Milestone 3A result
 
 ```
-[exec] MILESTONE 2C: PASS
-[kmod] MILESTONE 2B: PASS
 [exec] Milestone 3A: universal Mach-O + dynamic linker bootstrap
 > fat: selftest PASS (3-slice container, indexes ok, arm64 preferred over arm64e)
 > fat: main FAT_MAGIC container, 4 slice(s), table=fat_arch(20B) endian=big
-> fat:   [0] arm      cputype=0xc       cpusubtype=0x0        offset=0x60   size=0x2100
-> fat:   [1] arm64_32 cputype=0x200000c cpusubtype=0x0        offset=0x2160 size=0x2100
-> fat:   [2] arm64e   cputype=0x100000c cpusubtype=0xff000002 offset=0x4260 size=0x2100
-> fat:   [3] arm64    cputype=0x100000c cpusubtype=0x0        offset=0x6360 size=0x2100
-> 3a: main selected slice [3] arm64 ... arm64e=false
+> fat:   [0] arm      cputype=0xc cpusubtype=0x0 offset=0x60 size=0x2100 align=2^4
+> fat:   [1] arm64_32 cputype=0x200000c cpusubtype=0x0 offset=0x2160 size=0x2100 align=2^4
+> fat:   [2] arm64e   cputype=0x100000c cpusubtype=0xff000002 offset=0x4260 size=0x2100 align=2^4
+> fat:   [3] arm64    cputype=0x100000c cpusubtype=0x0 offset=0x6360 size=0x2100 align=2^4
+> 3a: main selected slice [3] arm64 cputype=0x100000c cpusubtype=0x0 (effective 0x0, arm64e=false) 8448 byte(s)
+> 3a: main mach_header_64 magic=0xfeedfacf cputype=0x100000c filetype=2 ncmds=7 sizeofcmds=356 flags=0x200085
 > 3a: main LC_LOAD_DYLINKER "/usr/lib/dyld"
 > 3a: main LC_MAIN entryoff=0x800 stacksize=0x0 -> entry 0x100000800
+> fat: dyld FAT_MAGIC_64 container, 4 slice(s), table=fat_arch_64(32B) endian=big
+> fat:   [0] arm      cputype=0xc cpusubtype=0x0 offset=0x90 size=0x2100 align=2^4
+> fat:   [1] arm64_32 cputype=0x200000c cpusubtype=0x0 offset=0x2190 size=0x2100 align=2^4
+> fat:   [2] arm64e   cputype=0x100000c cpusubtype=0xff000002 offset=0x4290 size=0x2100 align=2^4
+> fat:   [3] arm64    cputype=0x100000c cpusubtype=0x0 offset=0x6390 size=0x2100 align=2^4
+> 3a: dyld selected slice [3] arm64 cputype=0x100000c cpusubtype=0x0 (effective 0x0, arm64e=false) 8448 byte(s)
+> 3a: dyld mach_header_64 magic=0xfeedfacf cputype=0x100000c filetype=7 ncmds=6 sizeofcmds=548 flags=0x85
 > 3a: dyld LC_ID_DYLINKER "/usr/lib/dyld"
-> 3a: dyld LC_UNIXTHREAD flavor=ARM_THREAD_STATE64 pc=0x1000 ...
+> 3a: dyld LC_UNIXTHREAD flavor=ARM_THREAD_STATE64 pc=0x1000 sp=0x0 lr=0x0 cpsr=0x0
+> 3a: checks so far: main filetype/LC_LOAD_DYLINKER/slice ok, linker MH_DYLINKER + LC_UNIXTHREAD pc=0x1000
 > fixups: main v0 imports=0 (format 1, symbols_format 0) segs=4 chain_pages=1 multi=0 ptr_formats=[1] applicable
-> 3a: main base=0x10000000  slide=0xffffffff10000000 entry=0x10000800 segments=4 pages=3
-> 3a: linker base=0x11000000 slide=0x11000000       entry=0x11001000 (linker+0x1000) segments=3 pages=4
-> 3a: stack [0x13ffc000..0x14000000) 4 page(s), arg_bytes=368
-> 3a: sp=0x13fffe78 argc_slot=0x13fffe80 argv=0x13fffe88 envp=0x13fffe98 apple=0x13fffea8 main_executable_mh=0x13fffe78
-> 3a: stack readback: [sp]=0x10000000 [sp+8]=1 argv[0]="/usr/bin/true" argv[1]=0x0 envp[1]=0x0
-                    apple[0]="executable_path=/usr/bin/true" apple[8]=0x0
+> fixups: dyld v0 imports=0 (format 1, symbols_format 0) segs=3 chain_pages=0 multi=0 ptr_formats=[] applicable
+> 3a: released the previous address space: 12 frame(s), 9 page table(s)
+
+[exec] mapping /usr/bin/true at 0x100000000
+> exec: __PAGEZERO     vmaddr 0x0..0x100000000 guard (reserved, no frame)
+> exec: __TEXT         [0x100000000..0x100001000) r-x file=0x0+0x1000
+> exec: __DATA_CONST   [0x100002000..0x100003000) rw- file=0x1000+0x1000
+> exec: __LINKEDIT     [0x100003000..0x100004000) r-- file=0x2000+0x100 (bss zero-filled)
+
+[exec] mapping /usr/lib/dyld at 0x110000000
+> exec: __TEXT         [0x110000000..0x110002000) r-x file=0x0+0x2000
+> exec: __DATA         [0x110002000..0x110003000) rw- file=0x0+0x0 (bss zero-filled)
+> exec: __LINKEDIT     [0x110003000..0x110004000) r-- file=0x2000+0x100 (bss zero-filled)
+> 3a: commpage mapped at 0xfffffc000 (16384 byte(s), r-x for EL0)
+> 3a: main base=0x100000000 slide=0x0 entry=0x100000800 segments=4 pages=3
+> 3a: linker base=0x110000000 slide=0x110000000 entry=0x110001000 (linker+0x1000) segments=3 pages=4
+> 3a: stack [0x16fdfc000..0x16fe00000) 4 page(s), arg_bytes=368
+> 3a: sp=0x16fdffe78 argc_slot=0x16fdffe80 argv=0x16fdffe88 envp=0x16fdffe98 apple=0x16fdffea8 main_executable_mh=0x16fdffe78
+> 3a: stack readback: [sp]=0x100000000 [sp+8]=1 argv[0]="/usr/bin/true" argv[1]=0x0 envp[1]=0x0 apple[0]="executable_path=/usr/bin/true" apple[8]=0x0
 > 3a: stack layout matches initial_stack_layout (8-byte aligned, main_executable_mh lowest, argc at sp+8)
 > 3a: apple[1] = "pfz=0xfffffc000"
-> 3a: apple[2] = "stack_guard=0x42001b"
-> 3a: apple[3] = "malloc_entropy=0x8496360000,0xa5a55a5ac3817727"
-> 3a: apple[4] = "ptr_munge=0x3600000000008496"
-> 3a: apple[5] = "main_stack=0x13fffff0,0x3ff0,0x13ffc000,0x4000"
+> 3a: apple[2] = "stack_guard=0x580081"
+> 3a: apple[3] = "malloc_entropy=0xb077020000,0xa5a55a5ac39b07bd"
+> 3a: apple[4] = "ptr_munge=0x20000000000b077"
+> 3a: apple[5] = "main_stack=0x16fdffff0,0x3ff0,0x16fdfc000,0x4000"
 > 3a: apple[6] = "th_port=0x2001"
 > 3a: apple[7] = "security_config=0x0"
+> 3a: embedded file /usr/lib/dyld (33936 byte(s))
+> 3a: embedded file /usr/bin/true (33888 byte(s))
+> 3a: embedded file /dev/null (0 byte(s))
+[exec] eret to linker entry 0x110001000 (x0=1 x1=0x16fdffe88 x2=0x16fdffe98 x3=0x16fdffea8)
+---------------------------------------------
 kitsune: dylinker started (embedded MH_DYLINKER)
-[trace] bsd #4   write(0x1, 0x11001800, 0x31, ...) <- dyld+0x1038 -> 0x31
-[trace] bsd #999 ?(...) <- dyld+0x1048 UNIMPLEMENTED -> errno 78
+[trace] bsd #4   write(0x1, 0x110001800, 0x31, 0x16fdffea8, 0x0, 0x0) <- dyld+0x1038 -> 0x31
+[trace] bsd #999 ?(0x31, 0x110001800, 0x31, 0x16fdffea8, 0x0, 0x0) <- dyld+0x1048 UNIMPLEMENTED -> errno 78
 [sysctl] undefined MIB [99,99] namelen=2 -> ENOENT
-[trace] bsd #202 sysctl(0x13fffe68, 0x2, ...) <- dyld+0x107c -> errno 2
+[trace] bsd #202 sysctl(0x16fdffe68, 0x2, 0x0, 0x0, 0x0, 0x0) <- dyld+0x107c -> errno 2
 [sysctl] name="kern.ostype" -> served
-[trace] bsd #274 sys_sysctlbyname(0x11001834, 0xb, ...) <- dyld+0x10b0 -> 0x0
-[trace] mach -28  task_self_trap(...) <- dyld+0x10c0 -> 0x3001
-[trace] mach -60  ?(...) <- dyld+0x10cc UNIMPLEMENTED -> 0x4
+[trace] bsd #274 sys_sysctlbyname(0x110001834, 0xb, 0x16fdffe38, 0x16fdffe70, 0x0, 0x0) <- dyld+0x10b0 -> 0x0
+[trace] mach -28  task_self_trap(0x0, 0xb, 0x16fdffe38, 0x16fdffe70) <- dyld+0x10c0 -> 0x3001
+[trace] mach -60  ?(0x3001, 0xb, 0x16fdffe38, 0x16fdffe70) <- dyld+0x10cc UNIMPLEMENTED -> 0x4
 [vfs] open("/usr/lib/dyld", flags=0x0) -> fd 3
-[trace] bsd #5   open(0x11001840, ...) <- dyld+0x10e8 -> 0x3
-[trace] bsd #339 sys_fstat64(0x3, ...) <- dyld+0x1104 -> 0x0
-[trace] bsd #153 pread(0x3, 0x13fffe68, 0x10, 0x0, ...) <- dyld+0x1120 -> 0x10
-[trace] bsd #6   sys_close(0x3, ...) <- dyld+0x113c -> 0x0
-[trace] bsd #1   exit(0x0, ...) <- dyld+0x114c -> 0x0
-[trace] totals: bsd 9 call(s) (1 unimplemented), mach 2 call(s) (1 unimplemented), faults 0
+[trace] bsd #5   open(0x110001840, 0x0, 0x0, 0x16fdffe70, 0x0, 0x0) <- dyld+0x10e8 -> 0x3
+[trace] bsd #339 sys_fstat64(0x3, 0x16fdffdd8, 0x0, 0x16fdffe70, 0x0, 0x0) <- dyld+0x1104 -> 0x0
+[trace] bsd #153 pread(0x3, 0x16fdffe68, 0x10, 0x0, 0x0, 0x0) <- dyld+0x1120 -> 0x10
+[trace] bsd #6   sys_close(0x3, 0x16fdffe68, 0x10, 0x0, 0x0, 0x0) <- dyld+0x113c -> 0x0
+[trace] bsd #20  getpid(0x0, 0x16fdffe68, 0x10, 0x0, 0x0, 0x0) <- dyld+0x1148 -> 0x1
+[csops] CS_OPS_STATUS -> 0x2 (ad-hoc)
+[trace] bsd #169 csops(0x0, 0x0, 0x16fdffe68, 0x4, 0x0, 0x0) <- dyld+0x1170 -> 0x0
+[csops] CS_OPS_CDHASH -> EINVAL (embedded image has no cdhash)
+[trace] bsd #169 csops(0x0, 0x5, 0x16fdffe58, 0x14, 0x0, 0x0) <- dyld+0x11a0 -> errno 22
+[trace] bsd #483 csrctl(0x1, 0x16fdffe68, 0x4, 0x14, 0x0, 0x0) <- dyld+0x11c8 -> 0x0
+[kdebug] trace(code=0x7000000) -> EPERM (kernel-reserved class)
+[trace] bsd #180 kdebug_trace(0x7000000, 0x0, 0x0, 0x0, 0x0, 0x0) <- dyld+0x11f0 -> errno 1
+[dyld] shared_region_check_np -> EINVAL (no shared cache configured)
+[trace] bsd #294 shared_region_check_np(0x16fdffe68, 0x0, 0x0, 0x0, 0x0, 0x0) <- dyld+0x120c -> errno 22
+[trace] bsd #327 issetugid(0x16, 0x0, 0x0, 0x0, 0x0, 0x0) <- dyld+0x1224 -> 0x0
+[trace] bsd #372 thread_selfid(0x0, 0x0, 0x0, 0x0, 0x0, 0x0) <- dyld+0x1230 -> 0x4b4954530001
+[trace] mach -15  _kernelrpc_mach_vm_map_trap(0x0, 0x16fdffe68, 0x1000, 0x3) <- dyld+0x1260 -> 0x0
+[trace] mach -12  _kernelrpc_mach_vm_deallocate_trap(0x0, 0x180000000, 0x1000, 0x3) <- dyld+0x1284 -> 0x0
+[trace] mach -31  mach_msg_trap(0x0, 0x0, 0x0, 0x0) <- dyld+0x12a8 -> 0x4
+[fault] EL0 DABORT_EL0 at 0x110001310 (FAR=0x1000) -> recorded, resuming at 0x110001314
+[syscall] exit(status=0) — returning to kernel.
+[trace] bsd #1   exit(0x0, 0x0, 0x0, 0x0, 0x0, 0x0) <- dyld+0x1328 -> 0x0
+[trace] totals: bsd 17 call(s) (1 unimplemented), mach 5 call(s) (1 unimplemented), faults 0
+[exec] linker returned to the kernel: user status 0, faults 0, frames 12/1024
 > 3a: __DATA_CONST chain left un-applied: file=0x1000 runtime=0x1000 (deferred to the linker)
 [exec] 3a checks: slices/headers=true, stack=true, deferral=true, traced calls=true, exit=true
 [exec] MILESTONE 3A: PASS
@@ -355,10 +476,119 @@ slice, or ignores `cpusubtype`, fails.
 * linker (`MH_DYLINKER`): `__TEXT` (code + strings), `__DATA` (zero-fill),
   `__LINKEDIT`, `LC_ID_DYLINKER`, `LC_DYLD_CHAINED_FIXUPS` and `LC_UNIXTHREAD`
   (`ARM_THREAD_STATE64`, `pc=0x1000`). Its EL0 program checks the stack contract
-  it was handed and then exercises every path the milestone claims: a defined
+  it was handed and then exercises every path both milestones claim: a defined
   syscall, an undefined number, an undefined MIB, a served `sysctlbyname` key, a
-  defined and an undefined Mach trap, and the embedded-file
-  `open`/`fstat64`/`pread`/`close` sequence before `exit(0)`.
+  defined and an undefined Mach trap, the embedded-file
+  `open`/`fstat64`/`pread`/`close` sequence, and (3B) `getpid`, `csops` status and
+  cdhash, `csrctl`, `kdebug_trace`, `shared_region_check_np`, `issetugid`,
+  `thread_selfid`, `_kernelrpc_mach_vm_map_trap` + deallocate, `mach_msg_trap`,
+  the commpage reads, the `pfz=` pointer and the `__PAGEZERO` probe — each with
+  the result the specification requires, or `exit(1)`.
+
+## Milestone 3B result
+
+The address space, the commpage and the bootstrap surface, all in one run:
+
+```
+[exec] Milestone 3B: 64-bit user space, commpage, dyld bootstrap surface
+> 3b: released the previous address space: 12 frame(s), 9 page table(s)
+> 3b: leak baseline 0/1024 frame(s), 14/128 page table(s) in use (kernel RAM, UART, module/heap windows, two page-table roots)
+> 3b: previous user space fully released: true (0 region(s) recorded)
+
+[exec] mapping /usr/bin/true at 0x100000000
+> exec: __PAGEZERO     vmaddr 0x0..0x100000000 guard (reserved, no frame)
+> exec: __TEXT         [0x100000000..0x100001000) r-x file=0x0+0x1000
+> exec: __DATA_CONST   [0x100002000..0x100003000) rw- file=0x1000+0x1000
+> exec: __LINKEDIT     [0x100003000..0x100004000) r-- file=0x2000+0x100 (bss zero-filled)
+[exec] mapping /usr/lib/dyld at 0x110000000
+> exec: __TEXT         [0x110000000..0x110002000) r-x file=0x0+0x2000
+> exec: __DATA         [0x110002000..0x110003000) rw- file=0x0+0x0 (bss zero-filled)
+> exec: __LINKEDIT     [0x110003000..0x110004000) r-- file=0x2000+0x100 (bss zero-filled)
+> 3b: main   [0x000100000000..0x000100004000) 3 page(s) entry=0x100000800
+> 3b: linker [0x000110000000..0x000110004000) 4 page(s) entry=0x110001000
+> comm: base=0xfffffc000 size=0x4000 r-x (EL0 read/execute, write-protected)
+> comm:   +0x000 16 byte(s) = "KITSUNE-COMMPAGE"
+> comm:   +0x010 8 byte(s) = 0x0            (cpu capabilities, 64-bit)
+> comm:   +0x01e 2 byte(s) = 0x1            (layout revision)
+> comm:   +0x022 1 byte(s) = 0x1            (nCPUs)
+> comm:   +0x025 1 byte(s) = 0xc            (user page shift, 4 KiB)
+> comm:   +0x038 8 byte(s) = 0x4000000      (memory size)
+> comm:   ... remaining fields published as zero / single-CPU values
+> 3b: commpage [0xfffffc000..0x1000000000) present=true ap=3 uxn=false (EL0 read+execute, write-protected): true
+> 3b: layout main<0x100004000 .. linker<0x110000000 .. stubs<0x150000000 .. stack<0x16fe00000 .. anon<0x180000000, commpage at 0xfffffc000
+> 3b: regions disjoint and non-overlapping: true
+> 3b: __PAGEZERO [0x0..0x100000000) reserved=true (kind=guard), translated=false (no frame)
+> 3b: mach_vm_allocate(4 pages, anywhere) -> kr=0 at 0x180000000 (anon base 0x180000000), protect(RO) kr=0, deallocate kr=0 ok
+> 3b: stack [0x16fdfc000..0x16fe00000) 4 page(s) top=0x16fe00000 (= USRSTACK64), sp=0x16fdffe78 argc=1
+> 3b: observation area [0x16fdffa78..0x16fdffb78) inside the stack and below the scratch area: true
+[exec] eret to linker entry 0x110001000 (sp=0x16fdffe78, x0=1 x1=0x16fdffe88 x2=0x16fdffe98 x3=0x16fdffea8)
+> 3b: frames in use before the EL0 run: 12 (baseline 0 + mapped 12)
+---------------------------------------------
+kitsune: dylinker started (embedded MH_DYLINKER)
+[trace] bsd #4   write(0x1, 0x110001800, 0x31, 0x16fdffea8, 0x0, 0x0) <- dyld+0x1038 -> 0x31
+[trace] bsd #999 ?(0x31, 0x110001800, 0x31, 0x16fdffea8, 0x0, 0x0) <- dyld+0x1048 UNIMPLEMENTED -> errno 78
+[sysctl] undefined MIB [99,99] namelen=2 -> ENOENT
+[trace] bsd #202 sysctl(0x16fdffe68, 0x2, 0x0, 0x0, 0x0, 0x0) <- dyld+0x107c -> errno 2
+[sysctl] name="kern.ostype" -> served
+[trace] bsd #274 sys_sysctlbyname(0x110001834, 0xb, 0x16fdffe38, 0x16fdffe70, 0x0, 0x0) <- dyld+0x10b0 -> 0x0
+[trace] mach -28  task_self_trap(0x0, 0xb, 0x16fdffe38, 0x16fdffe70) <- dyld+0x10c0 -> 0x3001
+[trace] mach -60  ?(0x3001, 0xb, 0x16fdffe38, 0x16fdffe70) <- dyld+0x10cc UNIMPLEMENTED -> 0x4
+[vfs] open("/usr/lib/dyld", flags=0x0) -> fd 3
+[trace] bsd #5   open(0x110001840, 0x0, 0x0, 0x16fdffe70, 0x0, 0x0) <- dyld+0x10e8 -> 0x3
+[trace] bsd #339 sys_fstat64(0x3, 0x16fdffdd8, 0x0, 0x16fdffe70, 0x0, 0x0) <- dyld+0x1104 -> 0x0
+[trace] bsd #153 pread(0x3, 0x16fdffe68, 0x10, 0x0, 0x0, 0x0) <- dyld+0x1120 -> 0x10
+[trace] bsd #6   sys_close(0x3, 0x16fdffe68, 0x10, 0x0, 0x0, 0x0) <- dyld+0x113c -> 0x0
+[trace] bsd #20  getpid(0x0, 0x16fdffe68, 0x10, 0x0, 0x0, 0x0) <- dyld+0x1148 -> 0x1
+[csops] CS_OPS_STATUS -> 0x2 (ad-hoc)
+[trace] bsd #169 csops(0x0, 0x0, 0x16fdffe68, 0x4, 0x0, 0x0) <- dyld+0x1170 -> 0x0
+[csops] CS_OPS_CDHASH -> EINVAL (embedded image has no cdhash)
+[trace] bsd #169 csops(0x0, 0x5, 0x16fdffe58, 0x14, 0x0, 0x0) <- dyld+0x11a0 -> errno 22
+[trace] bsd #483 csrctl(0x1, 0x16fdffe68, 0x4, 0x14, 0x0, 0x0) <- dyld+0x11c8 -> 0x0
+[kdebug] trace(code=0x7000000) -> EPERM (kernel-reserved class)
+[trace] bsd #180 kdebug_trace(0x7000000, 0x0, 0x0, 0x0, 0x0, 0x0) <- dyld+0x11f0 -> errno 1
+[dyld] shared_region_check_np -> EINVAL (no shared cache configured)
+[trace] bsd #294 shared_region_check_np(0x16fdffe68, 0x0, 0x0, 0x0, 0x0, 0x0) <- dyld+0x120c -> errno 22
+[trace] bsd #327 issetugid(0x16, 0x0, 0x0, 0x0, 0x0, 0x0) <- dyld+0x1224 -> 0x0
+[trace] bsd #372 thread_selfid(0x0, 0x0, 0x0, 0x0, 0x0, 0x0) <- dyld+0x1230 -> 0x4b4954530001
+[trace] mach -15  _kernelrpc_mach_vm_map_trap(0x0, 0x16fdffe68, 0x1000, 0x3) <- dyld+0x1260 -> 0x0
+[trace] mach -12  _kernelrpc_mach_vm_deallocate_trap(0x0, 0x180000000, 0x1000, 0x3) <- dyld+0x1284 -> 0x0
+[trace] mach -31  mach_msg_trap(0x0, 0x0, 0x0, 0x0) <- dyld+0x12a8 -> 0x4
+[fault] EL0 DABORT_EL0 at 0x110001310 (FAR=0x1000) -> recorded, resuming at 0x110001314
+[syscall] exit(status=0) — returning to kernel.
+[trace] bsd #1   exit(0x0, 0x0, 0x0, 0x0, 0x0, 0x0) <- dyld+0x1328 -> 0x0
+[trace] totals: bsd 17 call(s) (1 unimplemented), mach 5 call(s) (1 unimplemented), faults 0
+[exec] linker returned: user status 0, traced faults 0, frames 12/1024
+> 3b: EL0 read commpage: signature="KITSUNE-COMMPAGE" caps64=0x0 version=1 ncpus=1 page_shift=12 memory_size=0x4000000
+> 3b: commpage values match the specification layout: true
+> 3b: EL0 read apple[1] -> 0x16fdfff28 = "pfz=0xfffffc000" (expects "pfz=0xfffffc000") ok
+> 3b: __PAGEZERO access -> EL0 DABORT_EL0 (EC=36) FAR=0x1000 ELR=0x110001310 (linker+0x1310), resumed and continued
+> 3b: probe markers pre=0x0 post=0x5150 (expect 0 and 0x5150) ok
+> 3b: syscall surface: bsd 17 call(s) (1 unimplemented), mach 5 call(s) (1 unimplemented), EL0 faults 0
+> 3b: teardown released 12 frame(s), 9 page table(s) -> 0/1024 frames, 14/128 tables (baseline 0/14)
+> 3b: frame and page-table leak: none
+[exec] 3b checks: layout=true, commpage=true, pagezero=true, leak-free=true, exit=true
+[exec] MILESTONE 3B: PASS
+```
+
+The four 3B checks are the ones the milestone requires:
+
+1. **Layout.** main `<0x1_0004_0000`, linker `<0x1_1000_0000`, stubs
+   `<0x1_5000_0000`, stack `<0x1_6fe0_0000`, anon `0x1_8000_0000`, commpage at
+   `0xf_ffff_c000` — mapped simultaneously, pairwise disjoint, and the linker runs
+   at EL0 on that stack.
+2. **Comm page.** EL0 read the signature, `_COMM_PAGE_VERSION`, `_COMM_PAGE_NCPUS`,
+   `_COMM_PAGE_USER_PAGE_SHIFT_64` and `_COMM_PAGE_MEMORY_SIZE` at the
+   specification's offsets, plus the `apple[1]` pointer, with no data abort; the
+   kernel compared the values it read against the layout it published.
+3. **`__PAGEZERO`.** The load from `0x1000` produced `DABORT_EL0` (`FAR=0x1000`),
+   the kernel recorded it, resumed at the next instruction and checked the marker
+   the program stored afterwards — with no frame spent on the guard range.
+4. **No leak.** Teardown returned the 12 frames and 9 page tables the milestone
+   allocated, restoring the baseline of kernel-owned mappings exactly.
+
+`mach_vm_allocate`/`mach_vm_protect`/`mach_vm_deallocate` are exercised at
+`0x1_8000_0000` (above 4 GiB) in both the kernel and the EL0 program, so the VM
+layer really does operate on the extended space rather than on a window.
 
 ## Notes / scope
 
@@ -375,8 +605,10 @@ slice, or ignores `cpusubtype`, fails.
 * Pages whose `page_start` entry has the `START_MULTI` bit (shared-cache
   multi-start) are counted and skipped; no image this kernel loads produces
   them.
-* Single core, no preemption, one user address space at a time. Frames of a
-  previous user image are not reclaimed when a new image is loaded.
+* Single core, no preemption, one user address space at a time. Loading a new
+  image (or releasing the address space explicitly) returns every user frame and
+  every emptied page table to the pool; the 3B run asserts that the counters come
+  back to the baseline.
 * Module sections are page-aligned one per run, so permissions are exact at the
   cost of padding; the module and heap windows are bump-allocated and never
   reuse released virtual space. `SHN_COMMON`, compressed sections and
@@ -384,12 +616,26 @@ slice, or ignores `cpusubtype`, fails.
 * Variadic `printk` forwards the integer argument registers only: floating-point
   varargs are not passed through, and width/precision modifiers are accepted
   but ignored.
-* 3A deviations, all deliberate and visible in the transcript: the linker is
-  mapped at the window slot `0x1100_0000` rather than the reference layout's
-  `0x1_1000_0000`, because this kernel's TTBR0 user window is 64 MiB; `pfz=`
-  reports the spec's commpage base while the commpage page itself is not mapped;
-  and the universal-container layout is defined by `build.rs`, since `specs/`
-  has no record for one.
+* The universal-container layout is defined by `build.rs` (big-endian magic,
+  `fat_arch`/`fat_arch_64` tables, 16-byte aligned slices), because `specs/` has
+  no record for one. The same generator writes the commpage constants from
+  `dyld_runtime_abi.jsonl`.
+* The commpage signature (16 bytes), the layout revision, the cache line size and
+  the CPU capability words are kernel facts, not spec facts: the records fix the
+  offsets and widths only. Fields the kernel has no source for (time of day,
+  boot time, memory pressure, dyld flags) are published as zero rather than
+  invented, and 3B only asserts on the ones it can derive.
+* `esr_ec_encodings` lists the EL1 abort classes; the lower-EL encodings
+  (`0b100100` data abort, `0b100000` instruction abort) are the architected values
+  of the same field and are added in `src/exception/esr.rs` so an EL0 fault can be
+  named and recovered from.
+* `mach_msg2_trap` (index 47) is named and dispatched but not implemented: the
+  packed 64-bit message form needs an IPC object this kernel does not have, so it
+  answers `KERN_FAILURE`. `mach_msg_trap`/`mach_msg_overwrite_trap` do run, over
+  the private request/reply framing in `src/syscall/mach_vm.rs`.
+* `csops` answers every op the spec defines, but the *content* is fixed by the
+  image: ad-hoc, no cdhash, no entitlements, no team id, no identity — which is
+  exactly `EINVAL`/`ERANGE`/`ENOENT` per the `csops_buffer` table.
 * Syscall behaviour is trace-driven: a `sysctl` MIB or name that `specs/` does
   not define is logged with its full MIB array or key and answered `ENOENT`; an
   unregistered BSD number logs the call and returns `ENOSYS`; an empty Mach trap

@@ -1,9 +1,10 @@
 //! User-space image loader and process entry.
 //!
 //! Loads a multi-segment Mach-O `MH_EXECUTE` (CPU_TYPE_ARM64) image into the
-//! user virtual window (TTBR0), applies `LC_DYLD_CHAINED_FIXUPS` relocations,
-//! builds the initial process stack per the `initial_process_stack` layout in
-//! `specs/macho_loader.jsonl`, and drops to EL0 via `enter_user`.
+//! 48-bit TTBR0 user window (see `mm::paging::USER_BASE`), applies
+//! `LC_DYLD_CHAINED_FIXUPS` relocations, builds the initial process stack per the
+//! `initial_process_stack` layout in `specs/macho_loader.jsonl`, and drops to EL0
+//! via `enter_user`.
 //!
 //! Segment handling (`segment_mapping` in `macho_loader.jsonl`):
 //!
@@ -18,20 +19,9 @@
 //! All segments are placed at `vmaddr + slide`, where `slide` is chosen so that
 //! `__TEXT` lands on a page-aligned address inside the user window (ASLR).
 //!
-//! Stack layout (from spec, high -> low):
-//!   16B pad
-//!   STRING AREA (argv+env strings, NUL-sep)
-//!   PATH AREA (exec_path)
-//!   0 (applev NULL)
-//!   applev[n..1]
-//!   applev[0]=exec_path ptr
-//!   0 (envp NULL)
-//!   envp[n..0]
-//!   0 (argv NULL)
-//!   argv[argc-1..0]
-//!   argc (8B slot)  <-- SP points here
-//!
-//! `sp` is 16-byte aligned; pointer arrays 8-byte aligned.
+//! Stack layout (from spec, high -> low): see [`stack`], which is the single
+//! implementation of `initial_stack_layout` / `exec_stack_build`. Only pointer
+//! size (8-byte) alignment is guaranteed.
 //!
 //! Milestone 3A adds the dynamic-linker path: the main image is mapped at
 //! [`MAIN_BASE`], `/usr/lib/dyld` at [`dyld::DYLD_BASE`], and control passes to
@@ -40,10 +30,17 @@
 //! dynamic linker owns relocation once it runs, so the kernel only inspects and
 //! reports the blob.
 //!
+//! Milestone 3B maps the same layout inside the full 48-bit window: the commpage
+//! page at its fixed address (`mm::commpage`), `__PAGEZERO` as a frame-less guard
+//! region, the stack at `USRSTACK64`, and the anonymous region from
+//! `vma::USER_ANON_BASE` upwards ([`milestone3b`]). [`release_address_space`]
+//! hands every user frame and every page table back to the pool.
+//!
 //! Licence: MIT OR Apache-2.0.
 
 pub mod dyld;
 pub mod images;
+pub mod milestone3b;
 pub mod stack;
 pub mod stubs;
 
@@ -250,8 +247,14 @@ pub(crate) unsafe fn map_segments_at(
     for (seg, data) in macho.iter_segments() {
         let is_guard = seg.filesize == 0 && seg.initprot == 0;
         if is_guard {
+            let start = seg.vmaddr.wrapping_add(slide);
+            let end = start.wrapping_add(seg.vmsize);
+            // Reserve the range so the VM layer can never hand it out, without
+            // allocating a single frame: an access traps in EL0 as a
+            // translation fault.
+            vma::insert(Vma::new(start, end, 0, VmaKind::Guard, seg.name()));
             crate::println!(
-                "> exec: {:<14} vmaddr 0x{:x}..0x{:x} guard (reserved, not mapped)",
+                "> exec: {:<14} vmaddr 0x{:x}..0x{:x} guard (reserved, no frame)",
                 seg.name(),
                 seg.vmaddr,
                 seg.vmaddr.wrapping_add(seg.vmsize)
@@ -290,6 +293,8 @@ pub struct MappedImage {
     pub segments: usize,
     pub pages: usize,
     pub filetype: u32,
+    /// Page-aligned virtual span of the image from `image_base`.
+    pub span: u64,
 }
 
 /// Parse a thin or fat Mach-O (`fat.rs` slice selection) and map it at
@@ -313,6 +318,7 @@ pub unsafe fn map_image_only(bytes: &[u8], image_base: u64) -> Result<MappedImag
         return Err(LoadError::BadAddr);
     }
     let slide = image_base.wrapping_sub(plan.preferred_base);
+    images::set_slice_offset(selected.slice.map(|s| s.offset).unwrap_or(0));
     let mut mapped = 0usize;
     map_segments_at(&macho, slide, &mut mapped)?;
     let entry = macho
@@ -328,6 +334,7 @@ pub unsafe fn map_image_only(bytes: &[u8], image_base: u64) -> Result<MappedImag
         segments: plan.segments,
         pages: mapped,
         filetype: macho.header.filetype,
+        span: plan.span,
     })
 }
 
@@ -402,8 +409,9 @@ pub unsafe fn load_at(
         return Err(LoadError::NotExecute);
     }
 
-    // Fresh address space bookkeeping for the new image.
-    vma::reset();
+    // An image switch releases the previous user address space first: its
+    // frames, its page tables and its VMA bookkeeping.
+    release_address_space();
 
     // ---- segment layout + ASLR slide ----
     let plan = ImagePlan::of(&macho)?;
@@ -612,4 +620,20 @@ pub unsafe fn run_test_program(fixed_base: Option<u64>) -> (i32, Option<LoadedIm
 /// Print the region table for the loaded image (diagnostics).
 pub fn describe_regions() {
     vma::describe();
+}
+
+/// Tear the current user address space down: every EL0 leaf frame in
+/// `[USER_BASE, USER_END)`, every page table that becomes empty, and all VMA and
+/// image bookkeeping.
+///
+/// Returns `(frames released, page tables released)`. Kernel mappings (RAM, the
+/// UART, the module and heap windows) are untouched.
+///
+/// # Safety
+/// Requires the MMU to be up; no user context may be running.
+pub unsafe fn release_address_space() -> (usize, usize) {
+    let released = crate::mm::paging::release_user_space();
+    vma::reset();
+    images::reset();
+    released
 }

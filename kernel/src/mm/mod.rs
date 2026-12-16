@@ -20,6 +20,7 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
+pub mod commpage;
 pub mod desc;
 pub mod module;
 pub mod paging;
@@ -30,7 +31,7 @@ pub mod vma;
 pub use desc::PAGE_SIZE;
 pub use desc::{Attributes, MemAttr, PageEncoder};
 pub use paging::{
-    init_mmu, map_kernel_regions, map_user_page, translate, unmap_user_page, user_base, user_size,
-    USER_BASE, USER_SIZE,
+    init_mmu, map_kernel_regions, map_user_page, translate, unmap_user_page, user_base, USER_BASE,
+    USER_END,
 };
 pub use vma::VmaKind;

@@ -5,8 +5,11 @@
 //!     user addresses fall in the **TTBR0** range (with T0SZ covering 48 bits).
 //!   * Kernel RAM  0x4000_0000..0x4100_0000 : Normal, EL1-only (AP=00), UXN=1.
 //!   * PL011 UART  0x0900_0000             : Device, EL1-only, PXN/UXN=1.
-//!   * User window 0x1000_0000..0x1400_0000: EL0 pages, permissions chosen by
-//!     the loader / the VM layer (USER_RX / USER_RW / USER_RO).
+//!   * User space  `USER_BASE..USER_END`   : the whole TTBR0 48-bit range above
+//!     the kernel windows, i.e. 0x0000_0001_0000_0000..0x0001_0000_0000_0000.
+//!     Intermediate tables (L1/L2/L3) are allocated on demand, so any address in
+//!     that range is reachable: the main image, the dynamic linker, the commpage
+//!     at its fixed address, `mmap` regions and the initial stack.
 //!   * TTBR1 is programmed (T1SZ + a valid empty top table) so TCR_EL1 is fully
 //!     specified; the kernel does not place anything there.
 //!
@@ -15,7 +18,9 @@
 //!
 //! Frame allocation is a bitmap allocator over the pool so that contiguous
 //! multi-page runs can be reserved (`alloc_pages`) and released again
-//! (`free_pages`) when a user mapping is torn down.
+//! (`free_pages`) when a user mapping is torn down. Page tables use their own
+//! bitmap so a teardown can hand the intermediate tables back as well
+//! (`release_user_space`), which is what makes an image switch leak-free.
 //!
 //! Licence: MIT OR Apache-2.0.
 
@@ -23,10 +28,11 @@ use core::arch::asm;
 
 use super::desc::*;
 
-/// User virtual window (TTBR0, low VA).
-pub const USER_BASE: u64 = 0x1000_0000;
-pub const USER_SIZE: u64 = 0x0400_0000; // 64 MiB
-pub const USER_END: u64 = USER_BASE + USER_SIZE;
+/// Lowest user virtual address: the first address above the kernel windows and
+/// above the `__PAGEZERO` guard range of a 64-bit process.
+pub const USER_BASE: u64 = 0x0000_0001_0000_0000;
+/// First address beyond the TTBR0 window (`T0SZ = 16` => VA[47:0]).
+pub const USER_END: u64 = 0x0001_0000_0000_0000;
 
 /// Kernel RAM window that we identity-map (covers image, pools, boot stack).
 pub const KERNEL_RAM_BASE: u64 = 0x4000_0000;
@@ -59,10 +65,13 @@ static mut TABLE_POOL: TablePool = TablePool([[0; ENTRIES_PER_TABLE]; TABLE_PAGE
 const BITMAP_WORDS: usize = POOL_PAGES / 64;
 static mut PAGE_BITMAP: [u64; BITMAP_WORDS] = [0; BITMAP_WORDS];
 
-/// Bump-allocator state for page tables + the TTBR0 root pointer.
+/// One bit per table page: 1 = allocated. Two of them (the TTBR0 and TTBR1
+/// roots) are handed out by `init_mmu` and never released.
+const TABLE_BITMAP_WORDS: usize = TABLE_PAGES / 64;
+static mut TABLE_BITMAP: [u64; TABLE_BITMAP_WORDS] = [0; TABLE_BITMAP_WORDS];
+
+/// Allocator state: the TTBR0 root pointer and the frame counter.
 struct Alloc {
-    /// next free table (index into TABLE_POOL)
-    table_next: usize,
     /// TTBR0 root table physical address (0 = not initialised)
     ttbr0_root_pa: u64,
     /// Frames currently handed out (diagnostics).
@@ -70,7 +79,6 @@ struct Alloc {
 }
 
 static mut ALLOC: Alloc = Alloc {
-    table_next: 0,
     ttbr0_root_pa: 0,
     frames_in_use: 0,
 };
@@ -111,15 +119,51 @@ fn bitmap_put(i: usize, used: bool) {
 
 /// Allocate a zeroed page-table (returns its physical address).
 unsafe fn alloc_table() -> Option<u64> {
-    let a = &mut *core::ptr::addr_of_mut!(ALLOC);
-    if a.table_next >= TABLE_PAGES {
-        return None;
+    let bm = &mut *core::ptr::addr_of_mut!(TABLE_BITMAP);
+    for (word_index, word) in bm.iter_mut().enumerate() {
+        if *word == u64::MAX {
+            continue;
+        }
+        for bit in 0..64usize {
+            if *word & (1u64 << bit) == 0 {
+                *word |= 1u64 << bit;
+                let idx = word_index * 64 + bit;
+                let pa = table_phys(idx);
+                core::ptr::write_bytes(pa as *mut u8, 0, TABLE_SIZE);
+                return Some(pa);
+            }
+        }
     }
-    let idx = a.table_next;
-    a.table_next += 1;
-    let pa = table_phys(idx);
+    None
+}
+
+/// Return a page-table page to the pool.
+unsafe fn free_table(pa: u64) -> bool {
+    let base = core::ptr::addr_of!(TABLE_POOL.0) as u64;
+    if pa < base {
+        return false;
+    }
+    let off = (pa - base) as usize;
+    if off % TABLE_SIZE != 0 {
+        return false;
+    }
+    let idx = off / TABLE_SIZE;
+    if idx >= TABLE_PAGES {
+        return false;
+    }
+    let bm = &mut *core::ptr::addr_of_mut!(TABLE_BITMAP);
+    if bm[idx / 64] & (1u64 << (idx % 64)) == 0 {
+        return false;
+    }
+    bm[idx / 64] &= !(1u64 << (idx % 64));
     core::ptr::write_bytes(pa as *mut u8, 0, TABLE_SIZE);
-    Some(pa)
+    true
+}
+
+/// Number of page-table pages currently allocated (both roots included).
+pub fn tables_in_use() -> usize {
+    let bm = unsafe { &*core::ptr::addr_of!(TABLE_BITMAP) };
+    bm.iter().map(|w| w.count_ones() as usize).sum()
 }
 
 /// Allocate `n` physically contiguous, zeroed 4 KiB frames.
@@ -190,6 +234,11 @@ pub fn frames_in_use() -> usize {
 /// Total frames in the pool.
 pub const fn frames_total() -> usize {
     POOL_PAGES
+}
+
+/// Total page-table pages in the pool.
+pub const fn tables_total() -> usize {
+    TABLE_PAGES
 }
 
 // ---------------------------------------------------------------------------
@@ -281,6 +330,98 @@ pub unsafe fn leaf_descriptor(root_pa: u64, va: u64) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// Bytes one table entry covers at `level` (`tt_geometry`: L0 512 GiB,
+/// L1 1 GiB, L2 2 MiB, L3 4 KiB).
+fn region_bytes(level: usize) -> u64 {
+    match level {
+        0 => 1u64 << 39,
+        1 => 1u64 << 30,
+        2 => 1u64 << 21,
+        _ => PAGE_SIZE as u64,
+    }
+}
+
+/// True when `[va, va+len)` lies inside the TTBR0 user window.
+pub fn user_range_ok(va: u64, len: u64) -> bool {
+    match va.checked_add(len) {
+        Some(end) => va >= USER_BASE && end <= USER_END,
+        None => false,
+    }
+}
+
+#[inline]
+unsafe fn table_is_empty(pa: u64) -> bool {
+    table_at(pa).iter().all(|d| !is_valid(*d))
+}
+
+/// Release every page table below `root_pa` that no longer holds a mapping.
+///
+/// A table shared with the kernel windows is never empty (its kernel entries
+/// stay), so this can walk the whole TTBR0 tree without touching kernel state.
+/// The root itself is permanent.
+pub unsafe fn prune_tables(root_pa: u64) -> usize {
+    prune_level(root_pa, 0)
+}
+
+unsafe fn prune_level(pa: u64, level: usize) -> usize {
+    if level >= 3 {
+        return 0;
+    }
+    let mut freed = 0usize;
+    for i in 0..ENTRIES_PER_TABLE {
+        let d = table_at(pa)[i];
+        if !is_valid(d) || !is_table_or_block(d) {
+            continue;
+        }
+        let child = table_target(d);
+        freed += prune_level(child, level + 1);
+        if table_is_empty(child) && free_table(child) {
+            table_at(pa)[i] = 0;
+            freed += 1;
+        }
+    }
+    freed
+}
+
+/// Release every user leaf in `[USER_BASE, USER_END)` and then every page table
+/// that became empty. Returns `(frames released, tables released)`.
+///
+/// Leaves outside the user window (kernel RAM, the UART, the loadable-module and
+/// heap windows) keep their mappings and their frames.
+pub unsafe fn release_user_space() -> (usize, usize) {
+    let root = (*core::ptr::addr_of!(ALLOC)).ttbr0_root_pa;
+    if root == 0 {
+        return (0, 0);
+    }
+    let frames = release_level(root, 0, 0);
+    let tables = prune_tables(root);
+    flush_tlb();
+    (frames, tables)
+}
+
+unsafe fn release_level(pa: u64, level: usize, base: u64) -> usize {
+    let mut freed = 0usize;
+    let span = region_bytes(level);
+    for i in 0..ENTRIES_PER_TABLE {
+        let va = base + (i as u64) * span;
+        if va + span <= USER_BASE || va >= USER_END {
+            continue;
+        }
+        let d = table_at(pa)[i];
+        if !is_valid(d) {
+            continue;
+        }
+        if level == 3 {
+            free_pages(d & OA_MASK_4K, 1);
+            table_at(pa)[i] = 0;
+            freed += 1;
+        } else if is_table_or_block(d) {
+            freed += release_level(table_target(d), level + 1, va);
+        }
+    }
+    freed
 }
 
 // ---------------------------------------------------------------------------
@@ -386,10 +527,13 @@ pub unsafe fn init_mmu() {
         cpu::read_sctlr_el1() & 1
     );
     crate::println!(
-        "> mm: kernel [0x{:x}..0x{:x}) EL1-only, UART [0x{:x}) device, user window [0x{:x}..0x{:x})",
+        "> mm: kernel [0x{:x}..0x{:x}) EL1-only, UART [0x{:x}) device",
         KERNEL_RAM_BASE,
         KERNEL_RAM_BASE + KERNEL_RAM_SIZE,
-        UART_BASE,
+        UART_BASE
+    );
+    crate::println!(
+        "> mm: user window [0x{:x}..0x{:x}) (TTBR0, 48-bit VA, L1/L2/L3 on demand)",
         USER_BASE,
         USER_END
     );
@@ -469,7 +613,7 @@ pub fn translate(va: u64) -> Option<u64> {
 
 /// Map one already-allocated frame at user virtual address `va`.
 pub unsafe fn map_user_page_at(va: u64, pa: u64, a: Attributes) -> bool {
-    if va < USER_BASE || va + PAGE_SIZE as u64 > USER_END {
+    if !user_range_ok(va, PAGE_SIZE as u64) {
         return false;
     }
     let root_pa = (*core::ptr::addr_of!(ALLOC)).ttbr0_root_pa;
@@ -487,7 +631,7 @@ pub unsafe fn map_user_page_at(va: u64, pa: u64, a: Attributes) -> bool {
 /// the given attributes. Allocates a physical frame and copies `data` into it
 /// (if `data` is Some). Returns the mapped VA on success.
 pub unsafe fn map_user_page(va: u64, a: Attributes, data: Option<&[u8]>) -> Option<u64> {
-    if va < USER_BASE || va + PAGE_SIZE as u64 > USER_END {
+    if !user_range_ok(va, PAGE_SIZE as u64) {
         return None;
     }
     let pa = alloc_page()?;
@@ -611,9 +755,6 @@ pub fn user_page_bits(va: u64) -> Option<(u64, u64, bool)> {
 
 pub fn user_base() -> u64 {
     USER_BASE
-}
-pub fn user_size() -> u64 {
-    USER_SIZE
 }
 
 /// Return the TTBR0 root physical address (0 if not initialised).

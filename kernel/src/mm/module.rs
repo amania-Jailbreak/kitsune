@@ -2,7 +2,7 @@
 //! that backs the Linux KPI bridge (`vmalloc` / `module_alloc` equivalents).
 //!
 //! The MMU keeps one set of page tables: kernel RAM is identity mapped, the
-//! user window starts at `0x1000_0000`. Loadable modules need executable kernel
+//! user window starts at `0x0000_0001_0000_0000`. Loadable modules need executable kernel
 //! memory that is outside the image, so this module reserves two further
 //! windows in the same tables:
 //!
