@@ -1,11 +1,11 @@
-//! Mach trap handlers.
+//! Mach message-trap handlers.
 //!
 //! Traps (negative svc number, index = abs(number)), from `mach_traps.jsonl`:
-//!   -26 mach_reply_port  (returns a port)
-//!   -27 thread_self_trap (returns a port)
-//!   -28 task_self_trap   (returns a port)
 //!   -31 mach_msg_trap    (7 args, returns mach_msg_return_t)
 //!   -47 mach_msg2_trap   (8 packed args, returns mach_msg_return_t)
+//!
+//! The port-returning traps (26/27/28/29/50) and the kernel RPC VM traps live in
+//! `syscall::dyld_init`, which is driven by the same trap descriptor table.
 //!
 //! `mach_msg_trap` is wired to the VM reply foundation in `mach_vm`: a request
 //! whose `msgh_id` names one of the kernel's private VM routines is executed and
@@ -15,26 +15,8 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
-use crate::abi::constants::mach_port_name;
 use crate::syscall::mach_vm;
 use crate::syscall::register_mach;
-
-/// Return a stable fake port name for the self traps.
-fn fake_port(index: u32, generation: u8) -> u64 {
-    mach_port_name(index, generation) as u64
-}
-
-fn h_mach_reply_port(_args: &[u64; 8]) -> u64 {
-    fake_port(0x10, 1)
-}
-
-fn h_thread_self(_args: &[u64; 8]) -> u64 {
-    fake_port(0x20, 1)
-}
-
-fn h_task_self(_args: &[u64; 8]) -> u64 {
-    fake_port(0x30, 1)
-}
 
 /// mach_msg_trap(msg, option, send_size, rcv_size, rcv_name, timeout, priority)
 fn h_mach_msg(args: &[u64; 8]) -> u64 {
@@ -62,11 +44,8 @@ fn h_mach_msg2(args: &[u64; 8]) -> u64 {
     unsafe { mach_vm::handle_mach_msg(data, send_size, rcv_size) as u64 }
 }
 
-/// Register the demo Mach trap handlers.
+/// Register the Mach message-trap handlers.
 pub fn install_demo_handlers() {
-    register_mach(26, h_mach_reply_port);
-    register_mach(27, h_thread_self);
-    register_mach(28, h_task_self);
     register_mach(31, h_mach_msg);
     register_mach(47, h_mach_msg2);
 }

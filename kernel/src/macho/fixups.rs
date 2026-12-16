@@ -199,6 +199,182 @@ pub unsafe fn apply(
     Ok(stats)
 }
 
+/// Read-only summary of a chained-fixups blob.
+///
+/// Real system binaries carry blob shapes this kernel does not apply (arm64e
+/// auth fixups, shared-cache multi-start pages, zlib-compressed symbol pools).
+/// [`inspect`] walks the same structures as [`apply`] but only *records* what
+/// it finds, with every offset bounds-checked, so a foreign blob can be logged
+/// and handed to the image's own dynamic linker instead of faulting the kernel.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FixupOverview {
+    pub fixups_version: u32,
+    pub imports_format: u32,
+    pub symbols_format: u32,
+    pub imports_count: u32,
+    /// `seg_count` from `dyld_chained_starts_in_image`.
+    pub seg_count: u32,
+    /// Segments that declare at least one chain page.
+    pub seg_with_starts: u32,
+    /// Pages whose `page_start` names a chain (START_NONE excluded).
+    pub chain_pages: u32,
+    /// Pages flagged START_MULTI (shared-cache style, not walked here).
+    pub multi_start_pages: u32,
+    /// Distinct `pointer_format` values seen, in discovery order.
+    pub pointer_formats: [u16; 4],
+    pub formats_seen: u32,
+    /// True when every structure uses a format this kernel could apply.
+    pub applicable: bool,
+}
+
+impl FixupOverview {
+    /// Record a `pointer_format` in the summary.
+    fn note_format(&mut self, fmt: u16) {
+        for i in 0..(self.formats_seen as usize).min(self.pointer_formats.len()) {
+            if self.pointer_formats[i] == fmt {
+                return;
+            }
+        }
+        if (self.formats_seen as usize) < self.pointer_formats.len() {
+            self.pointer_formats[self.formats_seen as usize] = fmt;
+            self.formats_seen += 1;
+        }
+    }
+
+    /// Print the summary on one line (boot transcript).
+    pub fn describe(&self, label: &str) {
+        let mut buf = [0u8; 48];
+        let mut n = 0usize;
+        for i in 0..(self.formats_seen as usize).min(self.pointer_formats.len()) {
+            let fmt = self.pointer_formats[i];
+            if i > 0 {
+                buf[n] = b',';
+                n += 1;
+            }
+            let digits = if fmt >= 10 { 2 } else { 1 };
+            if digits == 2 {
+                buf[n] = b'0' + (fmt / 10) as u8;
+                n += 1;
+            }
+            buf[n] = b'0' + (fmt % 10) as u8;
+            n += 1;
+        }
+        let formats = core::str::from_utf8(&buf[..n]).unwrap_or("?");
+        crate::println!(
+            "> fixups: {} v{} imports={} (format {}, symbols_format {}) segs={} chain_pages={} multi={} ptr_formats=[{}] {}",
+            label,
+            self.fixups_version,
+            self.imports_count,
+            self.imports_format,
+            self.symbols_format,
+            self.seg_count,
+            self.chain_pages,
+            self.multi_start_pages,
+            formats,
+            if self.applicable { "applicable" } else { "deferred" }
+        );
+    }
+}
+
+/// Walk a chained-fixups blob and summarise it without touching memory.
+///
+/// Returns [`FixupError`] only for structurally broken blobs (offsets outside
+/// the blob, absurd counts); formats the kernel cannot apply are reported in
+/// [`FixupOverview::applicable`] instead of aborting the walk, because the
+/// image's dynamic linker may well understand them.
+pub fn inspect(image: &[u8], blob_off: usize, blob_size: usize) -> Result<FixupOverview, FixupError> {
+    let end = blob_off.checked_add(blob_size).ok_or(FixupError::OutOfBounds)?;
+    if end > image.len() || blob_size < core::mem::size_of::<DyldChainedFixupsHeader>() {
+        return Err(FixupError::OutOfBounds);
+    }
+    let blob = &image[blob_off..end];
+    let header: DyldChainedFixupsHeader = read_struct(blob, 0).ok_or(FixupError::OutOfBounds)?;
+
+    let mut ov = FixupOverview {
+        fixups_version: header.fixups_version,
+        imports_format: header.imports_format,
+        symbols_format: header.symbols_format,
+        imports_count: header.imports_count,
+        applicable: matches!(header.imports_format, IMPORT | IMPORT_ADDEND | IMPORT_ADDEND64)
+            && header.symbols_format == 0,
+        ..FixupOverview::default()
+    };
+
+    // Import table and symbol pool must lie inside the blob when present.
+    if header.imports_count > 0 {
+        let entry_size = match header.imports_format {
+            IMPORT => 4usize,
+            IMPORT_ADDEND => 8usize,
+            IMPORT_ADDEND64 => 16usize,
+            _ => 0,
+        };
+        if entry_size == 0 {
+            // Unknown import format: still walk the starts table.
+            ov.applicable = false;
+        } else {
+            let bytes = (header.imports_count as usize)
+                .checked_mul(entry_size)
+                .ok_or(FixupError::OutOfBounds)?;
+            let imp_end = (header.imports_offset as usize)
+                .checked_add(bytes)
+                .ok_or(FixupError::OutOfBounds)?;
+            if imp_end > blob.len() {
+                return Err(FixupError::OutOfBounds);
+            }
+        }
+    }
+    if header.imports_count > 0 && (header.symbols_offset as usize) >= blob.len() {
+        return Err(FixupError::OutOfBounds);
+    }
+
+    let starts = header.starts_offset as usize;
+    let seg_count = read_u32(blob, starts).ok_or(FixupError::OutOfBounds)?;
+    if seg_count > 64 {
+        return Err(FixupError::OutOfBounds);
+    }
+    ov.seg_count = seg_count;
+
+    for seg_index in 0..seg_count as usize {
+        let info_rel = read_u32(blob, starts + 4 + seg_index * 4).ok_or(FixupError::OutOfBounds)?;
+        if info_rel == 0 {
+            continue;
+        }
+        let info_off = starts.checked_add(info_rel as usize).ok_or(FixupError::OutOfBounds)?;
+        let info_size = read_u32(blob, info_off).ok_or(FixupError::OutOfBounds)?;
+        if info_size < 24 {
+            return Err(FixupError::OutOfBounds);
+        }
+        let pointer_format = read_u16(blob, info_off + 6).ok_or(FixupError::OutOfBounds)?;
+        let page_count = read_u16(blob, info_off + 20).ok_or(FixupError::OutOfBounds)?;
+        if page_count > 4096 {
+            return Err(FixupError::OutOfBounds);
+        }
+        ov.note_format(pointer_format);
+        if !supported(pointer_format) {
+            ov.applicable = false;
+        }
+        let mut first_chain = false;
+        for page in 0..page_count as usize {
+            let page_start =
+                read_u16(blob, info_off + 22 + page * 2).ok_or(FixupError::OutOfBounds)?;
+            if page_start == PAGE_START_NONE {
+                continue;
+            }
+            if page_start & PAGE_START_MULTI != 0 {
+                ov.multi_start_pages += 1;
+                continue;
+            }
+            ov.chain_pages += 1;
+            first_chain = true;
+        }
+        if first_chain {
+            ov.seg_with_starts += 1;
+        }
+    }
+
+    Ok(ov)
+}
+
 /// True when the pointer format is implemented.
 pub fn supported(fmt: u16) -> bool {
     matches!(

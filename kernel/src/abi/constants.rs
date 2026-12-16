@@ -54,6 +54,8 @@ pub const MH_DYLIB_IN_CACHE: u32 = 0x8000_0000;
 
 // Load commands
 pub const LC_SEGMENT: u32 = 0x1;
+pub const LC_THREAD: u32 = 0x4;
+pub const LC_UNIXTHREAD: u32 = 0x5;
 pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_UUID: u32 = 0x1b;
 pub const LC_MAIN: u32 = 0x8000_0028;
@@ -62,6 +64,11 @@ pub const LC_LOAD_DYLINKER: u32 = 0xe;
 pub const LC_ID_DYLINKER: u32 = 0xf;
 pub const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
 pub const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+
+// Thread state flavors carried by LC_THREAD / LC_UNIXTHREAD
+pub const ARM_THREAD_STATE64: u32 = 6;
+/// `arm_thread_state64_t` is 272 bytes, counted in 32-bit words.
+pub const ARM_THREAD_STATE64_COUNT: u32 = 68;
 
 // Segment protection
 pub const VM_PROT_NONE: i32 = 0x0;

@@ -495,6 +495,770 @@ fn verify_image(buf: &[u8]) {
     assert_eq!((d0 >> 63) & 1, 0, "rebase bit");
 }
 
+
+// ---------------------------------------------------------------------------
+// Milestone 3A: universal containers, main executable and dylinker image
+// ---------------------------------------------------------------------------
+//
+// `specs/` describes thin Mach-O images; the universal ("fat") container the
+// milestone asks for is not in the spec set, so the layout below *is* the
+// definition: a big-endian magic, a table of {cputype, cpusubtype, offset,
+// size, align}, and 16-byte aligned thin images. The kernel parser implements
+// exactly this, and this build is the only producer of containers it sees.
+//
+// The decoy slices use cputypes the spec defines (`CPU_TYPE_ARM`,
+// `CPU_TYPE_ARM64_32`) and `CPU_TYPE_ARM64` with `CPU_SUBTYPE_ARM64E`, so the
+// slice-selection test needs no value from outside `macho_loader.jsonl`.
+
+// Load commands / file types / thread state, from `macho_loader.jsonl`
+// (`lc_cmd`, `lc_cmd_thread`, `filetype_constants`, `thread_state_flavor`).
+const LC_LOAD_DYLINKER: u32 = 0xe;
+const LC_ID_DYLINKER: u32 = 0xf;
+const LC_UNIXTHREAD: u32 = 0x5;
+const MH_DYLINKER: u32 = 7;
+const ARM_THREAD_STATE64: u32 = 6;
+const ARM_THREAD_STATE64_COUNT: u32 = 68;
+
+/// Universal container magic, 32-bit offset table (`FAT_MAGIC`).
+const FAT_MAGIC: u32 = 0xcafe_babe;
+/// Universal container magic, 64-bit offset table (`FAT_MAGIC_64`).
+const FAT_MAGIC_64: u32 = 0xcafe_babf;
+
+const CPU_TYPE_ARM: u32 = 12;
+const CPU_TYPE_ARM64_32: u32 = 0x0200_000c;
+const CPU_SUBTYPE_ARM64E: u32 = 2;
+const CPU_SUBTYPE_MASK: u32 = 0xff00_0000;
+
+/// Path the main executable requests and the kernel serves the linker from.
+const DYLINKER_PATH: &str = "/usr/lib/dyld";
+/// `python`-free string constants used by the dylinker test program.
+const DYL_MSG: &[u8] = b"kitsune: dylinker started (embedded MH_DYLINKER)\n";
+const DYL_NAME: &[u8] = b"kern.ostype";
+
+// Dylinker image layout (vmaddr 0 based, like a real linker image).
+const DYL_TEXT_VMADDR: u64 = 0x0;
+const DYL_TEXT_SIZE: usize = 0x2000;
+const DYL_DATA_VMADDR: u64 = 0x2000;
+const DYL_LINKEDIT_VMADDR: u64 = 0x3000;
+const DYL_LINKEDIT_SIZE: usize = 0x100;
+const DYL_CODE_OFF: usize = 0x1000;
+const DYL_STR_OFF: usize = 0x1800;
+const DYL_ENTRY: u64 = DYL_CODE_OFF as u64;
+
+// Main executable image layout.
+const MAIN_TEXT_VMADDR: u64 = 0x1_0000_0000;
+const MAIN_DC_VMADDR: u64 = 0x1_0000_2000;
+const MAIN_LE_VMADDR: u64 = 0x1_0000_3000;
+const MAIN_PAGEZERO_SIZE: u64 = 0x1_0000_0000;
+const MAIN_CODE_OFF: usize = 0x800;
+const MAIN_TEXT_SIZE: usize = 0x1000;
+const MAIN_LE_SIZE: usize = 0x100;
+/// Raw `dyld_chained_ptr_arm64e_rebase` left in `__DATA_CONST` so the kernel can
+/// prove it did *not* relocate a linker-managed image.
+const MAIN_CHAIN_TARGET: u64 = 0x1000;
+
+// ---------------------------------------------------------------------------
+// Tiny AArch64 emitter (only the forms the dylinker program uses)
+// ---------------------------------------------------------------------------
+//
+/// Condition codes used here.
+const COND_NE: u32 = 1;
+const COND_CS: u32 = 2;
+const COND_CC: u32 = 3;
+const COND_LO: u32 = 3;
+
+fn movz_x(rd: u32, imm: u16) -> u32 {
+    0xd280_0000 | ((imm as u32) << 5) | rd
+}
+fn movz_w(rd: u32, imm: u16) -> u32 {
+    0x5280_0000 | ((imm as u32) << 5) | rd
+}
+fn movn_x(rd: u32, imm: u16) -> u32 {
+    0x9280_0000 | ((imm as u32) << 5) | rd
+}
+fn mov_x(rd: u32, rm: u32) -> u32 {
+    0xaa00_03e0 | (rm << 16) | rd
+}
+fn add_x_imm(rd: u32, rn: u32, imm: u16) -> u32 {
+    0x9100_0000 | ((imm as u32) << 10) | (rn << 5) | rd
+}
+fn sub_x_imm(rd: u32, rn: u32, imm: u16) -> u32 {
+    0xd100_0000 | ((imm as u32) << 10) | (rn << 5) | rd
+}
+fn cmp_x_imm(rn: u32, imm: u16) -> u32 {
+    0xf100_0000 | ((imm as u32) << 10) | (rn << 5) | 31
+}
+fn cmp_w_reg(rn: u32, rm: u32) -> u32 {
+    0x6b00_001f | (rm << 16) | (rn << 5)
+}
+fn ldr_x(rt: u32, rn: u32, off: u16) -> u32 {
+    0xf940_0000 | (((off / 8) as u32) << 10) | (rn << 5) | rt
+}
+fn str_x(rt: u32, rn: u32, off: u16) -> u32 {
+    0xf900_0000 | (((off / 8) as u32) << 10) | (rn << 5) | rt
+}
+fn ldr_w(rt: u32, rn: u32, off: u16) -> u32 {
+    0xb940_0000 | (((off / 4) as u32) << 10) | (rn << 5) | rt
+}
+fn str_w(rt: u32, rn: u32, off: u16) -> u32 {
+    0xb900_0000 | (((off / 4) as u32) << 10) | (rn << 5) | rt
+}
+fn cbz_x(rt: u32) -> u32 {
+    0xb400_0000 | rt // immediate filled in by the fixup pass
+}
+fn svc(imm16: u16) -> u32 {
+    0xd400_0001 | ((imm16 as u32) << 5)
+}
+fn brk(imm16: u16) -> u32 {
+    0xd420_0000 | ((imm16 as u32) << 5)
+}
+
+#[derive(Clone, Copy)]
+enum Fix {
+    /// `b label`
+    B,
+    /// `b.cond label`
+    Bcc(u32),
+    /// `cbz rt, label`
+    Cbz(u32),
+}
+
+/// Emitter with symbolic branches resolved in [`Asm::finish`].
+struct Asm {
+    words: Vec<u32>,
+    labels: std::collections::HashMap<&'static str, usize>,
+    fixups: Vec<(usize, &'static str, Fix)>,
+    base_va: u64,
+}
+
+impl Asm {
+    fn new(base_va: u64) -> Self {
+        Self {
+            words: Vec::new(),
+            labels: std::collections::HashMap::new(),
+            fixups: Vec::new(),
+            base_va,
+        }
+    }
+
+    fn label(&mut self, name: &'static str) {
+        self.labels.insert(name, self.words.len());
+    }
+
+    fn emit(&mut self, w: u32) -> &mut Self {
+        self.words.push(w);
+        self
+    }
+
+    fn b(&mut self, label: &'static str) -> &mut Self {
+        self.fixups.push((self.words.len(), label, Fix::B));
+        self.words.push(0);
+        self
+    }
+
+    fn bcond(&mut self, cond: u32, label: &'static str) -> &mut Self {
+        self.fixups.push((self.words.len(), label, Fix::Bcc(cond)));
+        self.words.push(0);
+        self
+    }
+
+    fn cbz(&mut self, rt: u32, label: &'static str) -> &mut Self {
+        self.fixups.push((self.words.len(), label, Fix::Cbz(rt)));
+        self.words.push(0);
+        self
+    }
+
+    /// PC-relative address of a string already placed at `target_va`.
+    fn adr(&mut self, rd: u32, target_va: u64) -> &mut Self {
+        let here = self.base_va + (self.words.len() as u64) * 4;
+        let delta = target_va as i64 - here as i64;
+        assert!(
+            delta >= -(1 << 20) && delta < (1 << 20),
+            "adr target out of range"
+        );
+        // The 21-bit field holds the offset in 4-byte units (immhi:immlo).
+        let imm = ((delta >> 2) as u32) & 0x1f_ffff;
+        self.words.push(0x1000_0000 | (imm << 5) | rd);
+        self
+    }
+
+    fn finish(self) -> Vec<u32> {
+        let mut words = self.words;
+        for (idx, label, kind) in self.fixups {
+            let target = *self
+                .labels
+                .get(label)
+                .unwrap_or_else(|| panic!("undefined label {label}"));
+            let delta = (target as i64 - idx as i64) * 4;
+            words[idx] = match kind {
+                Fix::B => {
+                    assert!(delta >= -(1 << 27) && delta < (1 << 27), "b out of range");
+                    0x1400_0000 | (((delta >> 2) as u32) & 0x03ff_ffff)
+                }
+                Fix::Bcc(cond) => {
+                    assert!(
+                        delta >= -(1 << 20) && delta < (1 << 20),
+                        "b.cond out of range"
+                    );
+                    0x5400_0000 | ((((delta >> 2) as u32) & 0x7ffff) << 5) | cond
+                }
+                Fix::Cbz(rt) => {
+                    assert!(
+                        delta >= -(1 << 20) && delta < (1 << 20),
+                        "cbz out of range"
+                    );
+                    cbz_x(rt) | ((((delta >> 2) as u32) & 0x7ffff) << 5)
+                }
+            };
+        }
+        words
+    }
+}
+
+/// File offsets of the dylinker program's strings.
+///
+/// `ADR` takes a 4-byte-scaled immediate, so every string must start on a
+/// 4-byte boundary; the padding bytes stay zero (they terminate the previous
+/// string).
+fn dylinker_string_offsets() -> (usize, usize, usize) {
+    let align4 = |v: usize| (v + 3) & !3;
+    let msg = DYL_STR_OFF;
+    let name = align4(msg + DYL_MSG.len() + 1);
+    let path = align4(name + DYL_NAME.len() + 1);
+    (msg, name, path)
+}
+
+/// The dylinker test program.
+///
+/// It is an ordinary EL0 program that happens to be the image the kernel
+/// treats as `/usr/lib/dyld`: it checks the initial stack contract it was
+/// handed (`sp[0]` = main image `mach_header`, `sp+8` = `argc`), then drives the
+/// syscall surface — a defined call, an undefined BSD number, an undefined
+/// `sysctl` MIB, a served `sysctlbyname` key, a defined and an undefined Mach
+/// trap, and the embedded-file `open`/`fstat64`/`pread`/`close` path — before
+/// exiting 0. Any unexpected result exits 1 so the kernel's PASS check is real.
+fn dylinker_code() -> Vec<u32> {
+    const X0: u32 = 0;
+    const X1: u32 = 1;
+    const X2: u32 = 2;
+    const X3: u32 = 3;
+    const X4: u32 = 4;
+    const X5: u32 = 5;
+    const X9: u32 = 9;
+    const X10: u32 = 10;
+    const X16: u32 = 16;
+    const X19: u32 = 19;
+    const X20: u32 = 20;
+    const X21: u32 = 21;
+    const X22: u32 = 22;
+    const X23: u32 = 23;
+    const SP: u32 = 31;
+
+    let mut a = Asm::new(DYL_ENTRY);
+    a.label("start");
+    // ---- entry registers: x0=argc, x1=argv, x2=envp, x3=apple ----
+    a.emit(mov_x(X19, X0))
+        .emit(mov_x(X20, X1))
+        .emit(mov_x(X21, X2))
+        .emit(mov_x(X22, X3));
+    // ---- stack contract: sp[0] = main_executable_mh, sp+8 = argc (u32) ----
+    a.emit(ldr_x(X9, SP, 0)).cbz(X9, "fail");
+    a.emit(ldr_w(X10, SP, 8)).emit(cmp_w_reg(X10, X19)).bcond(COND_NE, "fail");
+    // ---- write(1, msg, len): a defined BSD syscall ----
+    let (msg_off, name_off, path_off) = dylinker_string_offsets();
+    a.emit(movz_x(X0, 1))
+        .adr(X1, msg_off as u64)
+        .emit(movz_x(X2, DYL_MSG.len() as u16))
+        .emit(movz_x(X16, 4))
+        .emit(svc(0x80))
+        .bcond(COND_CC, "write_ok")
+        .b("fail");
+    a.label("write_ok");
+    // ---- undefined BSD syscall 999 must report ENOSYS (carry set) ----
+    a.emit(movz_x(X16, 999)).emit(svc(0x80)).bcond(COND_CC, "fail");
+    // ---- sysctl MIB [99, 99] is undefined: ENOENT (carry set) ----
+    a.emit(sub_x_imm(SP, SP, 16))
+        .emit(movz_w(X10, 99))
+        .emit(str_w(X10, SP, 0))
+        .emit(str_w(X10, SP, 4))
+        .emit(add_x_imm(X0, SP, 0))
+        .emit(movz_x(X1, 2))
+        .emit(movz_x(X2, 0))
+        .emit(movz_x(X3, 0))
+        .emit(movz_x(X4, 0))
+        .emit(movz_x(X5, 0))
+        .emit(movz_x(X16, 202))
+        .emit(svc(0x80))
+        .emit(add_x_imm(SP, SP, 16))
+        .bcond(COND_CC, "fail");
+    // ---- sysctlbyname("kern.ostype") is registered: served (carry clear) ----
+    a.emit(sub_x_imm(SP, SP, 64))
+        .adr(X0, name_off as u64)
+        .emit(movz_x(X1, DYL_NAME.len() as u16))
+        .emit(add_x_imm(X2, SP, 0))
+        .emit(add_x_imm(X3, SP, 56))
+        .emit(movz_x(X9, 64))
+        .emit(str_x(X9, X3, 0))
+        .emit(movz_x(X4, 0))
+        .emit(movz_x(X5, 0))
+        .emit(movz_x(X16, 274))
+        .emit(svc(0x80))
+        .bcond(COND_CS, "fail")
+        .emit(add_x_imm(SP, SP, 64));
+    // ---- task_self_trap (mach -28) returns a port name ----
+    a.emit(movn_x(X16, 27)).emit(svc(0xffe4)).cbz(X0, "fail");
+    // ---- undefined Mach trap (-60) reports KERN_INVALID_ARGUMENT (4) ----
+    a.emit(movn_x(X16, 59))
+        .emit(svc(0xffc4))
+        .emit(cmp_x_imm(X0, 4))
+        .bcond(COND_NE, "fail");
+    // ---- open(linking path) through the embedded file table ----
+    a.adr(X0, path_off as u64)
+        .emit(movz_x(X1, 0))
+        .emit(movz_x(X2, 0))
+        .emit(movz_x(X16, 5))
+        .emit(svc(0x80))
+        .bcond(COND_CS, "fail")
+        .emit(mov_x(X23, X0));
+    // ---- fstat64(fd, stat), pread(fd, buf, 16, 0), close(fd) ----
+    a.emit(sub_x_imm(SP, SP, 160))
+        .emit(mov_x(X0, X23))
+        .emit(add_x_imm(X1, SP, 0))
+        .emit(movz_x(X16, 339))
+        .emit(svc(0x80))
+        .bcond(COND_CS, "fail");
+    a.emit(mov_x(X0, X23))
+        .emit(add_x_imm(X1, SP, 144))
+        .emit(movz_x(X2, 16))
+        .emit(movz_x(X3, 0))
+        .emit(movz_x(X16, 153))
+        .emit(svc(0x80))
+        .bcond(COND_CS, "fail")
+        .emit(cmp_x_imm(X0, 16))
+        .bcond(COND_LO, "fail")
+        .emit(add_x_imm(SP, SP, 160));
+    a.emit(mov_x(X0, X23))
+        .emit(movz_x(X16, 6))
+        .emit(svc(0x80))
+        .bcond(COND_CS, "fail");
+    // ---- exit(0) ----
+    a.emit(movz_x(X0, 0))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .b("fail");
+    // ---- exit(1): a check failed, or exit() returned when it must not ----
+    a.label("fail");
+    a.emit(movz_x(X0, 1))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    a.finish()
+}
+
+/// `__LINKEDIT` chained-fixups blob with `seg_count` segments and no chains.
+fn empty_fixups_blob(seg_count: usize) -> Vec<u8> {
+    const HEADER_LEN: usize = 28;
+    let starts_len = 4 + seg_count * 4;
+    let mut b = vec![0u8; HEADER_LEN + starts_len];
+    put(&mut b, 0, &le32(0)); // fixups_version
+    put(&mut b, 4, &le32(HEADER_LEN as u32)); // starts_offset
+    put(&mut b, 8, &le32((HEADER_LEN + starts_len) as u32)); // imports_offset
+    put(&mut b, 12, &le32((HEADER_LEN + starts_len) as u32)); // symbols_offset
+    put(&mut b, 16, &le32(0)); // imports_count
+    put(&mut b, 20, &le32(1)); // imports_format = DYLD_CHAINED_IMPORT
+    put(&mut b, 24, &le32(0)); // symbols_format = uncompressed
+    put(&mut b, HEADER_LEN, &le32(seg_count as u32));
+    b
+}
+
+/// One `dyld_chained_starts_in_segment` for a single chain page.
+fn fixups_one_chain(seg_count: usize, seg_index: usize, segment_offset: u64) -> Vec<u8> {
+    let mut b = empty_fixups_blob(seg_count);
+    let starts = 28usize;
+    let info = b.len();
+    let mut seg = vec![0u8; 24 + 2];
+    put(&mut seg, 0, &le32(26)); // size
+    put(&mut seg, 4, &le16(PAGE as u16)); // page_size
+    put(&mut seg, 6, &le16(1)); // pointer_format = DYLD_CHAINED_PTR_ARM64E
+    put(&mut seg, 8, &le64(segment_offset)); // segment_offset
+    put(&mut seg, 16, &le32(0)); // max_valid_pointer
+    put(&mut seg, 20, &le16(1)); // page_count
+    put(&mut seg, 22, &le16(0)); // page_start[0] = chain at page base
+    b.extend_from_slice(&seg);
+    // seg_info_offset[] is relative to the start of starts_in_image.
+    put(
+        &mut b,
+        starts + 4 + seg_index * 4,
+        &le32((info - starts) as u32),
+    );
+    b
+}
+
+/// Build the `MH_EXECUTE` image that requests `LC_LOAD_DYLINKER`.
+///
+/// Segments: `__PAGEZERO` (guard), `__TEXT` (entry code), `__DATA_CONST` (one
+/// raw chained pointer, kept un-applied on purpose) and `__LINKEDIT` (fixups).
+fn build_main_executable() -> Vec<u8> {
+    let fixups = fixups_one_chain(4, 2, 0x2000);
+    let dylinker = DYLINKER_PATH.as_bytes();
+    let dylinker_cmd_size = (12 + dylinker.len() + 1 + 3) & !3;
+
+    let mut cmds: Vec<u8> = Vec::new();
+    push_segment(
+        &mut cmds,
+        "__PAGEZERO",
+        0,
+        MAIN_PAGEZERO_SIZE,
+        0,
+        0,
+        0,
+        0,
+        0,
+    );
+    push_segment(
+        &mut cmds,
+        "__TEXT",
+        MAIN_TEXT_VMADDR,
+        MAIN_TEXT_SIZE as u64,
+        0,
+        MAIN_TEXT_SIZE as u64,
+        VM_PROT_READ | VM_PROT_EXECUTE,
+        VM_PROT_READ | VM_PROT_EXECUTE,
+        0,
+    );
+    push_segment(
+        &mut cmds,
+        "__DATA_CONST",
+        MAIN_DC_VMADDR,
+        0x1000,
+        0x1000,
+        0x1000,
+        VM_PROT_READ | VM_PROT_WRITE,
+        VM_PROT_READ | VM_PROT_WRITE,
+        0x10, // SG_READ_ONLY
+    );
+    push_segment(
+        &mut cmds,
+        "__LINKEDIT",
+        MAIN_LE_VMADDR,
+        0x1000,
+        0x2000,
+        MAIN_LE_SIZE as u64,
+        VM_PROT_READ,
+        VM_PROT_READ,
+        0,
+    );
+    // LC_DYLD_CHAINED_FIXUPS (dataoff is relative to __LINKEDIT.fileoff)
+    cmds.extend_from_slice(&le32(LC_DYLD_CHAINED_FIXUPS));
+    cmds.extend_from_slice(&le32(16));
+    cmds.extend_from_slice(&le32(0));
+    cmds.extend_from_slice(&le32(fixups.len() as u32));
+    // LC_LOAD_DYLINKER
+    cmds.extend_from_slice(&le32(LC_LOAD_DYLINKER));
+    cmds.extend_from_slice(&le32(dylinker_cmd_size as u32));
+    cmds.extend_from_slice(&le32(12)); // lc_str offset to the path
+    cmds.extend_from_slice(dylinker);
+    while cmds.len() % 4 != 0 {
+        cmds.push(0);
+    }
+    // LC_MAIN: entryoff relative to __TEXT.vmaddr / __TEXT.fileoff
+    cmds.extend_from_slice(&le32(LC_MAIN));
+    cmds.extend_from_slice(&le32(24));
+    cmds.extend_from_slice(&le64(MAIN_CODE_OFF as u64));
+    cmds.extend_from_slice(&le64(0)); // stacksize = 0 => kernel default
+
+    let mut buf = vec![0u8; 0x2000 + MAIN_LE_SIZE];
+    // header
+    put(&mut buf, 0, &le32(MH_MAGIC_64));
+    put(&mut buf, 4, &le32(CPU_TYPE_ARM64));
+    put(&mut buf, 8, &le32(0)); // CPU_SUBTYPE_ARM64_ALL
+    put(&mut buf, 12, &le32(MH_EXECUTE));
+    put(&mut buf, 16, &le32(7)); // ncmds
+    put(&mut buf, 20, &le32(cmds.len() as u32));
+    put(&mut buf, 24, &le32(MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE));
+    put(&mut buf, 28, &le32(0));
+    put(&mut buf, 32, &cmds);
+    // entry code: exit(0) — never reached, the linker owns the entry point
+    let code = [
+        movz_x(0, 0),
+        movz_x(16, 1),
+        svc(0x80),
+        brk(0),
+    ];
+    for (i, w) in code.iter().enumerate() {
+        put(&mut buf, MAIN_CODE_OFF + i * 4, &le32(*w));
+    }
+    // __DATA_CONST: the raw (un-applied) chained pointer
+    put(&mut buf, 0x1000, &le64(arm64e_rebase(MAIN_CHAIN_TARGET, 0)));
+    // __LINKEDIT
+    put(&mut buf, 0x2000, &fixups);
+    buf
+}
+
+/// Build the `MH_DYLINKER` image: `LC_ID_DYLINKER`, `LC_UNIXTHREAD`, code.
+fn build_dylinker() -> Vec<u8> {
+    let code = dylinker_code();
+    let path = DYLINKER_PATH.as_bytes();
+    let id_cmd_size = (12 + path.len() + 1 + 3) & !3;
+    let fixups = empty_fixups_blob(3);
+    const UNIXTHREAD_SIZE: u32 = 8 + 8 + 272;
+
+    let mut cmds: Vec<u8> = Vec::new();
+    push_segment(
+        &mut cmds,
+        "__TEXT",
+        DYL_TEXT_VMADDR,
+        DYL_TEXT_SIZE as u64,
+        0,
+        DYL_TEXT_SIZE as u64,
+        VM_PROT_READ | VM_PROT_EXECUTE,
+        VM_PROT_READ | VM_PROT_EXECUTE,
+        0,
+    );
+    push_segment(
+        &mut cmds,
+        "__DATA",
+        DYL_DATA_VMADDR,
+        0x1000,
+        0,
+        0,
+        VM_PROT_READ | VM_PROT_WRITE,
+        VM_PROT_READ | VM_PROT_WRITE,
+        0,
+    );
+    push_segment(
+        &mut cmds,
+        "__LINKEDIT",
+        DYL_LINKEDIT_VMADDR,
+        0x1000,
+        DYL_TEXT_SIZE as u64,
+        DYL_LINKEDIT_SIZE as u64,
+        VM_PROT_READ,
+        VM_PROT_READ,
+        0,
+    );
+    // LC_ID_DYLINKER
+    cmds.extend_from_slice(&le32(LC_ID_DYLINKER));
+    cmds.extend_from_slice(&le32(id_cmd_size as u32));
+    cmds.extend_from_slice(&le32(12));
+    cmds.extend_from_slice(path);
+    while cmds.len() % 4 != 0 {
+        cmds.push(0);
+    }
+    // LC_DYLD_CHAINED_FIXUPS: present but never applied by the kernel
+    cmds.extend_from_slice(&le32(LC_DYLD_CHAINED_FIXUPS));
+    cmds.extend_from_slice(&le32(16));
+    cmds.extend_from_slice(&le32(0));
+    cmds.extend_from_slice(&le32(fixups.len() as u32));
+    // LC_UNIXTHREAD: thread_command header + one ARM_THREAD_STATE64 record
+    cmds.extend_from_slice(&le32(LC_UNIXTHREAD));
+    cmds.extend_from_slice(&le32(UNIXTHREAD_SIZE));
+    cmds.extend_from_slice(&le32(ARM_THREAD_STATE64));
+    cmds.extend_from_slice(&le32(ARM_THREAD_STATE64_COUNT));
+    let mut state = vec![0u8; 272];
+    put(&mut state, 256, &le64(DYL_ENTRY)); // pc
+    put(&mut state, 264, &le32(0)); // cpsr
+    cmds.extend_from_slice(&state);
+
+    let mut buf = vec![0u8; DYL_TEXT_SIZE + DYL_LINKEDIT_SIZE];
+    put(&mut buf, 0, &le32(MH_MAGIC_64));
+    put(&mut buf, 4, &le32(CPU_TYPE_ARM64));
+    put(&mut buf, 8, &le32(0));
+    put(&mut buf, 12, &le32(MH_DYLINKER));
+    put(&mut buf, 16, &le32(6)); // ncmds
+    put(&mut buf, 20, &le32(cmds.len() as u32));
+    put(&mut buf, 24, &le32(MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL));
+    put(&mut buf, 28, &le32(0));
+    put(&mut buf, 32, &cmds);
+
+    // code
+    assert_eq!(DYL_CODE_OFF % 4, 0);
+    for (i, w) in code.iter().enumerate() {
+        let off = DYL_CODE_OFF + i * 4;
+        assert!(off + 4 <= DYL_STR_OFF, "code overruns the string area");
+        put(&mut buf, off, &le32(*w));
+    }
+    // strings at their 4-byte aligned offsets: message, sysctl name, linker path
+    let (msg_off, name_off, path_off) = dylinker_string_offsets();
+    for (off, bytes) in [
+        (msg_off, DYL_MSG),
+        (name_off, DYL_NAME),
+        (path_off, path),
+    ] {
+        put(&mut buf, off, bytes);
+        buf[off + bytes.len()] = 0;
+    }
+    assert!(path_off + path.len() + 1 < DYL_TEXT_SIZE, "strings overrun __TEXT");
+    // __LINKEDIT
+    put(&mut buf, DYL_TEXT_SIZE, &fixups);
+    buf
+}
+
+/// Wrap thin images in a universal container (`wide` = 64-bit offset table).
+fn build_fat(slices: &[(&[u8], u32, u32)], wide: bool) -> Vec<u8> {
+    let entry = if wide { 32usize } else { 20 };
+    let header = 8 + slices.len() * entry;
+    let mut offsets = Vec::new();
+    let mut cursor = (header + 15) & !15;
+    for (data, _, _) in slices {
+        offsets.push(cursor);
+        cursor = (cursor + data.len() + 15) & !15;
+    }
+    let mut buf = vec![0u8; cursor];
+    buf[0..4].copy_from_slice(&(if wide { FAT_MAGIC_64 } else { FAT_MAGIC }).to_be_bytes());
+    buf[4..8].copy_from_slice(&(slices.len() as u32).to_be_bytes());
+    for (i, (data, cputype, cpusubtype)) in slices.iter().enumerate() {
+        let base = 8 + i * entry;
+        buf[base..base + 4].copy_from_slice(&cputype.to_be_bytes());
+        buf[base + 4..base + 8].copy_from_slice(&cpusubtype.to_be_bytes());
+        if wide {
+            buf[base + 8..base + 16].copy_from_slice(&(offsets[i] as u64).to_be_bytes());
+            buf[base + 16..base + 24].copy_from_slice(&(data.len() as u64).to_be_bytes());
+            buf[base + 24..base + 28].copy_from_slice(&4u32.to_be_bytes()); // 2^4
+            buf[base + 28..base + 32].copy_from_slice(&0u32.to_be_bytes()); // reserved
+        } else {
+            buf[base + 8..base + 12].copy_from_slice(&(offsets[i] as u32).to_be_bytes());
+            buf[base + 12..base + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            buf[base + 16..base + 20].copy_from_slice(&4u32.to_be_bytes());
+        }
+        let start = offsets[i];
+        buf[start..start + data.len()].copy_from_slice(data);
+    }
+    buf
+}
+
+/// Check a container's table and the thin headers it points at.
+fn verify_fat(buf: &[u8], expect_slices: u32, wide: bool, expect_selected: usize) {
+    fn be32(b: &[u8], o: usize) -> u32 {
+        u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    }
+    fn be64(b: &[u8], o: usize) -> u64 {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&b[o..o + 8]);
+        u64::from_be_bytes(a)
+    }
+    fn le32(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    }
+    let magic = be32(buf, 0);
+    assert_eq!(
+        magic,
+        if wide { FAT_MAGIC_64 } else { FAT_MAGIC },
+        "container magic"
+    );
+    assert_eq!(be32(buf, 4), expect_slices, "slice count");
+    let entry = if wide { 32 } else { 20 };
+    let mut arm64_plain = None;
+    for i in 0..expect_slices as usize {
+        let base = 8 + i * entry;
+        let cputype = be32(buf, base);
+        let cpusubtype = be32(buf, base + 4);
+        let (offset, size) = if wide {
+            (be64(buf, base + 8) as usize, be64(buf, base + 16) as usize)
+        } else {
+            (be32(buf, base + 8) as usize, be32(buf, base + 12) as usize)
+        };
+        assert_eq!(offset % 16, 0, "slice {i} not 16-byte aligned");
+        assert!(offset + size <= buf.len(), "slice {i} out of bounds");
+        assert_eq!(le32(buf, offset), MH_MAGIC_64, "slice {i} thin magic");
+        assert_eq!(le32(buf, offset + 4), CPU_TYPE_ARM64, "slice {i} cputype");
+        if cputype == CPU_TYPE_ARM64 && (cpusubtype & !CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E {
+            arm64_plain = Some(i);
+        }
+    }
+    assert_eq!(
+        arm64_plain,
+        Some(expect_selected),
+        "expected the plain arm64 slice at index {expect_selected}"
+    );
+}
+
+/// Check the dylinker image's load commands and payload placement.
+fn verify_dylinker(buf: &[u8]) {
+    fn rd32(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    }
+    fn rd64(b: &[u8], o: usize) -> u64 {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&b[o..o + 8]);
+        u64::from_le_bytes(a)
+    }
+    assert_eq!(rd32(buf, 0), MH_MAGIC_64);
+    assert_eq!(rd32(buf, 12), MH_DYLINKER);
+    let ncmds = rd32(buf, 16);
+    let sizeofcmds = rd32(buf, 20) as usize;
+    let mut off = 32usize;
+    let end = 32 + sizeofcmds;
+    let (mut id, mut thread, mut segments) = (false, None, 0);
+    for _ in 0..ncmds {
+        let cmd = rd32(buf, off);
+        let cmdsize = rd32(buf, off + 4) as usize;
+        assert!(cmdsize >= 8 && off + cmdsize <= end, "bad cmdsize");
+        match cmd {
+            LC_SEGMENT_64 => segments += 1,
+            LC_ID_DYLINKER => {
+                let name_off = rd32(buf, off + 8) as usize;
+                let s = &buf[off + name_off..off + cmdsize];
+                let n = s.iter().position(|&c| c == 0).unwrap();
+                assert_eq!(&s[..n], DYLINKER_PATH.as_bytes());
+                id = true;
+            }
+            LC_UNIXTHREAD => {
+                assert_eq!(cmdsize, 8 + 8 + 272);
+                assert_eq!(rd32(buf, off + 8), ARM_THREAD_STATE64);
+                assert_eq!(rd32(buf, off + 12), ARM_THREAD_STATE64_COUNT);
+                thread = Some(rd64(buf, off + 16 + 256));
+            }
+            _ => {}
+        }
+        off += cmdsize;
+    }
+    assert_eq!(off, end, "load commands do not tile sizeofcmds");
+    assert_eq!(segments, 3, "dylinker segment count");
+    assert!(id, "LC_ID_DYLINKER missing");
+    assert_eq!(thread, Some(DYL_ENTRY), "LC_UNIXTHREAD pc");
+    assert_ne!(rd32(buf, DYL_CODE_OFF as usize), 0, "code missing");
+}
+
+/// Check the main executable's load commands.
+fn verify_main_executable(buf: &[u8]) {
+    fn rd32(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    }
+    fn rd64(b: &[u8], o: usize) -> u64 {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&b[o..o + 8]);
+        u64::from_le_bytes(a)
+    }
+    assert_eq!(rd32(buf, 0), MH_MAGIC_64);
+    assert_eq!(rd32(buf, 12), MH_EXECUTE);
+    let ncmds = rd32(buf, 16);
+    let sizeofcmds = rd32(buf, 20) as usize;
+    let mut off = 32usize;
+    let end = 32 + sizeofcmds;
+    let (mut entryoff, mut dylinker) = (None, None);
+    for _ in 0..ncmds {
+        let cmd = rd32(buf, off);
+        let cmdsize = rd32(buf, off + 4) as usize;
+        match cmd {
+            LC_MAIN => entryoff = Some(rd64(buf, off + 8)),
+            LC_LOAD_DYLINKER => {
+                let name_off = rd32(buf, off + 8) as usize;
+                let s = &buf[off + name_off..off + cmdsize];
+                let n = s.iter().position(|&c| c == 0).unwrap();
+                dylinker = Some(String::from_utf8(s[..n].to_vec()).unwrap());
+            }
+            _ => {}
+        }
+        off += cmdsize;
+    }
+    assert_eq!(off, end);
+    assert_eq!(entryoff, Some(MAIN_CODE_OFF as u64));
+    assert_eq!(dylinker.as_deref(), Some(DYLINKER_PATH));
+    // The chained pointer must still be the raw, un-relocated encoding.
+    assert_eq!(rd64(buf, 0x1000), arm64e_rebase(MAIN_CHAIN_TARGET, 0));
+}
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let path = out_dir.join("test_prog.bin");
@@ -515,6 +1279,42 @@ fn main() {
         verify_ko(&image, file);
         let path = out_dir.join(file);
         fs::write(&path, &image).expect("write module image");
+    }
+
+    // ---- Milestone 3A: universal containers (main executable + dylinker) ----
+    let main_thin = build_main_executable();
+    let dyl_thin = build_dylinker();
+    verify_main_executable(&main_thin);
+    verify_dylinker(&dyl_thin);
+
+    // Slice order is deliberate: the plain arm64 slice is last, so a selector
+    // that simply takes the first arm64 slice picks arm64e and fails.
+    let main_fat = build_fat(
+        &[
+            (&main_thin, CPU_TYPE_ARM, 0),
+            (&main_thin, CPU_TYPE_ARM64_32, 0),
+            (&main_thin, CPU_TYPE_ARM64, CPU_SUBTYPE_MASK | CPU_SUBTYPE_ARM64E),
+            (&main_thin, CPU_TYPE_ARM64, 0),
+        ],
+        false,
+    );
+    let dyl_fat = build_fat(
+        &[
+            (&dyl_thin, CPU_TYPE_ARM, 0),
+            (&dyl_thin, CPU_TYPE_ARM64_32, 0),
+            (&dyl_thin, CPU_TYPE_ARM64, CPU_SUBTYPE_MASK | CPU_SUBTYPE_ARM64E),
+            (&dyl_thin, CPU_TYPE_ARM64, 0),
+        ],
+        true,
+    );
+    verify_fat(&main_fat, 4, false, 3);
+    verify_fat(&dyl_fat, 4, true, 3);
+    for (file, image) in [
+        ("kitsune_main.fat", &main_fat),
+        ("kitsune_dyld.fat", &dyl_fat),
+    ] {
+        let path = out_dir.join(file);
+        fs::write(&path, image).expect("write universal image");
     }
 }
 

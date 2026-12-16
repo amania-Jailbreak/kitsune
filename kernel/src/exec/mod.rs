@@ -33,30 +33,38 @@
 //!
 //! `sp` is 16-byte aligned; pointer arrays 8-byte aligned.
 //!
+//! Milestone 3A adds the dynamic-linker path: the main image is mapped at
+//! [`MAIN_BASE`], `/usr/lib/dyld` at [`dyld::DYLD_BASE`], and control passes to
+//! dyld's `LC_UNIXTHREAD` entry with the `dyld_runtime_abi.jsonl` stack
+//! (`exec::stack`). Chained fixups are *not* applied for that path: the
+//! dynamic linker owns relocation once it runs, so the kernel only inspects and
+//! reports the blob.
+//!
 //! Licence: MIT OR Apache-2.0.
 
+pub mod dyld;
+pub mod images;
+pub mod stack;
 pub mod stubs;
 
 use crate::abi::constants::*;
-use crate::abi::structs::SegmentCommand64;
+use crate::abi::structs::{MachHeader64, SegmentCommand64};
 use crate::macho::fixups::{self, FixupStats};
-use crate::macho::{MachOImage, ParseError};
-use crate::mm::desc::{Attributes, PAGE_SIZE};
+use crate::macho::{fat, MachOImage, ParseError};
+use crate::mm::desc::PAGE_SIZE;
 use crate::mm::paging::{alloc_pages, flush_tlb, map_user_page_at, translate};
 use crate::mm::vm::{self, PROT_READ};
 use crate::mm::vma::{self, Vma, VmaKind};
 use crate::mm::paging::{USER_BASE, USER_END};
 
-/// Maximum argv/envp entries supported by the initial stack builder.
-const MAX_VEC: usize = 16;
 /// Maximum number of load-command segments we place.
 pub const MAX_SEGMENTS: usize = 8;
 /// Number of ASLR slots for the image base (each 16 MiB).
 const MAX_IMAGE_SLOTS: u64 = 0x30;
 /// ASLR granularity.
 const SLIDE_GRANULE: u64 = 0x10_0000;
-/// Pages of initial user stack when `LC_MAIN.stacksize` is 0.
-const DEFAULT_STACK_PAGES: usize = 4;
+/// Fixed user slot of the main executable when a dynamic linker is present.
+pub const MAIN_BASE: u64 = USER_BASE;
 
 /// Result of a load attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +78,15 @@ pub enum LoadError {
     TooManySegments,
     Fixups(fixups::FixupError),
     SegmentData,
+    Fat(fat::FatError),
+    /// The image is not of the file type this load path requires.
+    WrongFiletype(u32),
+}
+
+impl From<fat::FatError> for LoadError {
+    fn from(e: fat::FatError) -> Self {
+        LoadError::Fat(e)
+    }
 }
 
 impl From<ParseError> for LoadError {
@@ -162,6 +179,158 @@ unsafe fn map_segment(
     Ok(start)
 }
 
+/// Segment layout of an image: where its lowest segment starts and how much
+/// virtual space the non-guard segments span.
+#[derive(Debug, Clone, Copy)]
+pub struct ImagePlan {
+    /// Lowest non-guard `vmaddr` (the image's link-time base).
+    pub preferred_base: u64,
+    /// One past the highest `vmaddr + vmsize`.
+    pub image_top: u64,
+    /// Page-aligned span of the image.
+    pub span: u64,
+    /// Number of `LC_SEGMENT_64` commands (guards included).
+    pub segments: usize,
+}
+
+impl ImagePlan {
+    /// Compute the layout, rejecting images without `__TEXT` or without any
+    /// mappable segment.
+    pub fn of(macho: &MachOImage) -> Result<Self, LoadError> {
+        // The lowest non-guard segment is the image's link-time base. It may be
+        // zero: a dynamic linker image links at `vmaddr 0`.
+        let mut lowest: Option<u64> = None;
+        let mut image_top = 0u64;
+        let mut saw_text = false;
+        let mut segments = 0usize;
+        for (seg, _) in macho.iter_segments() {
+            if segments >= MAX_SEGMENTS {
+                return Err(LoadError::TooManySegments);
+            }
+            segments += 1;
+            if seg.name() == "__TEXT" {
+                saw_text = true;
+            }
+            let is_guard = seg.filesize == 0 && seg.initprot == 0;
+            if is_guard {
+                continue;
+            }
+            if lowest.map_or(true, |b| seg.vmaddr < b) {
+                lowest = Some(seg.vmaddr);
+            }
+            image_top = core::cmp::max(image_top, seg.vmaddr.wrapping_add(seg.vmsize));
+        }
+        if !saw_text {
+            return Err(LoadError::NoText);
+        }
+        let preferred_base = lowest.ok_or(LoadError::BadAddr)?;
+        if image_top <= preferred_base {
+            return Err(LoadError::BadAddr);
+        }
+        let span = page_align_up(image_top.wrapping_sub(preferred_base));
+        Ok(Self {
+            preferred_base,
+            image_top,
+            span,
+            segments,
+        })
+    }
+}
+
+/// Map every non-guard `LC_SEGMENT_64` at `vmaddr + slide`, printing one line
+/// per segment.
+///
+/// # Safety
+/// Must run at EL1 with the MMU up and the user window free in the target range.
+pub(crate) unsafe fn map_segments_at(
+    macho: &MachOImage,
+    slide: u64,
+    mapped: &mut usize,
+) -> Result<(), LoadError> {
+    for (seg, data) in macho.iter_segments() {
+        let is_guard = seg.filesize == 0 && seg.initprot == 0;
+        if is_guard {
+            crate::println!(
+                "> exec: {:<14} vmaddr 0x{:x}..0x{:x} guard (reserved, not mapped)",
+                seg.name(),
+                seg.vmaddr,
+                seg.vmaddr.wrapping_add(seg.vmsize)
+            );
+            continue;
+        }
+        if seg.vmsize == 0 {
+            continue;
+        }
+        let start = map_segment(&seg, data, slide, mapped)?;
+        crate::println!(
+            "> exec: {:<14} [0x{:08x}..0x{:08x}) {}{}{} file={:#x}+{:#x}{}",
+            seg.name(),
+            start,
+            page_align_up(seg.vmaddr.wrapping_add(slide).wrapping_add(seg.vmsize)),
+            if seg.initprot & VM_PROT_READ != 0 { 'r' } else { '-' },
+            if seg.initprot & VM_PROT_WRITE != 0 { 'w' } else { '-' },
+            if seg.initprot & VM_PROT_EXECUTE != 0 { 'x' } else { '-' },
+            seg.fileoff,
+            seg.filesize,
+            if seg.vmsize > seg.filesize { " (bss zero-filled)" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+/// An image mapped into the user window, without any stack or relocation work.
+#[derive(Clone, Copy)]
+pub struct MappedImage {
+    pub header: MachHeader64,
+    /// Runtime address of the mach header (`__TEXT` start).
+    pub image_base: u64,
+    pub slide: u64,
+    /// Entry point: `LC_MAIN` (`__TEXT.vmaddr + entryoff`) or `LC_UNIXTHREAD`.
+    pub entry: u64,
+    pub segments: usize,
+    pub pages: usize,
+    pub filetype: u32,
+}
+
+/// Parse a thin or fat Mach-O (`fat.rs` slice selection) and map it at
+/// `image_base`, which must be page-aligned inside the user window.
+///
+/// This is the shared front half of both load paths: the Milestone 2C program
+/// loader continues with fixups/stack, while the dynamic-linker path hands the
+/// rest to `/usr/lib/dyld`.
+///
+/// # Safety
+/// Must run at EL1 with the MMU up; the caller owns the address-space
+/// bookkeeping ([`vma::reset`] for a fresh window).
+pub unsafe fn map_image_only(bytes: &[u8], image_base: u64) -> Result<MappedImage, LoadError> {
+    let selected = fat::select_arm64_image(bytes)?;
+    let macho = MachOImage::parse(selected.bytes)?;
+    let plan = ImagePlan::of(&macho)?;
+    if image_base % PAGE_SIZE as u64 != 0
+        || image_base < USER_BASE
+        || image_base.saturating_add(plan.span) > USER_END
+    {
+        return Err(LoadError::BadAddr);
+    }
+    let slide = image_base.wrapping_sub(plan.preferred_base);
+    let mut mapped = 0usize;
+    map_segments_at(&macho, slide, &mut mapped)?;
+    let entry = macho
+        .entry_vmaddr_any()
+        .ok_or(LoadError::NoEntry)?
+        .wrapping_add(slide);
+    images::register(&macho, image_base, plan.span);
+    Ok(MappedImage {
+        header: macho.header,
+        image_base,
+        slide,
+        entry,
+        segments: plan.segments,
+        pages: mapped,
+        filetype: macho.header.filetype,
+    })
+}
+
 /// Bind an import name to a kernel-provided user stub, logging the resolution so
 /// the boot transcript shows what the relocation pass did.
 fn bind_symbol(name: &str) -> Option<u64> {
@@ -236,84 +405,29 @@ pub unsafe fn load_at(
     // Fresh address space bookkeeping for the new image.
     vma::reset();
 
-    // ---- collect the segments ----
-    let mut segs: [Option<(SegmentCommand64, &[u8])>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
-    let mut nsegs = 0usize;
-    for (seg, data) in macho.iter_segments() {
-        if nsegs >= MAX_SEGMENTS {
-            return Err(LoadError::TooManySegments);
-        }
-        segs[nsegs] = Some((seg, data));
-        nsegs += 1;
-    }
-
-    // ---- pick the ASLR slide ----
-    let mut preferred_base = 0u64;
-    let mut image_top = 0u64;
-    let mut saw_text = false;
-    for s in segs[..nsegs].iter().flatten() {
-        let (seg, _) = *s;
-        if seg.name() == "__TEXT" {
-            saw_text = true;
-        }
-        let is_guard = seg.filesize == 0 && seg.initprot == 0;
-        if is_guard {
-            continue;
-        }
-        if preferred_base == 0 || seg.vmaddr < preferred_base {
-            preferred_base = seg.vmaddr;
-        }
-        image_top = core::cmp::max(image_top, seg.vmaddr + seg.vmsize);
-    }
-    if !saw_text {
-        return Err(LoadError::NoText);
-    }
-    if preferred_base == 0 || image_top <= preferred_base {
-        return Err(LoadError::BadAddr);
-    }
-    let span = page_align_up(image_top - preferred_base);
+    // ---- segment layout + ASLR slide ----
+    let plan = ImagePlan::of(&macho)?;
+    let nsegs = plan.segments;
     let image_base = match fixed_base {
         Some(b) => {
-            if b % PAGE_SIZE as u64 != 0 || b < USER_BASE || b + span > USER_END {
+            if b % PAGE_SIZE as u64 != 0
+                || b < USER_BASE
+                || b.saturating_add(plan.span) > USER_END
+            {
                 return Err(LoadError::BadAddr);
             }
             b
         }
-        None => preferred_base.wrapping_add(choose_slide(preferred_base, span)),
+        None => plan
+            .preferred_base
+            .wrapping_add(choose_slide(plan.preferred_base, plan.span)),
     };
-    let slide = image_base.wrapping_sub(preferred_base);
+    let slide = image_base.wrapping_sub(plan.preferred_base);
+    images::register(&macho, image_base, plan.span);
 
     // ---- map every segment ----
     let mut mapped = 0usize;
-    for s in segs[..nsegs].iter().flatten() {
-        let (seg, data) = *s;
-        let is_guard = seg.filesize == 0 && seg.initprot == 0;
-        if is_guard {
-            crate::println!(
-                "> exec: {:<14} vmaddr 0x{:x}..0x{:x} guard (reserved, not mapped)",
-                seg.name(),
-                seg.vmaddr,
-                seg.vmaddr.wrapping_add(seg.vmsize)
-            );
-            continue;
-        }
-        if seg.vmsize == 0 {
-            continue;
-        }
-        let start = map_segment(&seg, data, slide, &mut mapped)?;
-        crate::println!(
-            "> exec: {:<14} [0x{:08x}..0x{:08x}) {}{}{} file={:#x}+{:#x}{}",
-            seg.name(),
-            start,
-            page_align_up(seg.vmaddr + slide + seg.vmsize),
-            if seg.initprot & VM_PROT_READ != 0 { 'r' } else { '-' },
-            if seg.initprot & VM_PROT_WRITE != 0 { 'w' } else { '-' },
-            if seg.initprot & VM_PROT_EXECUTE != 0 { 'x' } else { '-' },
-            seg.fileoff,
-            seg.filesize,
-            if seg.vmsize > seg.filesize { " (bss zero-filled)" } else { "" }
-        );
-    }
+    map_segments_at(&macho, slide, &mut mapped)?;
 
     // ---- syscall stub page ----
     let stub_pages = stubs::install();
@@ -357,8 +471,7 @@ pub unsafe fn load_at(
     }
 
     // ---- write-protect the relocated constant data ----
-    for s in segs[..nsegs].iter().flatten() {
-        let (seg, _) = *s;
+    for (seg, _) in macho.iter_segments() {
         let readonly_after_reloc =
             seg.name() == "__DATA_CONST" || seg.flags & SG_READ_ONLY != 0;
         if !readonly_after_reloc || seg.vmsize == 0 {
@@ -389,127 +502,34 @@ pub unsafe fn load_at(
     // ---- initial stack ----
     let stacksize = macho.entry_point().map(|e| e.stacksize).unwrap_or(0);
     let stack_pages = if stacksize == 0 {
-        DEFAULT_STACK_PAGES
+        stack::DEFAULT_STACK_PAGES
     } else {
         ((stacksize as usize) / PAGE_SIZE).max(1)
     };
-    let (user_sp, argc, argv_ptr, envp_ptr) = build_initial_stack(argv, envp, "kitsune-test", stack_pages)?;
+    let exec_path = "kitsune-test";
+    let layout = stack::build(&stack::StackRequest {
+        argv,
+        envp,
+        apple: &[],
+        exec_path,
+        main_mach_header: None,
+        stack_pages,
+    })
+    .map_err(|_| LoadError::OutOfMemory)?;
 
     flush_tlb();
     Ok(LoadedImage {
         slide,
         image_base,
         entry,
-        user_sp,
-        argc,
-        argv: argv_ptr,
-        envp: envp_ptr,
+        user_sp: layout.sp,
+        argc: layout.argc,
+        argv: layout.argv,
+        envp: layout.envp,
         segments: nsegs,
         mapped_pages: mapped + stub_pages,
         fixups: stats,
     })
-}
-
-/// Lay out the initial process stack in the user window.
-///
-/// Returns `(sp, argc, argv_ptr, envp_ptr)` where `sp` points at the `argc`
-/// slot and is 16-byte aligned.
-unsafe fn build_initial_stack(
-    argv: &[&str],
-    envp: &[&str],
-    exec_path: &str,
-    stack_pages: usize,
-) -> Result<(u64, u64, u64, u64), LoadError> {
-    let stack_top = USER_END; // exclusive upper bound of the user window
-    let stack_base = stack_top - (stack_pages * PAGE_SIZE) as u64;
-
-    // 1. Map zeroed, EL0 read/write stack pages.
-    for i in 0..stack_pages {
-        let va = stack_base + (i * PAGE_SIZE) as u64;
-        let pa = alloc_pages(1).ok_or(LoadError::OutOfMemory)?;
-        if !map_user_page_at(va, pa, Attributes::USER_RW) {
-            return Err(LoadError::OutOfMemory);
-        }
-    }
-    if !vma::insert(Vma::new(
-        stack_base,
-        stack_top,
-        1 | 2,
-        VmaKind::Stack,
-        "stack",
-    )) {
-        return Err(LoadError::OutOfMemory);
-    }
-
-    // Write helpers that go through the translation tables (the kernel stack has
-    // no room for a 4 KiB scratch buffer).
-    unsafe fn put(va: u64, bytes: &[u8]) -> Option<()> {
-        let pa = crate::mm::paging::translate(va)?;
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), pa as *mut u8, bytes.len());
-        Some(())
-    }
-
-    // Grow downward from the top of the window.
-    let mut cur = stack_top - 16; // 16-byte alignment headroom at the very top
-
-    let push_str = |cur: &mut u64, s: &str| -> Option<u64> {
-        *cur -= s.len() as u64 + 1;
-        let va = *cur;
-        put(va, s.as_bytes())?;
-        put(va + s.len() as u64, &[0u8])?;
-        Some(va)
-    };
-    let push_u64 = |cur: &mut u64, v: u64| -> Option<u64> {
-        *cur -= 8;
-        let va = *cur;
-        put(va, &v.to_le_bytes())?;
-        Some(va)
-    };
-    let oom = || LoadError::OutOfMemory;
-
-    // ---- string area (highest addresses) ----
-    let exec_path_va = push_str(&mut cur, exec_path).ok_or_else(oom)?;
-    cur &= !7;
-    let mut envp_vas = [0u64; MAX_VEC];
-    let envc = envp.len().min(MAX_VEC);
-    for i in 0..envc {
-        envp_vas[i] = push_str(&mut cur, envp[i]).ok_or_else(oom)?;
-    }
-    cur &= !7;
-    let mut argv_vas = [0u64; MAX_VEC];
-    let argc = argv.len().min(MAX_VEC);
-    for i in 0..argc {
-        argv_vas[i] = push_str(&mut cur, argv[i]).ok_or_else(oom)?;
-    }
-    cur &= !7;
-
-    // ---- apple[] + NULL (applev[0] = exec_path) ----
-    push_u64(&mut cur, 0).ok_or_else(oom)?;
-    push_u64(&mut cur, exec_path_va).ok_or_else(oom)?;
-    // ---- envp[] + NULL ----
-    push_u64(&mut cur, 0).ok_or_else(oom)?;
-    for i in (0..envc).rev() {
-        push_u64(&mut cur, envp_vas[i]).ok_or_else(oom)?;
-    }
-    // ---- argv[] + NULL ----
-    push_u64(&mut cur, 0).ok_or_else(oom)?;
-    for i in (0..argc).rev() {
-        push_u64(&mut cur, argv_vas[i]).ok_or_else(oom)?;
-    }
-
-    // ---- argc slot: SP points here and is 16-byte aligned ----
-    while (cur - 8) & 0xF != 0 {
-        cur -= 1;
-        put(cur, &[0u8]).ok_or_else(oom)?;
-    }
-    let sp = push_u64(&mut cur, argc as u64).ok_or_else(oom)?;
-
-    // Pointer values: argv[0] sits immediately above the argc slot.
-    let argv_ptr = sp + 8;
-    // envp[0] follows argv[] plus its NULL terminator.
-    let envp_ptr = argv_ptr + argc as u64 * 8 + 8;
-
-    Ok((sp, argc as u64, argv_ptr, envp_ptr))
 }
 
 // ---------------------------------------------------------------------------
@@ -581,7 +601,7 @@ pub unsafe fn run_test_program(fixed_base: Option<u64>) -> (i32, Option<LoadedIm
     // Clear any stale exit request, then drop to EL0. Control returns here
     // (via the vector longjmp) once the program calls exit().
     crate::arch::clear_exit_request();
-    crate::arch::run_user(img.entry, img.user_sp, img.argc, img.argv, img.envp);
+    crate::arch::run_user(img.entry, img.user_sp, img.argc, img.argv, img.envp, 0);
 
     let status = core::ptr::read_volatile(
         core::ptr::addr_of!(crate::arch::vectors::user_exit_code) as *const u32,

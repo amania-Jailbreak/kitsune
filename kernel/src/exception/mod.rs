@@ -16,6 +16,26 @@ pub use esr::{ExceptionClass, decode_ec};
 /// Global count of exceptions handled (useful for smoke tests / IRQ loop).
 static mut EXCEPTION_COUNT: u64 = 0;
 
+/// User status recorded when an EL0 fault terminates a traced image
+/// (128 + `SIGSEGV`, the conventional wait status).
+pub const USER_FAULT_STATUS: i32 = 139;
+
+/// When set, a synchronous exception from EL0 that is not an `svc` logs a trace
+/// record and ends the user context instead of halting the kernel.
+static mut USER_FAULT_RECOVERY: bool = false;
+
+/// Enable or disable EL0 fault recovery (used around traced image runs).
+pub fn set_user_fault_recovery(on: bool) {
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(USER_FAULT_RECOVERY), on);
+    }
+}
+
+/// True while EL0 fault recovery is enabled.
+pub fn user_fault_recovery() -> bool {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(USER_FAULT_RECOVERY)) }
+}
+
 #[inline]
 pub fn exception_count() -> u64 {
     unsafe { EXCEPTION_COUNT }
@@ -47,7 +67,15 @@ pub unsafe extern "C" fn rust_exception_handler(
             // If this is an SVC from AArch64 (lower EL) we route to the syscall
             // dispatcher; the selector in x16 picks BSD (>=0) vs Mach (<0).
             if ec == ExceptionClass::Svc64 && is_user {
-                crate::syscall::dispatch_from_frame(frame);
+                let sel = crate::syscall::selector_from_esr(frame.esr, frame.x16());
+                crate::syscall::dispatch_from_frame(frame, sel);
+                return;
+            }
+            // While a foreign image is being traced, an EL0 fault is reported
+            // and the image is ended instead of halting the kernel.
+            if is_user && user_fault_recovery() {
+                crate::syscall::trace::user_fault(frame, ec.name());
+                crate::arch::request_user_exit(USER_FAULT_STATUS);
                 return;
             }
             // Otherwise it is a fault/trap: dump the frame. For a

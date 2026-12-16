@@ -3,16 +3,16 @@
  *
  * C signature:
  *   void enter_user(u64 entry, u64 user_sp, u64 argc,
- *                   u64 argv, u64 envp, u64 kernel_resume_fn);
- *   x0=entry, x1=user_sp, x2=argc, x3=argv, x4=envp, x5=kernel_resume_fn
+ *                   u64 argv, u64 envp, u64 apple);
+ *   x0=entry, x1=user_sp, x2=argc, x3=argv, x4=envp, x5=apple
  *
  * We remember the current kernel stack pointer and the resume function so that
  * an `exit` syscall can abandon the user context and come back here. Then we
  * set up EL0 state and eret.
  *
  * User register contract (arm64_process_entry):
- *   SP = initial_user_sp (16-byte aligned), x0=argc, x1=argv, x2=envp,
- *   x3=apple(NULL), x4..x7=0, PC=entry, PSTATE=EL0t (SPSR=0).
+ *   SP = initial_user_sp, x0=argc, x1=argv, x2=envp, x3=apple, x4..x7=0,
+ *   PC=entry, PSTATE=EL0t (SPSR=0).
  *
  * Licence: MIT OR Apache-2.0.
  */
@@ -46,14 +46,15 @@ enter_user:
     mov x6, #0
     msr spsr_el1, x6
 
-    /* Move user args into place: x0=argc, x1=argv, x2=envp, x3=NULL. */
+    /* Move user args into place: x0=argc, x1=argv, x2=envp, x3=apple. */
     mov x8, x2                  /* argc */
     mov x9, x3                  /* argv */
     mov x10, x4                 /* envp */
+    mov x11, x5                 /* apple */
     mov x0, x8
     mov x1, x9
     mov x2, x10
-    mov x3, #0
+    mov x3, x11
     mov x4, #0
     mov x5, #0
     mov x6, #0

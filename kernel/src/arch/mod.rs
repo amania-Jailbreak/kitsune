@@ -18,7 +18,7 @@ pub use saved_state::ArmSavedState64;
 extern "C" {
     /// Drop to EL0 and start the user program. Never returns normally: an
     /// `exit` syscall resumes at `kernel_resume_fn`.
-    fn enter_user(entry: u64, user_sp: u64, argc: u64, argv: u64, envp: u64);
+    fn enter_user(entry: u64, user_sp: u64, argc: u64, argv: u64, envp: u64, apple: u64);
 }
 
 /// Drop to EL0 and run the user image.
@@ -28,8 +28,15 @@ extern "C" {
 ///
 /// # Safety
 /// User pages for `entry`/`user_sp` must be mapped EL0-accessible.
-pub unsafe fn run_user(entry: u64, user_sp: u64, argc: u64, argv: u64, envp: u64) {
-    enter_user(entry, user_sp, argc, argv, envp);
+pub unsafe fn run_user(
+    entry: u64,
+    user_sp: u64,
+    argc: u64,
+    argv: u64,
+    envp: u64,
+    apple: u64,
+) {
+    enter_user(entry, user_sp, argc, argv, envp, apple);
 }
 
 /// Reset the user-exit request flag (cleared by enter_user too).

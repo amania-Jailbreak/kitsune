@@ -402,6 +402,52 @@ const _: () = {
 };
 
 // ===========================================================================
+// Mach-O: thread command header (LC_THREAD / LC_UNIXTHREAD: size 16)
+// ===========================================================================
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UnixThreadCommand {
+    pub cmd: u32,     // 0
+    pub cmdsize: u32, // 4
+    pub flavor: u32,  // 8   (ARM_THREAD_STATE64 = 6)
+    pub count: u32,   // 12  (ARM_THREAD_STATE64_COUNT = 68)
+}
+const _: () = {
+    use core::mem::{offset_of, size_of, align_of};
+    assert!(size_of::<UnixThreadCommand>() == 16);
+    assert!(align_of::<UnixThreadCommand>() == 4);
+    assert!(offset_of!(UnixThreadCommand, cmd) == 0);
+    assert!(offset_of!(UnixThreadCommand, cmdsize) == 4);
+    assert!(offset_of!(UnixThreadCommand, flavor) == 8);
+    assert!(offset_of!(UnixThreadCommand, count) == 12);
+};
+
+// ===========================================================================
+// arm_thread_state64_t (size 272, align 8) — the LC_UNIXTHREAD payload
+// ===========================================================================
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ArmThreadState64 {
+    pub x: [u64; 29], // 0..232
+    pub fp: u64,      // 232
+    pub lr: u64,      // 240
+    pub sp: u64,      // 248
+    pub pc: u64,      // 256
+    pub cpsr: u32,    // 264
+    pub _pad: u32,    // 268
+}
+const _: () = {
+    use core::mem::{offset_of, size_of, align_of};
+    assert!(size_of::<ArmThreadState64>() == 272);
+    assert!(align_of::<ArmThreadState64>() == 8);
+    assert!(offset_of!(ArmThreadState64, fp) == 232);
+    assert!(offset_of!(ArmThreadState64, lr) == 240);
+    assert!(offset_of!(ArmThreadState64, sp) == 248);
+    assert!(offset_of!(ArmThreadState64, pc) == 256);
+    assert!(offset_of!(ArmThreadState64, cpsr) == 264);
+};
+
+// ===========================================================================
 // Mach-O: dylinker_command (size 12, align 4; followed by lc_str payload)
 // ===========================================================================
 #[repr(C)]

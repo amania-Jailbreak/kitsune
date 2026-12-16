@@ -52,6 +52,8 @@ pub extern "C" fn kernel_main() -> ! {
     // 5. Install the demo handlers and report dispatcher table status.
     syscall::bsd::install_demo_handlers();
     syscall::mach::install_demo_handlers();
+    // Milestone 3A: the surface a dynamic linker bootstraps through.
+    syscall::dyld_init::install();
     syscall::selftest();
     syscall::dispatch_selftest();
 
@@ -144,7 +146,14 @@ pub extern "C" fn kernel_main() -> ! {
     uart::flush();
     let _ = kmod_ok;
 
-    // 10. Exercise the EL1 exception vector table + register-frame dump.
+    // 10. Milestone 3A: universal Mach-O slice selection, dynamic-linker load,
+    //     dyld launch stack and the traced syscall/Mach-trap surface.
+    println!();
+    let exec_3a = unsafe { crate::exec::dyld::run() };
+    uart::flush();
+    let _ = exec_3a;
+
+    // 11. Exercise the EL1 exception vector table + register-frame dump.
     crate::exception::trigger_breakpoint_selftest();
 
     println!("[boot] Kitsune foundation initialised. Entering idle loop.");

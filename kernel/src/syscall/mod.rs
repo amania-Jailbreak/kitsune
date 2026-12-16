@@ -30,8 +30,11 @@ use crate::abi::errno;
 use crate::arch::saved_state::{self, ArmSavedState64};
 
 pub mod bsd;
+pub mod dyld_init;
 pub mod mach;
 pub mod mach_vm;
+pub mod trace;
+pub mod vfs;
 
 /// Outcome of one syscall: either a value (carry clear) or an errno (carry set).
 #[repr(C)]
@@ -121,40 +124,98 @@ fn lookup_mach(index: u32) -> Option<MachHandler> {
     }
 }
 
-/// Dispatch from a saved exception frame (called by the exception layer for
-/// an SVC #0x80 from a lower EL). Writes the result back into the frame.
-pub fn dispatch_from_frame(frame: &mut ArmSavedState64) {
-    let selector = frame.x16() as i64;
+/// Which table the `svc` selector chose.
+///
+/// `mach_traps.jsonl` (`mach_trap_dispatch.svc_number_routing`) fixes the rule:
+/// the `svc` immediate decides the path — negative selects the Mach trap table
+/// with `index = -number`, zero or positive selects the BSD table whose number
+/// lives in `x16` regardless of the immediate. The immediates `-3`/`-4`
+/// (`pre_table_negative_traps`) are answered before the table is consulted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selector {
+    /// BSD syscall number (from `x16`).
+    Bsd(u32),
+    /// Mach trap index (from the negated immediate).
+    Mach(u32),
+    /// `svc #-3`: absolute time in `x0`.
+    AbsoluteTime,
+    /// `svc #-4`: continuous time in `x0`.
+    ContinuousTime,
+}
+
+/// `ESR_EL1.EC` for an `SVC` taken from AArch64 (`arm64_mmu_exceptions.jsonl`).
+const EC_SVC64: u64 = 0x15;
+
+/// Decode the selector from `ESR_EL1` and the caller's `x16`.
+///
+/// A frame that did not come from an `svc` (the synthetic self-test frames of
+/// the earlier milestones) falls back to the sign of `x16`.
+pub fn selector_from_esr(esr: u64, x16: u64) -> Selector {
+    if (esr >> 26) & 0x3f == EC_SVC64 {
+        let imm = (esr & 0xffff) as u16 as i16;
+        return match imm {
+            -3 => Selector::AbsoluteTime,
+            -4 => Selector::ContinuousTime,
+            n if n < 0 => Selector::Mach(n.unsigned_abs() as u32),
+            _ => Selector::Bsd(x16 as u32),
+        };
+    }
+    let v = x16 as i64;
+    if v >= 0 {
+        Selector::Bsd(v as u32)
+    } else {
+        Selector::Mach(v.unsigned_abs() as u32)
+    }
+}
+
+/// True when a handler is registered for the BSD number.
+pub fn has_bsd(number: u32) -> bool {
+    lookup_bsd(number).is_some()
+}
+
+/// True when a handler is registered for the Mach trap index.
+pub fn has_mach(index: u32) -> bool {
+    lookup_mach(index).is_some()
+}
+
+/// Dispatch one call selected by [`selector_from_esr`] and write the result
+/// back into `frame`.
+///
+/// Arguments are `x0..x7`; the BSD result goes to `x0` with carry set on error
+/// (`10_syscall_abi.jsonl`, `11_errno_convention.jsonl`). A Mach trap with no
+/// registered slot answers `KERN_INVALID_ARGUMENT`, per the routing record's
+/// `invalid_index` rule.
+pub fn dispatch_from_frame(frame: &mut ArmSavedState64, sel: Selector) {
+    let elr = frame.pc;
     let args: [u64; 8] = [
         frame.x[0], frame.x[1], frame.x[2], frame.x[3],
         frame.x[4], frame.x[5], frame.x[6], frame.x[7],
     ];
 
-    if selector >= 0 {
-        let number = selector as u32;
-        let res = dispatch_bsd(number, &args);
-        apply_result(frame, res);
-    } else {
-        // Mach trap: index = abs(selector)
-        let index = (-selector) as u32;
-        let ret = dispatch_mach(index, &args, &mut |frame, v| {
-            frame.set_x0(v);
-        });
-        // Mach traps use a 32-bit return convention with no carry flag.
-        frame.set_x0(ret.value);
-        if ret.error {
-            // For a Mach trap the failure is expressed in the return value
-            // itself (kern_return_t / mach_msg_return_t); do not set carry.
+    match sel {
+        Selector::Bsd(number) => {
+            let handled = has_bsd(number);
+            let res = dispatch_bsd(number, &args);
+            trace::record_bsd(number, &args, elr, res.value, res.error, handled);
+            apply_result(frame, res);
+        }
+        Selector::Mach(index) => {
+            let handled = has_mach(index);
+            let value = match dispatch_mach(index, &args) {
+                Some(v) => v,
+                None => crate::mm::vm::kern_return::INVALID_ARGUMENT as u64,
+            };
+            trace::record_mach(index, &args, elr, value, handled);
+            // Mach traps carry the status in x0 and never set carry.
+            frame.set_x0(value);
+        }
+        Selector::AbsoluteTime | Selector::ContinuousTime => {
+            // The kernel has no boot-time offset yet, so both report the counter.
+            frame.set_x0(crate::arch::cpu::cntpct_el0());
         }
     }
     // NOTE: for AArch64 SVC, ELR_EL1 already holds the address of the
     // instruction *after* the SVC, so we must NOT advance pc here.
-}
-
-/// Result of a Mach trap dispatch (we keep the flag for symmetry).
-pub struct MachRet {
-    value: u64,
-    error: bool,
 }
 
 fn apply_result(frame: &mut ArmSavedState64, res: SyscallResult) {
@@ -172,23 +233,21 @@ pub fn dispatch_bsd(number: u32, args: &[u64; 8]) -> SyscallResult {
     if let Some(h) = lookup_bsd(number) {
         return h(args);
     }
-    // No handler registered: the spec's table is kernel-side; until a module
-    // registers one we return ENOSYS (for numbers that are even *defined*) or
-    // ENOSYS too for unknown ones (do not leak table membership).
+    // No handler registered: numbers that the spec defines but this kernel does
+    // not implement, and numbers it does not define at all, both answer ENOSYS.
     let _ = dispatch::bsd_lookup(number);
     SyscallResult::err(errno::ENOSYS)
 }
 
-/// Dispatch a Mach trap by index (abs of the negative x16 selector).
-pub fn dispatch_mach(index: u32, args: &[u64; 8], _set_x0: &mut dyn FnMut(&mut ArmSavedState64, u64)) -> MachRet {
+/// Dispatch a Mach trap by index (`abs` of the negative selector).
+///
+/// `None` means the slot is empty, which the caller turns into
+/// `KERN_INVALID_ARGUMENT` after logging the call.
+pub fn dispatch_mach(index: u32, args: &[u64; 8]) -> Option<u64> {
     if index > MACH_TRAP_MAX {
-        return MachRet { value: 4, error: true }; // KERN_INVALID_ARGUMENT
+        return None;
     }
-    if let Some(h) = lookup_mach(index) {
-        return MachRet { value: h(args), error: false };
-    }
-    // Unimplemented trap: return a generic failure code (kern_return_t failure).
-    MachRet { value: 5, error: true }
+    lookup_mach(index).map(|h| h(args))
 }
 
 /// Drive the BSD virtual-memory handlers (`mmap` #197, `mprotect` #74,
@@ -210,7 +269,7 @@ pub fn vm_dispatch_selftest() {
     mmap_frame.x[3] = 0x1002; // MAP_ANON | MAP_PRIVATE
     mmap_frame.x[4] = u64::MAX; // fd = -1
     mmap_frame.x[5] = 0;
-    dispatch_from_frame(&mut mmap_frame);
+    dispatch_from_frame(&mut mmap_frame, Selector::Bsd(197));
     let base = mmap_frame.x[0];
     let mapped_ok = (mmap_frame.cpsr & (saved_state::PSR_C as u32)) == 0 && base != 0;
     println!("[syscall] -> x0={:#x} carry={}", base, !mapped_ok);
@@ -221,7 +280,7 @@ pub fn vm_dispatch_selftest() {
     prot_frame.x[0] = base;
     prot_frame.x[1] = 8192;
     prot_frame.x[2] = 1; // PROT_READ
-    dispatch_from_frame(&mut prot_frame);
+    dispatch_from_frame(&mut prot_frame, Selector::Bsd(74));
     let prot_ok = (prot_frame.cpsr & (saved_state::PSR_C as u32)) == 0;
     println!("[syscall] -> x0={} carry={}", prot_frame.x[0], !prot_ok);
 
@@ -231,7 +290,7 @@ pub fn vm_dispatch_selftest() {
     munmap_frame.x[16] = 73;
     munmap_frame.x[0] = base;
     munmap_frame.x[1] = 8192;
-    dispatch_from_frame(&mut munmap_frame);
+    dispatch_from_frame(&mut munmap_frame, Selector::Bsd(73));
     let after = crate::mm::paging::frames_in_use();
     let unmap_ok = (munmap_frame.cpsr & (saved_state::PSR_C as u32)) == 0 && after + 2 == before;
     println!(
@@ -247,7 +306,7 @@ pub fn vm_dispatch_selftest() {
     again_frame.x[16] = 73;
     again_frame.x[0] = base;
     again_frame.x[1] = 8192;
-    dispatch_from_frame(&mut again_frame);
+    dispatch_from_frame(&mut again_frame, Selector::Bsd(73));
     let err_ok = (again_frame.cpsr & (saved_state::PSR_C as u32)) != 0
         && again_frame.x[0] as i32 == errno::EINVAL;
     println!(
@@ -297,7 +356,7 @@ pub fn dispatch_selftest() {
     let mut bsd_frame = ArmSavedState64::zeroed();
     bsd_frame.x[16] = 20; // getpid
     bsd_frame.pc = 0x1_0000_0000;
-    dispatch_from_frame(&mut bsd_frame);
+    dispatch_from_frame(&mut bsd_frame, Selector::Bsd(20));
     println!(
         "> syscall: synthetic BSD getpid -> x0={} carry={}",
         bsd_frame.x[0],
@@ -307,7 +366,7 @@ pub fn dispatch_selftest() {
     // --- BSD path failure: x16 = 999 (unimplemented) ---
     let mut err_frame = ArmSavedState64::zeroed();
     err_frame.x[16] = 999;
-    dispatch_from_frame(&mut err_frame);
+    dispatch_from_frame(&mut err_frame, Selector::Bsd(999));
     println!(
         "> syscall: synthetic BSD #999 -> x0={} (ENOSYS={}) carry={}",
         err_frame.x[0],
@@ -321,7 +380,7 @@ pub fn dispatch_selftest() {
     efault_frame.x[0] = 1; // fd = stdout
     efault_frame.x[1] = 0xdead_0000; // not a user-mapped address
     efault_frame.x[2] = 8; // nbyte
-    dispatch_from_frame(&mut efault_frame);
+    dispatch_from_frame(&mut efault_frame, Selector::Bsd(4));
     println!(
         "> syscall: synthetic write(bad ptr) -> x0={} (EFAULT={}) carry={}",
         efault_frame.x[0],
@@ -332,7 +391,7 @@ pub fn dispatch_selftest() {
     // --- Mach path: x16 = -28 (task_self_trap) ---
     let mut mach_frame = ArmSavedState64::zeroed();
     mach_frame.x[16] = (-28i64) as u64;
-    dispatch_from_frame(&mut mach_frame);
+    dispatch_from_frame(&mut mach_frame, Selector::Mach(28));
     println!(
         "> syscall: synthetic Mach task_self_trap -> x0={:#x}",
         mach_frame.x[0]

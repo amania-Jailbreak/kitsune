@@ -11,6 +11,7 @@ use crate::abi::constants::*;
 use crate::abi::structs::*;
 use core::mem::size_of;
 
+pub mod fat;
 pub mod fixups;
 
 /// Maximum number of load commands we walk before bailing (safety).
@@ -111,6 +112,79 @@ impl<'a> MachOImage<'a> {
         let text = self.find_segment("__TEXT")?;
         let ep = self.entry_point()?;
         Some(text.vmaddr.wrapping_add(ep.entryoff))
+    }
+
+    /// Locate `LC_LOAD_DYLINKER` and return the dynamic-linker path it names.
+    ///
+    /// `dylinker_command.name` is an `lc_str`: a byte offset from the start of
+    /// the command to a NUL-terminated string inside the same command.
+    pub fn dylinker(&self) -> Option<&'a str> {
+        for c in self.commands() {
+            if c.cmd != LC_LOAD_DYLINKER {
+                continue;
+            }
+            let lc = read_struct::<DylinkerCommand>(c.data, 0)?;
+            let name_off = lc.name as usize;
+            if name_off >= c.data.len() {
+                return None;
+            }
+            let tail = &c.data[name_off..];
+            let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            return core::str::from_utf8(&tail[..len]).ok();
+        }
+        None
+    }
+
+    /// Locate `LC_ID_DYLINKER` and return the path a linker names itself with.
+    pub fn id_dylinker(&self) -> Option<&'a str> {
+        for c in self.commands() {
+            if c.cmd != LC_ID_DYLINKER {
+                continue;
+            }
+            let lc = read_struct::<DylinkerCommand>(c.data, 0)?;
+            let name_off = lc.name as usize;
+            if name_off >= c.data.len() {
+                return None;
+            }
+            let tail = &c.data[name_off..];
+            let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+            return core::str::from_utf8(&tail[..len]).ok();
+        }
+        None
+    }
+
+    /// Locate `LC_UNIXTHREAD` (or `LC_THREAD`) and decode its arm64 thread state.
+    ///
+    /// A dynamic linker carries its entry point here instead of an `LC_MAIN`:
+    /// the command holds a `thread_command` header (cmd, cmdsize, flavor,
+    /// count) followed by `count * 4` bytes of state. Only
+    /// `ARM_THREAD_STATE64` (flavor 6, 68 words = 272 bytes) is accepted.
+    pub fn unixthread(&self) -> Option<ArmThreadState64> {
+        for c in self.commands() {
+            if c.cmd != LC_UNIXTHREAD && c.cmd != LC_THREAD {
+                continue;
+            }
+            let tc = read_struct::<UnixThreadCommand>(c.data, 0)?;
+            if tc.flavor != ARM_THREAD_STATE64 || tc.count < ARM_THREAD_STATE64_COUNT {
+                continue;
+            }
+            if let Some(state) = read_struct::<ArmThreadState64>(c.data, size_of::<UnixThreadCommand>()) {
+                return Some(state);
+            }
+        }
+        None
+    }
+
+    /// Entry point of any image kind: `LC_MAIN` (added to `__TEXT.vmaddr`) when
+    /// present, otherwise the `LC_UNIXTHREAD` PC.
+    ///
+    /// A dylinker has no `LC_MAIN`, so its entry only comes from the thread
+    /// state; an `MH_EXECUTE` normally has `LC_MAIN` only.
+    pub fn entry_vmaddr_any(&self) -> Option<u64> {
+        if let Some(vm) = self.entry_vmaddr() {
+            return Some(vm);
+        }
+        self.unixthread().map(|t| t.pc)
     }
 
     /// Iterate `LC_SEGMENT_64` commands, yielding the parsed header plus the

@@ -14,7 +14,7 @@ against the specifications in `../specs/`.
 | ABI `#[repr(C)]` structs (with offset asserts) | `src/abi/structs.rs` | `abi_structs`, `macho_loader`, `mach_ipc_vm` |
 | Constants (LC_*, MH_*, vm_prot, msgh_bits, errno…) | `src/abi/constants.rs`, `src/abi/errno.rs` | spec tables |
 | BSD/Mach syscall & trap dispatch tables | `src/abi/dispatch.rs` | `bsd_syscalls_extended`, `mach_traps` |
-| Syscall dispatcher (x16≥0 BSD / x16<0 Mach) | `src/syscall/{mod,bsd,mach}.rs` | `10_syscall_abi`, `11_errno_convention` |
+| Syscall dispatcher (`svc` immediate selects BSD/Mach, number in `x16`) | `src/syscall/{mod,bsd,mach}.rs` | `10_syscall_abi`, `11_errno_convention`, `mach_traps` |
 | Mach-O 64-bit header/segment parser skeleton | `src/macho/mod.rs` | `macho_loader`, `21_image_headers` |
 
 ### Milestone 2A — MMU, EL0 and user-mode Mach-O execution
@@ -52,6 +52,25 @@ against the specifications in `../specs/`.
 | KPI symbol table, variadic `printk`/`_printk` formatter, `kmalloc`/`kfree`, `ioremap`, string helpers | `src/kmod/kpi.rs`, `src/kmod/kpi_printk.S` | Linux KPI names |
 | Module table, `init_module`/`cleanup_module` lifecycle, rollback | `src/kmod/mod.rs` | task brief |
 | Three `ET_REL` test objects generated at build time | `build.rs` | — |
+
+### Milestone 3A — universal Mach-O, dynamic-linker load and the `dyld` launch ABI
+
+| Area | Files | Spec source |
+|---|---|---|
+| Universal container reader: big-endian magic, `fat_arch` / `fat_arch_64` tables, bounds-checked slices, arm64 selection that prefers a non-`arm64e` slice | `src/macho/fat.rs` | `macho_loader` (`cputype_constants`, `cpusubtype_constants`); container layout defined by `build.rs` |
+| `LC_LOAD_DYLINKER` / `LC_ID_DYLINKER` names, `LC_UNIXTHREAD` thread-state entry, `LC_MAIN` entry | `src/macho/mod.rs`, `src/abi/structs.rs` | `dylinker_command`, `thread_command`, `thread_state_flavor`, `entry_point_command` |
+| Image mapping at an explicit base (`vmaddr + slide`), shared by the 2C and linker paths | `src/exec/mod.rs` | `segment_command_64.segment_mapping`, `initial_process_stack` |
+| Linker load, initial stack, traced bootstrap run | `src/exec/dyld.rs`, `src/exec/stack.rs` | `initial_stack_layout`, `apple_vector`, `apple_vector_rules`, `exec_stack_build`, `stack_alignment_rule`, `entry_transfer` |
+| Chained-fixups *inspection* (never applied on the linker path) | `src/macho/fixups.rs` (`inspect`) | `dyld_runtime_abi.chained_fixups_apply` |
+| `svc` selector decoding, `ENOSYS`/`KERN_INVALID_ARGUMENT` for empty slots | `src/syscall/mod.rs` | `mach_trap_dispatch`, `syscall_error_rules` |
+| Trace of every BSD/Mach call (number, `x0..x5`, caller `image+offset`) | `src/syscall/trace.rs`, `src/exec/images.rs` | task brief |
+| Bootstrap syscalls: `sysctl`/`sysctlbyname` over the spec MIB tree, `csops`, `open`/`pread`/`fstat64`/`close`/`fcntl` on an embedded file table, `kdebug_trace`, `getentropy` | `src/syscall/dyld_init.rs`, `src/syscall/vfs.rs` | `sysctl_mib`, `sysctl_resolution`, `csops_ops`, `cs_status_flags`, `kdebug_contract`, `bsd_syscalls_extended` |
+| Mach traps: port traps 26/27/28/29/50, kernel RPC VM traps 10/12/14, port allocate/deallocate | `src/syscall/dyld_init.rs` | `mach_traps` descriptor table, `mach_ipc_vm` results |
+| Universal containers + `MH_EXECUTE` / `MH_DYLINKER` images generated at build time | `build.rs` | — |
+
+Every constant on this path comes from a `specs/` record: the container magics are
+the only exception (`specs/` has no universal-binary record), and `build.rs` both
+writes and verifies the container layout the kernel parses.
 
 ## Layout guarantees
 
@@ -269,6 +288,78 @@ kmod: 2b-demo unloaded
 [kmod] MILESTONE 2B: PASS
 ```
 
+## Milestone 3A result
+
+```
+[exec] MILESTONE 2C: PASS
+[kmod] MILESTONE 2B: PASS
+[exec] Milestone 3A: universal Mach-O + dynamic linker bootstrap
+> fat: selftest PASS (3-slice container, indexes ok, arm64 preferred over arm64e)
+> fat: main FAT_MAGIC container, 4 slice(s), table=fat_arch(20B) endian=big
+> fat:   [0] arm      cputype=0xc       cpusubtype=0x0        offset=0x60   size=0x2100
+> fat:   [1] arm64_32 cputype=0x200000c cpusubtype=0x0        offset=0x2160 size=0x2100
+> fat:   [2] arm64e   cputype=0x100000c cpusubtype=0xff000002 offset=0x4260 size=0x2100
+> fat:   [3] arm64    cputype=0x100000c cpusubtype=0x0        offset=0x6360 size=0x2100
+> 3a: main selected slice [3] arm64 ... arm64e=false
+> 3a: main LC_LOAD_DYLINKER "/usr/lib/dyld"
+> 3a: main LC_MAIN entryoff=0x800 stacksize=0x0 -> entry 0x100000800
+> 3a: dyld LC_ID_DYLINKER "/usr/lib/dyld"
+> 3a: dyld LC_UNIXTHREAD flavor=ARM_THREAD_STATE64 pc=0x1000 ...
+> fixups: main v0 imports=0 (format 1, symbols_format 0) segs=4 chain_pages=1 multi=0 ptr_formats=[1] applicable
+> 3a: main base=0x10000000  slide=0xffffffff10000000 entry=0x10000800 segments=4 pages=3
+> 3a: linker base=0x11000000 slide=0x11000000       entry=0x11001000 (linker+0x1000) segments=3 pages=4
+> 3a: stack [0x13ffc000..0x14000000) 4 page(s), arg_bytes=368
+> 3a: sp=0x13fffe78 argc_slot=0x13fffe80 argv=0x13fffe88 envp=0x13fffe98 apple=0x13fffea8 main_executable_mh=0x13fffe78
+> 3a: stack readback: [sp]=0x10000000 [sp+8]=1 argv[0]="/usr/bin/true" argv[1]=0x0 envp[1]=0x0
+                    apple[0]="executable_path=/usr/bin/true" apple[8]=0x0
+> 3a: stack layout matches initial_stack_layout (8-byte aligned, main_executable_mh lowest, argc at sp+8)
+> 3a: apple[1] = "pfz=0xfffffc000"
+> 3a: apple[2] = "stack_guard=0x42001b"
+> 3a: apple[3] = "malloc_entropy=0x8496360000,0xa5a55a5ac3817727"
+> 3a: apple[4] = "ptr_munge=0x3600000000008496"
+> 3a: apple[5] = "main_stack=0x13fffff0,0x3ff0,0x13ffc000,0x4000"
+> 3a: apple[6] = "th_port=0x2001"
+> 3a: apple[7] = "security_config=0x0"
+kitsune: dylinker started (embedded MH_DYLINKER)
+[trace] bsd #4   write(0x1, 0x11001800, 0x31, ...) <- dyld+0x1038 -> 0x31
+[trace] bsd #999 ?(...) <- dyld+0x1048 UNIMPLEMENTED -> errno 78
+[sysctl] undefined MIB [99,99] namelen=2 -> ENOENT
+[trace] bsd #202 sysctl(0x13fffe68, 0x2, ...) <- dyld+0x107c -> errno 2
+[sysctl] name="kern.ostype" -> served
+[trace] bsd #274 sys_sysctlbyname(0x11001834, 0xb, ...) <- dyld+0x10b0 -> 0x0
+[trace] mach -28  task_self_trap(...) <- dyld+0x10c0 -> 0x3001
+[trace] mach -60  ?(...) <- dyld+0x10cc UNIMPLEMENTED -> 0x4
+[vfs] open("/usr/lib/dyld", flags=0x0) -> fd 3
+[trace] bsd #5   open(0x11001840, ...) <- dyld+0x10e8 -> 0x3
+[trace] bsd #339 sys_fstat64(0x3, ...) <- dyld+0x1104 -> 0x0
+[trace] bsd #153 pread(0x3, 0x13fffe68, 0x10, 0x0, ...) <- dyld+0x1120 -> 0x10
+[trace] bsd #6   sys_close(0x3, ...) <- dyld+0x113c -> 0x0
+[trace] bsd #1   exit(0x0, ...) <- dyld+0x114c -> 0x0
+[trace] totals: bsd 9 call(s) (1 unimplemented), mach 2 call(s) (1 unimplemented), faults 0
+> 3a: __DATA_CONST chain left un-applied: file=0x1000 runtime=0x1000 (deferred to the linker)
+[exec] 3a checks: slices/headers=true, stack=true, deferral=true, traced calls=true, exit=true
+[exec] MILESTONE 3A: PASS
+```
+
+### Embedded 3A images
+
+`build.rs` emits two universal containers (`kitsune_main.fat`, `kitsune_dyld.fat`)
+with four slices each — `CPU_TYPE_ARM`, `CPU_TYPE_ARM64_32`, an `arm64e` slice and
+a plain `arm64` slice, in that order — so a selector that takes the first arm64
+slice, or ignores `cpusubtype`, fails.
+
+* main executable (`MH_EXECUTE`): `__PAGEZERO` guard, `__TEXT` (entry code),
+  `__DATA_CONST` holding one raw `dyld_chained_ptr_arm64e_rebase`, `__LINKEDIT`
+  with a real fixups blob (`segs=4`, one chain page), `LC_LOAD_DYLINKER
+  /usr/lib/dyld` and `LC_MAIN`.
+* linker (`MH_DYLINKER`): `__TEXT` (code + strings), `__DATA` (zero-fill),
+  `__LINKEDIT`, `LC_ID_DYLINKER`, `LC_DYLD_CHAINED_FIXUPS` and `LC_UNIXTHREAD`
+  (`ARM_THREAD_STATE64`, `pc=0x1000`). Its EL0 program checks the stack contract
+  it was handed and then exercises every path the milestone claims: a defined
+  syscall, an undefined number, an undefined MIB, a served `sysctlbyname` key, a
+  defined and an undefined Mach trap, and the embedded-file
+  `open`/`fstat64`/`pread`/`close` sequence before `exit(0)`.
+
 ## Notes / scope
 
 * The specs state syscall *handler bodies* and the number→handler mapping live in
@@ -293,6 +384,19 @@ kmod: 2b-demo unloaded
 * Variadic `printk` forwards the integer argument registers only: floating-point
   varargs are not passed through, and width/precision modifiers are accepted
   but ignored.
+* 3A deviations, all deliberate and visible in the transcript: the linker is
+  mapped at the window slot `0x1100_0000` rather than the reference layout's
+  `0x1_1000_0000`, because this kernel's TTBR0 user window is 64 MiB; `pfz=`
+  reports the spec's commpage base while the commpage page itself is not mapped;
+  and the universal-container layout is defined by `build.rs`, since `specs/`
+  has no record for one.
+* Syscall behaviour is trace-driven: a `sysctl` MIB or name that `specs/` does
+  not define is logged with its full MIB array or key and answered `ENOENT`; an
+  unregistered BSD number logs the call and returns `ENOSYS`; an empty Mach trap
+  slot logs the trap and returns `KERN_INVALID_ARGUMENT`. Nothing is guessed to
+  make a caller happy.
+* The initial stack is 8-byte aligned only (`stack_alignment_rule`): the kernel
+  performs no 16-byte rounding, leaving that to the linker after entry.
 
 ## Licence
 
