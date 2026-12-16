@@ -82,13 +82,19 @@ pub extern "C" fn kernel_main() -> ! {
         crypto.bt()
     );
     println!(
-        "> ID_AA64ISAR3_EL1={:#010x} (PACM={}) -> FEAT_PAuth_LR {}",
+        "> ID_AA64ISAR3_EL1={:#010x} (PACM={} CPA={}) -> FEAT_PAuth_LR {}, FEAT_CPA {}",
         crypto.isar3,
         crypto.pacm(),
+        crypto.cpa(),
         if crypto.pauth_lr() {
             "implemented"
         } else {
             "absent (the six LR forms are emulated at EL0)"
+        },
+        if crypto.cpa_implemented() {
+            "implemented"
+        } else {
+            "absent (the four pointer arithmetic words are emulated at EL0)"
         }
     );
     let ctl = cpu::read_sctlr_el1();
@@ -233,6 +239,15 @@ pub extern "C" fn kernel_main() -> ! {
     let pauth_lr_ok = unsafe { crate::exec::pauth_lr_run::run() };
     uart::flush();
     let _ = pauth_lr_ok;
+
+    // 11c. EC 0 dispatch: the four FEAT_CPA pointer arithmetic instructions and
+    //      the three system-register encodings of
+    //      `arm64_undefined_insn_emulation.jsonl`, run at EL0 to prove the
+    //      emulation rules and that an unmatched word still ends the context.
+    println!();
+    let ec0_ok = unsafe { crate::exec::undefined_run::run() };
+    uart::flush();
+    let _ = ec0_ok;
 
     // 12. External payload: when the build was pointed at a tree with
     //     `KITSUNE_PAYLOAD_DIR`, boot its executable through the payload VFS

@@ -14,6 +14,7 @@ against the specifications in `../specs/`.
 | EL0 architectural controls (`CPACR_EL1.FPEN`, `CNTKCTL_EL1.EL0PCTEN|EL0VCTEN`, `SCTLR_EL1.DZE|UCT`) | `src/arch/cpu.rs`, `src/boot/start.S` | ARMv8-A system-register definitions |
 | `FEAT_PAuth` / `FEAT_BTI` detection and EL0 opt-in (five 128-bit keys, `SCTLR_EL1.EnIA|EnIB|EnDA|EnDB`, `SCTLR_EL1.BT0`) | `src/arch/cpu.rs` | ARMv8.3-A / ARMv8.5-A system-register definitions |
 | `FEAT_PAuth_LR` degradation: the six link-register forms degrade to a no-op / return-to-`X30` instead of ending an EL0 context | `src/exception/pauth_lr.rs`, `src/exec/pauth_lr_run.rs` | `arm64_pauth_lr_emulation.jsonl` |
+| `EC 0` dispatch: `FEAT_CPA` `ADDPT`/`SUBPT`/`MADDPT`/`MSUBPT` and three undecoded system-register encodings, emulated at EL0 | `src/exception/{undefined,cpa}.rs`, `src/exec/undefined_run.rs` | `arm64_undefined_insn_emulation.jsonl`, `arm64_cpa_emulation.jsonl` |
 | ABI `#[repr(C)]` structs (with offset asserts) | `src/abi/structs.rs` | `abi_structs`, `macho_loader`, `mach_ipc_vm` |
 | Constants (LC_*, MH_*, vm_prot, msgh_bits, errno…) | `src/abi/constants.rs`, `src/abi/errno.rs` | spec tables |
 | BSD/Mach syscall & trap dispatch tables | `src/abi/dispatch.rs` | `bsd_syscalls_extended`, `mach_traps` |
@@ -155,9 +156,10 @@ Detection reads `ID_AA64ISAR1_EL1` (`APA` [7:4], `API` [11:8], `GPA` [27:24],
 `GPI` [31:28]), `ID_AA64ISAR2_EL1` (`GPA3` [11:8], `APA3` [15:12]) and
 `ID_AA64PFR1_EL1` (`BT` [3:0]); `PAuth` is present when any of the six
 authentication fields is non-zero, `BTI` when `BT` is non-zero. The same snapshot
-carries `ID_AA64ISAR3_EL1` (`PACM` [15:12]), which exists only when
-`FEAT_PAuth_LR` is implemented; it is used by the degradation path below, not by
-an enable step. Nothing is written on a CPU that reports the features absent, so
+carries `ID_AA64ISAR3_EL1` (`PACM` [15:12], which exists only when
+`FEAT_PAuth_LR` is implemented, and `CPA` [3:0] for `FEAT_CPA`); both are used by
+the emulation paths below, not by an enable step. Nothing is written on a CPU
+that reports the features absent, so
 an Armv8.0-A core keeps its old `SCTLR_EL1`. `ID_AA64ISAR2_EL1` is only defined
 from Armv8.4-A onwards and is read through its `S3_0_C0_C6_2` encoding;
 `ID_AA64ISAR3_EL1` likewise through `S3_0_C0_C6_3`, and both `cortex-a72` and
@@ -296,6 +298,125 @@ event itself: `EC=0`, `IL=1`, `ISS=0`, with `ELR_EL1` on the word rather than on
 the instruction after it. A traced payload that contains such words is affected
 in the same way: the skip is logged as `[trace] EL0 undefined instruction …` and
 the run continues, while every other undefined instruction still ends it.
+
+## `EC 0` dispatch: `FEAT_CPA` and three system-register encodings
+
+`arm64_undefined_insn_emulation.jsonl` is the entry point for an EL0 undefined
+instruction. It fixes a gate, an ordered dispatch table, and the group that must
+stay fatal; the two companion files carry the instruction semantics. Everything
+below comes from those three records.
+
+`exception::undefined::emulate` reads the word at `ELR_EL1` once, after the gate
+has passed, and walks the rows in order, stopping at the first match:
+
+| Order | Class | `mask` / `value` | Effect |
+|---|---|---|---|
+| 1 | `FEAT_PAuth_LR` (6 words) | `0xffffffff` / `0xffe0001f` pairs | see the previous section |
+| 2 | `ADDPT` | `0xffe0e000` / `0x9a002000` | `X[d] = X[n] + (X[m] << imm3)` |
+| 3 | `SUBPT` | `0xffe0e000` / `0xda002000` | `X[d] = X[n] - (X[m] << imm3)` |
+| 2b | `MADDPT` | `0xffe08000` / `0x9b600000` | `X[d] = X[a] + (X[n] * X[m])[63:0]` |
+| 3b | `MSUBPT` | `0xffe08000` / `0x9b608000` | `X[d] = X[a] - (X[n] * X[m])[63:0]` |
+| 4 | `MRS` of three encodings | `0xffffffe0` / `0xd53b4060`, `0xd53ef1a0`, `0xd53cfac0` | write zero to `Xt`, resume at `+4` |
+| 5 | `MSR` of the same three | `0xffffffe0` / `0xd51b4060`, `0xd51ef1a0`, `0xd51cfac0` | drop the source register, resume at `+4` |
+
+The gate is `EC == 0`, `IL == 1`, `ISS == 0`, an AArch64 lower-EL origin, a
+4-byte aligned `ELR_EL1`, a word that matches one row under that row's own full
+mask, and a family the CPU reports as absent. Rows 2b/3b are the two
+three-source forms of the same `FEAT_CPA` record (the entry file names only the
+two-operand forms in its table; the companion's `emulation_requirement` covers
+all four). The rows are pairwise disjoint, which `build.rs` proves at build time
+(`mi & mj & (vi ^ vj) != 0` for every pair), so "first match" and "exactly one
+match" are the same statement.
+
+`exception::cpa` computes the four arithmetic words. `Rn = 0b11111` reads the
+saved `SP`, `Rd = 0b11111` writes it, and `Rm = 0b11111` reads `XZR` — the
+assembler refuses to name `SP` there and the word reads zero, which test vector 7
+checks. The product is formed in 128 bits so the overflow flag and the low half
+are both available, but `PointerCheckAtEL` runs with `cpta_policy` pinned at `0`,
+the policy the specification requires: the check can never rewrite the result, so
+what is written is the untagged arithmetic result — the same value a
+`FEAT_CPA`-only core produces, and the value test vector 6 (a sum whose top byte
+leaves the base tag) expects.
+
+The three system-register encodings are the `sysreg_access` policy and nothing
+more: an `MRS` returns zero (discarded when `Xt` is `0b11111`), an `MSR` ignores
+its source, and both resume at `+4`. They arrive as `EC 0` rather than `EC 0x18`
+because the implementation defines no encoding for them at all, so there is
+nothing to trap (`exception_class_note`); a program that writes one and reads it
+back cannot observe its own value, which is intended. The policy is an exception
+for these three encodings, not a rule about unknown system registers: any other
+`MRS`/`MSR` word matches no row.
+
+Everything else keeps the fatal path:
+
+* `udf #0` (`0x00000000`);
+* `0x9a202000` — `ADDPT` with bit 21 set, outside the mask
+  (`negative_vector` 11);
+* `0x9a006000` — bits [15:13] are `0b011`, one step outside the group. The
+  record's `reason` says that keeps it unallocated while its `expected` field
+  says "consumed as ADDPT"; the architectural mask decides, so the word stays
+  fatal and is exercised as a negative control here;
+* `0xd5380660` (`mrs x0, ID_AA64ISAR3_EL1`): an architected identification
+  register read from EL0 must not be turned into zero. On this core it arrives as
+  `EC 0x18` (`MSR_TRAP`) rather than `EC 0`, so the table never sees it — fatal
+  either way;
+* `0xd5900040` (`tchangef x0, #2`): `not_emulated_group` is refused, because the
+  group's architectural effect is not transcribed anywhere in `specs/` and it
+  mutates an address that is used immediately afterwards;
+* an `EC 0` exception taken at EL1: always fatal, with no self-test because it
+  would halt the kernel by design (the origin check is the whole gate);
+* hint-space words such as `PACIASP` (`0xd503233f`): the core executes them and
+  they never reach the handler.
+
+`build.rs` emits the EL0 test page (`undefined_test.bin`) with its own emitter,
+re-checks every word against the masks, and asserts the baseline neighbours of
+`encoding_disjointness` still match no row. `exec::undefined_run` maps one
+read+execute code page plus one writable observation page, drops to EL0 seven
+times, and snapshots the dispatch counter around each run so the log shows
+exactly ten consumed words for the arithmetic block, five for the
+system-register block and none anywhere else:
+
+```text
+[exec] EC 0 dispatch: FEAT_CPA (ADDPT/SUBPT/MADDPT/MSUBPT) and three system registers at EL0
+> ec0: ID_AA64ISAR3_EL1.CPA=0 -> FEAT_CPA absent, the kernel computes the four words
+
+[exec] case 1: the ten FEAT_CPA test vectors
+[trace] EL0 undefined instruction ADDPT at 0x180000014 (insn=0x9a022020, ELR_EL1=0x0000000180000014) -> resume 0x180000018 x0=0x1200
+[trace] EL0 undefined instruction SUBPT at 0x180000034 (insn=0xda0824e6, ELR_EL1=0x0000000180000034) -> resume 0x180000038 x6=0x1fe0
+[trace] EL0 undefined instruction ADDPT at 0x180000044 (insn=0x9a0b215f, ELR_EL1=0x0000000180000044) -> resume 0x180000048 sp=0x1040
+[trace] EL0 undefined instruction MADDPT at 0x1800000c8 (insn=0x9b620c20, ELR_EL1=0x00000001800000c8) -> resume 0x1800000cc x0=0x16
+> ec0: exit=0 EL0 faults=0 words consumed=10 ok
+[exec]   ok   6 addpt x14, x15, x16 (top byte leaves the tag) -> 0x100000000000010 (want 0x100000000000010)
+[exec]   ok   7 addpt x0, x1, xzr (Rm=31 reads zero) -> 0xdeadbeefcafef00d (want 0xdeadbeefcafef00d)
+[exec]   ok   10 msubpt x0, x1, x2, x3 -> 0xfffffffffffffff8 (want 0xfffffffffffffff8)
+
+[exec] case 2: the three sysreg_access encodings, read and write forms
+[trace] EL0 undefined instruction MRS TINDEX_EL0 at 0x180000214 (insn=0xd53b406b, ELR_EL1=0x0000000180000214) -> zero to x11, resume 0x180000218
+[trace] EL0 undefined instruction MSR S3_6_C15_C1_5 at 0x180000238 (insn=0xd51ef1a9, ELR_EL1=0x0000000180000238) -> write of x9 discarded, resume 0x18000023c
+> ec0: exit=0 EL0 faults=0 words consumed=5 ok
+
+[exec] case: bits [15:13] = 0b011 (insn=0x9a006000) -> exit=139 EL0 faults=1 consumed=0 obs=7 ok, stays undefined
+[exec] case: tchangef x0, #2 (insn=0xd5900040) -> exit=139 EL0 faults=1 consumed=0 obs=7 ok, stays undefined
+
+> ec0: teardown released 6 frame(s), 4 page table(s) -> 0/1024 frames, 14/128 tables (baseline 0/14)
+[exec] EC0: PASS
+```
+
+Each vector stores its destination register directly behind the word, so a
+resume other than exactly `+4` leaves the slot holding the previous value; the
+block also sets `PSTATE.NZCV` once before the first word and checks `Z`, `C`, `V`
+and `N` after the last, which is what proves the group writes no flag. The
+system-register block reads into registers that already hold a non-zero value
+(`1`, `2`, all ones) so a skipped word cannot pass as a zero, and it runs
+`PACIASP` between two stores to show a hint-space word consumes nothing.
+
+Implementing this surfaced a pre-existing frame bug: `exc_common` used `x9` as
+its stash pointer on entry and `x10` as its `SP_EL0` scratch on the way out, so
+an EL0 context lost both registers across *any* exception, which silently
+invalidated the "every other saved register is unchanged" promise of the
+emulation rules. `src/arch/vectors.S` now uses immediate offsets for the stash
+and restores `SP_EL0` through `x9` before the general registers are loaded, so no
+guest register is used as scratch.
 
 ## External payload (`KITSUNE_PAYLOAD_DIR`)
 
@@ -902,6 +1023,27 @@ layer really does operate on the extended space rather than on a window.
   drops the implicit branch-target check the instruction would have performed
   (`bti_interaction.emulation_note`). That is acceptable here because no mapping
   sets the page-descriptor `GP` bit, so `BTI` enforces nothing at EL0 either way.
+* The `EC 0` table keeps one row set per `mask`/`value` pair and nothing else:
+  four `FEAT_CPA` encodings and six system-register encodings on top of the six
+  `FEAT_PAuth_LR` words. The arithmetic rows are the only place where an
+  operand field of `0b11111` means `SP` in one position (`Rn`, `Rd`) and `XZR` in
+  another (`Rm`), which is why `cpa.rs` reads `Rm` through its own zero test
+  rather than through `ArmSavedState64::read_reg`.
+* `checked_result_rule` is implemented with `cpta_policy` fixed at `0`: with the
+  policy at `1` the rule would force a deliberately non-canonical result, and
+  this kernel follows the policy the specification requires so a word always
+  produces the same value. `FEAT_CPA2`'s `SCTLR2_ELx.CPTA`/`CPTM` bits are never
+  read, and no word of the group can raise an exception of its own.
+* `negative_vector` 12 of `arm64_undefined_insn_emulation.jsonl`
+  (`0x9a006000`) says in its `reason` that bits [15:13] = `0b011` leave the word
+  unallocated but gives `"consumed as ADDPT"` as its `expected` value. The mask
+  `0xffe0e000` decides, the entry file forbids widening a mask, and the word
+  therefore stays fatal — it is exercised as a negative control so the choice is
+  visible in the transcript rather than only in this note.
+* The frame in `src/arch/vectors.S` no longer uses a guest register as scratch.
+  Before that fix an EL0 context lost `x9` on entry and `x10` on return from
+  every exception, which would have made an emulated word's "nothing else
+  changes" claim false even though the C handler touched nothing.
 * Pages whose `page_start` entry has the `START_MULTI` bit (shared-cache
   multi-start) are counted and skipped; no image this kernel loads produces
   them.

@@ -338,6 +338,68 @@ pub fn pauth_lr_emulated(applied: &crate::exception::pauth_lr::Applied) {
     );
 }
 
+/// Log one `EC` 0 word the kernel executed on behalf of EL0 — the rows of
+/// `arm64_undefined_insn_emulation.jsonl` other than `FEAT_PAuth_LR`, which
+/// keeps its own record through [`pauth_lr_emulated`].
+///
+/// The pointer arithmetic rows report the destination and the value written, so
+/// a wrong operand rule is visible in the transcript rather than only in the
+/// machine state; the system-register rows report that the value was zeroed or
+/// discarded. Nothing is logged unless the trace is on, which is what
+/// `acceptance_criteria` asks for.
+pub fn undefined_emulated(consumed: &crate::exception::undefined::Consumed) {
+    use crate::exception::undefined::Consumed;
+    let mut cbuf = [0u8; 40];
+    let mut dbuf = [0u8; 40];
+    match consumed {
+        Consumed::PauthLr(applied) => pauth_lr_emulated(applied),
+        Consumed::Pointer(a) => {
+            let n = {
+                use core::fmt::Write;
+                let mut w = crate::exec::stack::StrBuf::new(&mut dbuf);
+                if a.rd == 31 {
+                    let _ = write!(w, "sp={:#x}", a.value);
+                } else {
+                    let _ = write!(w, "x{}={:#x}", a.rd, a.value);
+                }
+                w.len()
+            };
+            crate::println!(
+                "[trace] EL0 undefined instruction {} at {} (insn={:#010x}, ELR_EL1={:#018x}) -> resume {:#x} {}",
+                a.mnemonic,
+                caller(a.pc, &mut cbuf),
+                a.insn,
+                a.pc,
+                a.resume,
+                crate::exec::stack::written(&dbuf[..n])
+            );
+        }
+        Consumed::SysReg(a) => {
+            let n = {
+                use core::fmt::Write;
+                let mut w = crate::exec::stack::StrBuf::new(&mut dbuf);
+                if a.write {
+                    let _ = write!(w, "write of x{} discarded", a.rt);
+                } else if a.rt == 31 {
+                    let _ = write!(w, "zero discarded (Rt=31)");
+                } else {
+                    let _ = write!(w, "zero to x{}", a.rt);
+                }
+                w.len()
+            };
+            crate::println!(
+                "[trace] EL0 undefined instruction {} at {} (insn={:#010x}, ELR_EL1={:#018x}) -> {}, resume {:#x}",
+                a.mnemonic,
+                caller(a.pc, &mut cbuf),
+                a.insn,
+                a.pc,
+                crate::exec::stack::written(&dbuf[..n]),
+                a.resume
+            );
+        }
+    }
+}
+
 /// Log an exception taken from EL0 that is not an `svc` (fault, undefined
 /// instruction, …) and count it.
 ///

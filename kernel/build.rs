@@ -852,6 +852,8 @@ const COND_NE: u32 = 1;
 const COND_CS: u32 = 2;
 const COND_CC: u32 = 3;
 const COND_LO: u32 = 3;
+const COND_MI: u32 = 4;
+const COND_VS: u32 = 6;
 
 fn movz_x(rd: u32, imm: u16) -> u32 {
     0xd280_0000 | ((imm as u32) << 5) | rd
@@ -1514,6 +1516,549 @@ fn verify_pauth_lr_test(page: &[u8]) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// EC 0 dispatch — the EL0 page the emulation rules are tested with
+// ---------------------------------------------------------------------------
+//
+// One 4 KiB page, one block per case. The words under test are the four
+// `mask`/`value` pairs of `specs/arm64_cpa_emulation.jsonl` (`insn_encoding`),
+// the three `sysreg_access` encodings of
+// `specs/arm64_undefined_insn_emulation.jsonl`, and the negative controls those
+// files list.
+//
+// ```asm
+// ; 0x000 — the ten FEAT_CPA test vectors in order. Each word is followed by a
+// ;         store of its destination, so a resume other than +4 leaves the slot
+// ;         holding its previous value.
+//     adr  x21, obs
+//     movz x9, #0x1234
+//     cmp  x9, #0            ; NZCV = N=0 Z=0 C=1 V=0 for the whole block
+//     addpt x0, x1, x2
+//     str  x0, [x21, #0x00]  ; 0x1200
+//     ...
+//     b.ne / b.cc / b.vs / b.mi  -> a flag changed: store 0xbad0, exit(1)
+//
+// ; 0x200 — the three listed system registers: read into a register that already
+// ;         holds a non-zero value (a skipped word would leave it), the xzr read
+// ;         form, the write form, and one hint-space word the core runs itself
+// ;         (0xd503233f = PACIASP, `negative_vector` 8 of the entry file).
+//
+// ; 0x300..0x700 — negative controls: one word that must stay undefined each,
+// ;         preceded by a marker store so the kernel can tell "stopped here"
+// ;         from "skipped the word".
+//
+// ; 0x800 — x9..x12 across an exception, three times: a syscall round trip, an
+// ;         emulated ADDPT and an emulated system-register read. Each stage
+// ;         stores its four registers to the observation page once the handler
+// ;         has returned. One last stage runs the three three-source words whose
+// ;         source field is 0b11111, which must read zero.
+// ```
+//
+// The observation slots must match `exec::undefined_run`.
+
+/// Entry point of the `FEAT_CPA` test vectors.
+const UD_ENTRY_CPA: usize = 0x000;
+/// Entry point of the system-register group.
+const UD_ENTRY_SYSREG: usize = 0x200;
+/// Entry point of `udf #0`.
+const UD_ENTRY_UNDEFINED: usize = 0x300;
+/// Entry point of `ADDPT` with bit 21 set (`negative_vector` 11).
+const UD_ENTRY_BIT21: usize = 0x400;
+/// Entry point of `0x9a006000`, bits [15:13] one step outside the group.
+const UD_ENTRY_SUBOP: usize = 0x500;
+/// Entry point of `mrs x0, ID_AA64ISAR3_EL1` (`negative_vector` 6).
+const UD_ENTRY_ISAR3: usize = 0x600;
+/// Entry point of `tchangef x0, #2` (`negative_vector` 7).
+const UD_ENTRY_TCHANGE: usize = 0x700;
+/// Entry point of the block that keeps `x9`..`x12` alive across an exception
+/// (one `svc`, one emulated `ADDPT` and one emulated system-register read).
+const UD_ENTRY_SAVED: usize = 0x800;
+/// Word offset of the observation area: the page after the code, so the code
+/// page can be stripped to read+execute and the markers still land somewhere
+/// writable.
+const UD_OBS: u64 = 0x1000;
+/// Slot the negative blocks write their marker into.
+const UD_OBS_REACHED: u16 = 0x90;
+/// Slots the `0x200` block stores the saved `FP`/`LR` into after a read whose
+/// `Rt` names them.
+const UD_OBS_X29: u16 = 0x98;
+const UD_OBS_X30: u16 = 0x118;
+
+/// The four constants the `0x800` block loads into `x9`..`x12`: distinct in
+/// every halfword above the two low ones, so a register restored from the wrong
+/// frame slot cannot be mistaken for a correct one.
+const UD_SAVED_X9: u64 = 0x0f00_0000_0000_0009;
+const UD_SAVED_X10: u64 = 0x0f00_0000_0000_0010;
+const UD_SAVED_X11: u64 = 0x0f00_0000_0000_0011;
+const UD_SAVED_X12: u64 = 0x0f00_0000_0000_0012;
+/// `ADDPT x13, x9, x10`: the untagged sum, which is the whole result at
+/// `cpta_policy` 0.
+const UD_SAVED_SUM: u64 = UD_SAVED_X9 + UD_SAVED_X10;
+/// BSD number the block issues: `getpid` (`bsd_syscalls_extended`, 0 arguments),
+/// carried in `x16` with `svc #0x80` (`10_syscall_abi.jsonl`). Its answer is a
+/// constant of the kernel's own handler, so the run side asks the dispatcher for
+/// the value it expects rather than pinning one here.
+const UD_SAVED_SYSCALL: u16 = 20;
+/// Observation slots of the three stages of the block (each stage stores its
+/// four registers, then the value the stage was expected to add).
+const UD_SAVED_SVC: u16 = 0xa0;
+const UD_SAVED_ADDPT: u16 = 0xc8;
+const UD_SAVED_SYSREG: u16 = 0xf0;
+/// Slots of the three words that put `0b11111` in one source position of
+/// `MADDPT`.
+const UD_SAVED_MADDPT: u16 = 0x120;
+/// What those three words must produce: `5 + 0`, `5 + 0` and `0 + 15`.
+const UD_SAVED_MADDPT_VALUES: [u64; 3] = [5, 5, 15];
+
+/// Build one page of EL0 code for the `EC` 0 emulation rules.
+fn undefined_test_program() -> Vec<u8> {
+    const X0: u32 = 0;
+    const X1: u32 = 1;
+    const X2: u32 = 2;
+    const X3: u32 = 3;
+    const X4: u32 = 4;
+    const X5: u32 = 5;
+    const X6: u32 = 6;
+    const X7: u32 = 7;
+    const X8: u32 = 8;
+    const X9: u32 = 9;
+    const X10: u32 = 10;
+    const X11: u32 = 11;
+    const X12: u32 = 12;
+    const X13: u32 = 13;
+    const X14: u32 = 14;
+    const X15: u32 = 15;
+    const X16: u32 = 16;
+    const X19: u32 = 19;
+    const X20: u32 = 20;
+    const X21: u32 = 21;
+    const X29: u32 = 29;
+    const X30: u32 = 30;
+    /// `SP` / `XZR` as `n` 31; `mov_x(19, 31)` reads the stack pointer.
+    const SP: u32 = 31;
+
+    let mut page = vec![0u8; 4096];
+
+    // ---- 0x000: the ten FEAT_CPA test vectors ----
+    let mut a = Asm::new(UD_ENTRY_CPA as u64);
+    a.adr(X21, UD_OBS);
+    // Flags are set once, here, and checked after the last word: none of the
+    // four instructions may write PSTATE.NZCV.
+    a.emit(movz_x(X9, 0x1234)).emit(cmp_x_imm(X9, 0));
+
+    // 1: addpt x0, x1, x2
+    a.mov_imm(X1, 0x1000)
+        .mov_imm(X2, 0x200)
+        .emit(0x9a02_2020)
+        .emit(str_x(X0, X21, 0x00));
+    // 2: addpt x3, x4, x5, lsl #3
+    a.mov_imm(X4, 0x1000)
+        .mov_imm(X5, 0x21)
+        .emit(0x9a05_2c83)
+        .emit(str_x(X3, X21, 0x08));
+    // 3: subpt x6, x7, x8, lsl #1
+    a.mov_imm(X7, 0x2000)
+        .mov_imm(X8, 0x10)
+        .emit(0xda08_24e6)
+        .emit(str_x(X6, X21, 0x10));
+    // 4: addpt sp, x10, x11 — the destination is SP
+    a.mov_imm(X10, 0x1000)
+        .mov_imm(X11, 0x40)
+        .emit(0x9a0b_215f)
+        .emit(add_x_imm(X19, SP, 0))
+        .emit(str_x(X19, X21, 0x18));
+    // 5: addpt x12, sp, x13 — the base is SP, which SP was just given
+    a.mov_imm(X9, 0x1_6fe0_0000)
+        .emit(add_x_imm(SP, X9, 0))
+        .mov_imm(X13, 0x8)
+        .emit(0x9a0d_23ec)
+        .emit(str_x(X12, X21, 0x20))
+        .emit(add_x_imm(X19, SP, 0))
+        .emit(str_x(X19, X21, 0x28));
+    // 6: addpt x14, x15, x16 — the sum leaves the base tag
+    a.mov_imm(X15, 0x00ff_ffff_ffff_fff0)
+        .mov_imm(X16, 0x20)
+        .emit(0x9a10_21ee)
+        .emit(str_x(X14, X21, 0x30));
+    // 7: addpt x0, x1, xzr — Rm = 0b11111 is the zero register
+    a.mov_imm(X1, 0xdead_beef_cafe_f00d)
+        .emit(0x9a1f_2020)
+        .emit(str_x(X0, X21, 0x38));
+    // 8: addpt x0, x1, x2, lsl #1 — the shift discards the bit that leaves
+    a.mov_imm(X1, 0x1234)
+        .mov_imm(X2, 0x8000_0000_0000_0000)
+        .emit(0x9a02_2420)
+        .emit(str_x(X0, X21, 0x40));
+    // 9: maddpt x0, x1, x2, x3
+    a.emit(movz_x(X1, 3))
+        .emit(movz_x(X2, 5))
+        .emit(movz_x(X3, 7))
+        .emit(0x9b62_0c20)
+        .emit(str_x(X0, X21, 0x48));
+    // 10: msubpt x0, x1, x2, x3 — 7 - 15 wraps
+    a.emit(0x9b62_8c20).emit(str_x(X0, X21, 0x50));
+
+    // Z must still be 0, C 1, V 0, N 0.
+    a.bcond(COND_NE, "cpa_nz");
+    a.b("cpa_bad");
+    a.label("cpa_nz");
+    a.bcond(COND_CC, "cpa_bad");
+    a.bcond(COND_VS, "cpa_bad");
+    a.bcond(COND_MI, "cpa_bad");
+    a.emit(movz_x(X9, 0xc0de)).emit(str_x(X9, X21, 0x58));
+    a.emit(movz_x(X0, 0)).emit(movz_x(X16, 1)).emit(svc(0x80));
+    a.label("cpa_bad");
+    a.emit(movz_x(X9, 0xbad0)).emit(str_x(X9, X21, 0x58));
+    a.emit(movz_x(X0, 1))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let cpa = a.finish();
+    assert!(cpa.len() * 4 <= UD_ENTRY_SYSREG - UD_ENTRY_CPA);
+    put(&mut page, UD_ENTRY_CPA, &words_bytes(&cpa));
+
+    // ---- 0x200: the three listed system registers ----
+    let mut a = Asm::new(UD_ENTRY_SYSREG as u64);
+    a.adr(X21, UD_OBS);
+    // 1: mrs x8, S3_6_C15_C1_5 — the pre-existing 1 is overwritten by zero
+    a.emit(movz_x(X8, 1))
+        .emit(0xd53e_f1a8)
+        .emit(str_x(X8, X21, 0x60));
+    // 2: mrs x11, TINDEX_EL0 — likewise
+    a.emit(movz_x(X11, 2))
+        .emit(0xd53b_406b)
+        .emit(str_x(X11, X21, 0x68));
+    // 4: mrs xzr, S3_6_C15_C1_5 — the read is discarded, x20 keeps 9
+    a.emit(movz_x(X20, 9))
+        .emit(0xd53e_f1bf)
+        .emit(str_x(X20, X21, 0x70));
+    // 5: mrs x8, S3_4_C15_C10_6
+    a.emit(movn_x(X8, 0))
+        .emit(0xd53c_fac8)
+        .emit(str_x(X8, X21, 0x78));
+    // 6/7: the two destination fields that are not part of `x[0..29]` — `Rt`
+    // 0b11101 is the saved frame pointer and 0b11110 the saved link register.
+    // Both are ordinary writable destinations of a read, and an EL0 word can
+    // name them in one instruction, so the emulation has to write the frame
+    // field rather than index the general-purpose array.
+    a.emit(0xd53e_f1bd)
+        .emit(str_x(X29, X21, UD_OBS_X29));
+    a.emit(0xd53c_fade)
+        .emit(str_x(X30, X21, UD_OBS_X30));
+    // 3: msr S3_6_C15_C1_5, x9 — the source register keeps its value
+    a.emit(movz_x(X9, 0x300))
+        .emit(0xd51e_f1a9)
+        .emit(str_x(X9, X21, 0x80));
+    // A hint-space neighbour the core executes itself: no rule may claim it.
+    a.emit(0xd503_233f)
+        .emit(movz_x(X9, 0xface))
+        .emit(str_x(X9, X21, 0x88));
+    a.emit(movz_x(X0, 0))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let sysreg = a.finish();
+    assert!(sysreg.len() * 4 <= UD_ENTRY_UNDEFINED - UD_ENTRY_SYSREG);
+    put(&mut page, UD_ENTRY_SYSREG, &words_bytes(&sysreg));
+
+    // ---- 0x300..0x700: the words that must stay undefined ----
+    // Each block stores 7 first, then executes its word. A word the kernel
+    // wrongly consumed would fall through to the 0xdead store and exit(0), which
+    // the kernel reports as a mismatch.
+    let undefined_block = |base: u64, word: u32| -> Vec<u8> {
+        let mut a = Asm::new(base);
+        a.adr(X21, UD_OBS)
+            .emit(movz_x(X9, 7))
+            .emit(str_x(X9, X21, UD_OBS_REACHED))
+            .emit(word)
+            .emit(movz_x(X9, 0xdead))
+            .emit(str_x(X9, X21, UD_OBS_REACHED))
+            .emit(movz_x(X0, 0))
+            .emit(movz_x(X16, 1))
+            .emit(svc(0x80))
+            .emit(brk(0));
+        a.finish()
+            .iter()
+            .flat_map(|w| le32(*w))
+            .collect::<Vec<u8>>()
+    };
+    for (base, word) in [
+        (UD_ENTRY_UNDEFINED, 0x0000_0000), // udf #0
+        (UD_ENTRY_BIT21, 0x9a20_2000),     // ADDPT with bit 21 set
+        (UD_ENTRY_SUBOP, 0x9a00_6000),     // bits [15:13] = 0b011
+        (UD_ENTRY_ISAR3, 0xd538_0660),     // mrs x0, ID_AA64ISAR3_EL1
+        (UD_ENTRY_TCHANGE, 0xd590_0040),   // tchangef x0, #2
+    ] {
+        let block = undefined_block(base as u64, word);
+        assert!(block.len() <= 0x100);
+        put(&mut page, base, &block);
+    }
+
+    // ---- 0x800: x9..x12 across an exception ----
+    // The entry/exit path in `src/arch/vectors.S` must hand every general
+    // register back exactly as it found it. Three stages are checked, one per
+    // kind of exception the kernel takes on behalf of EL0: a syscall round trip,
+    // an emulated `ADDPT`, and an emulated system-register read. Each stage
+    // stores `x9`..`x12` (plus the value the stage itself produced) once the
+    // fault has returned, so a register clobbered by the entry stub or by the
+    // epilogue shows up as a wrong slot. A fourth stage then pins the reading of
+    // the `0b11111` source field of the three-source forms.
+    let mut a = Asm::new(UD_ENTRY_SAVED as u64);
+    a.adr(X21, UD_OBS);
+    a.mov_imm(X9, UD_SAVED_X9)
+        .mov_imm(X10, UD_SAVED_X10)
+        .mov_imm(X11, UD_SAVED_X11)
+        .mov_imm(X12, UD_SAVED_X12);
+    // (a) syscall round trip: number in x16, `svc #0x80`, answer in x0.
+    a.emit(movz_x(X16, UD_SAVED_SYSCALL)).emit(svc(0x80));
+    let saved_stage = |a: &mut Asm, base: u16, extra: u32| {
+        a.emit(str_x(X9, X21, base))
+            .emit(str_x(X10, X21, base + 0x08))
+            .emit(str_x(X11, X21, base + 0x10))
+            .emit(str_x(X12, X21, base + 0x18))
+            .emit(str_x(extra, X21, base + 0x20));
+    };
+    saved_stage(&mut a, UD_SAVED_SVC, X0);
+    // (b) an emulated ADDPT — `addpt x13, x9, x10`.
+    a.emit(0x9a0a_212d);
+    saved_stage(&mut a, UD_SAVED_ADDPT, X13);
+    // (c) an emulated system-register read — `mrs x9, S3_6_C15_C1_5`; the read
+    // value is zero, so x9 is expected to be zero and the other three keep their
+    // constants. The stage's own slot records x0, which the emulation must leave
+    // alone, so the syscall answer above has to survive it too.
+    a.emit(0xd53e_f1a9);
+    saved_stage(&mut a, UD_SAVED_SYSREG, X0);
+    // (d) the source field 0b11111 of the three-source forms is `XZR` in every
+    // position, never the stack pointer (`sp_operand_rules`). The record carries
+    // no test vector for that field value, so these three words pin the reading
+    // derived in `exception::cpa`: with the multiplier and the addend small,
+    // `X31` reads zero, and a kernel that read `SP` instead would store a value
+    // built from the EL0 stack pointer here.
+    a.emit(movz_x(X10, 3)).emit(movz_x(X11, 5));
+    // maddpt x13, xzr, x10, x11  ->  X11 + (XZR * X10)
+    a.emit(0x9b6a_2fed).emit(str_x(X13, X21, UD_SAVED_MADDPT + 0x00));
+    // maddpt x13, x10, xzr, x11  ->  X11 + (X10 * XZR)
+    a.emit(0x9b7f_2d4d).emit(str_x(X13, X21, UD_SAVED_MADDPT + 0x08));
+    // maddpt x13, x10, x11, xzr  ->  XZR + (X10 * X11)
+    a.emit(0x9b6b_7d4d).emit(str_x(X13, X21, UD_SAVED_MADDPT + 0x10));
+    a.emit(movz_x(X0, 0))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let saved = a.finish();
+    assert!(UD_ENTRY_SAVED + saved.len() * 4 <= 0x1000);
+    put(&mut page, UD_ENTRY_SAVED, &words_bytes(&saved));
+
+    page
+}
+
+/// Mask/value of the four `FEAT_CPA` encodings (`insn_encoding`).
+const CPA_RULES: [(u32, u32); 4] = [
+    (0xffe0_e000, 0x9a00_2000), // ADDPT
+    (0xffe0_e000, 0xda00_2000), // SUBPT
+    (0xffe0_8000, 0x9b60_0000), // MADDPT
+    (0xffe0_8000, 0x9b60_8000), // MSUBPT
+];
+
+/// Mask/value of the six `sysreg_access` encodings: three reads, three writes.
+const SYSREG_ROWS: [(u32, u32); 6] = [
+    (0xffff_ffe0, 0xd53b_4060), // mrs, TINDEX_EL0
+    (0xffff_ffe0, 0xd53e_f1a0), // mrs, S3_6_C15_C1_5
+    (0xffff_ffe0, 0xd53c_fac0), // mrs, S3_4_C15_C10_6
+    (0xffff_ffe0, 0xd51b_4060), // msr, TINDEX_EL0
+    (0xffff_ffe0, 0xd51e_f1a0), // msr, S3_6_C15_C1_5
+    (0xffff_ffe0, 0xd51c_fac0), // msr, S3_4_C15_C10_6
+];
+
+/// Every row of the dispatch table: the six `FEAT_PAuth_LR` encodings, the four
+/// `FEAT_CPA` encodings and the six system-register encodings.
+fn dispatch_rows() -> Vec<(u32, u32)> {
+    PAUTH_LR_RULES
+        .iter()
+        .copied()
+        .chain(CPA_RULES.iter().copied())
+        .chain(SYSREG_ROWS.iter().copied())
+        .collect()
+}
+
+/// Build-time check of the generated page and of the table it exercises: every
+/// word under test is the encoding the specifications record, the negative
+/// controls match no row, every word of each family matches its own row, and the
+/// rows are pairwise disjoint — which is what makes "first match" the same thing
+/// as "exactly one match" (`acceptance_criteria`).
+fn verify_undefined_test(page: &[u8]) {
+    assert_eq!(page.len(), 4096, "the EL0 test page must be one page");
+    let words: Vec<u32> = page
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let seen = |w: u32| words.iter().filter(|&&x| x == w).count();
+    let rows = dispatch_rows();
+    let matches = |w: u32| rows.iter().filter(|&&(m, v)| w & m == v).count();
+
+    // The ten `FEAT_CPA` test vectors: the encodings come from `insn_encoding`,
+    // and each one must be present once and match exactly one row. The runtime
+    // run compares the destination register of each against `expected`.
+    let cpa_words = [
+        0x9a02_2020, // 1: addpt x0, x1, x2
+        0x9a05_2c83, // 2: addpt x3, x4, x5, lsl #3
+        0xda08_24e6, // 3: subpt x6, x7, x8, lsl #1
+        0x9a0b_215f, // 4: addpt sp, x10, x11
+        0x9a0d_23ec, // 5: addpt x12, sp, x13
+        0x9a10_21ee, // 6: addpt x14, x15, x16
+        0x9a1f_2020, // 7: addpt x0, x1, xzr
+        0x9a02_2420, // 8: addpt x0, x1, x2, lsl #1
+        0x9b62_0c20, // 9: maddpt x0, x1, x2, x3
+        0x9b62_8c20, // 10: msubpt x0, x1, x2, x3
+    ];
+    for w in cpa_words {
+        assert_eq!(seen(w), 1, "CPA word {w:#010x} must appear once");
+        let n = matches(w);
+        assert_eq!(n, 1, "CPA word {w:#010x} matched {n} rows");
+    }
+    // No word of the group may be wider than its own record: the two source
+    // masks must leave the baseline neighbours of `encoding_disjointness` alone.
+    for baseline in [
+        0x9a08_014d, // adc x13, x10, x8
+        0xda08_014d, // sbc x13, x10, x8
+        0x9a88_014d, // csel x13, x10, x8, eq
+        0x9b02_0c20, // madd x0, x1, x2, x3
+        0x9b02_8c20, // msub x0, x1, x2, x3
+        0x8b02_0020, // add x0, x1, x2
+    ] {
+        let n = matches(baseline);
+        assert_eq!(n, 0, "baseline {baseline:#010x} matched {n} rows");
+    }
+
+    // The system-register group: the xzr read form, two more reads and one write.
+    for w in [
+        0xd53e_f1a8, // mrs x8, S3_6_C15_C1_5
+        0xd53b_406b, // mrs x11, TINDEX_EL0
+        0xd53e_f1bf, // mrs xzr, S3_6_C15_C1_5
+        0xd53c_fac8, // mrs x8, S3_4_C15_C10_6
+        0xd51e_f1a9, // msr S3_6_C15_C1_5, x9
+        0xd53e_f1bd, // mrs x29, S3_6_C15_C1_5 (Rt=29 -> the saved FP)
+        0xd53c_fade, // mrs x30, S3_4_C15_C10_6 (Rt=30 -> the saved LR)
+    ] {
+        assert_eq!(seen(w), 1, "sysreg word {w:#010x} must appear once");
+        let n = matches(w);
+        assert_eq!(n, 1, "sysreg word {w:#010x} matched {n} rows");
+    }
+    // A hint-space word is executed by the core and must match no row.
+    assert_eq!(seen(0xd503_233f), 1, "PACIASP");
+    assert_eq!(matches(0xd503_233f), 0);
+
+    // The negative controls: each block holds the word the file records at
+    // `base + 0x0c` (after `adr`, `movz` and `str`), and none of them matches a
+    // row. `udf #0` is the zero word, so presence cannot be counted: the page is
+    // zero-filled.
+    for (base, label, w) in [
+        (UD_ENTRY_UNDEFINED, "udf #0", 0x0000_0000u32),
+        (UD_ENTRY_BIT21, "ADDPT with bit 21 set", 0x9a20_2000),
+        (UD_ENTRY_SUBOP, "bits [15:13] = 0b011", 0x9a00_6000),
+        (UD_ENTRY_ISAR3, "mrs x0, ID_AA64ISAR3_EL1", 0xd538_0660),
+        (UD_ENTRY_TCHANGE, "tchangef x0, #2", 0xd590_0040),
+    ] {
+        assert_eq!(words[(base + 0x0c) / 4], w, "negative control {label}");
+        assert_eq!(matches(w), 0, "negative control {label} matched a row");
+    }
+
+    // The `0x800` block keeps `x9`..`x12` alive across three exceptions. Its two
+    // emulated words must each appear once and match exactly one row, and each
+    // must be followed by the five stores that record the stage (`x9`..`x12`
+    // plus the value the stage produced) — the stores are what turn the block
+    // into a test of the entry/exit path rather than of the arithmetic.
+    for w in [0x9a0a_212d, 0xd53e_f1a9] {
+        assert_eq!(seen(w), 1, "0x800 word {w:#010x} must appear once");
+        let n = matches(w);
+        assert_eq!(n, 1, "0x800 word {w:#010x} matched {n} rows");
+    }
+    // The four constants and the two derived values the runtime compares
+    // against: distinct from each other and from the sum, so a register restored
+    // from the wrong frame slot can never read as a correct observation.
+    let constants = [UD_SAVED_X9, UD_SAVED_X10, UD_SAVED_X11, UD_SAVED_X12];
+    for i in 0..constants.len() {
+        for j in (i + 1)..constants.len() {
+            assert_ne!(constants[i], constants[j], "0x800 constants must differ");
+        }
+        assert_ne!(constants[i], UD_SAVED_SUM, "a constant equals the addpt sum");
+    }
+    assert_eq!(UD_SAVED_SUM, 0x1e00_0000_0000_0019, "the addpt sum");
+    let block = {
+        // The page is zero-filled past the block, and the block itself ends in
+        // `brk #0` (never the zero word), so trailing zeros delimit it.
+        let mut end = words.len();
+        while end > UD_ENTRY_SAVED / 4 && words[end - 1] == 0 {
+            end -= 1;
+        }
+        &words[UD_ENTRY_SAVED / 4..end]
+    };
+    let at = |w: u32| -> usize {
+        block
+            .iter()
+            .position(|&x| x == w)
+            .unwrap_or_else(|| panic!("0x800 block lost the word {w:#010x}"))
+    };
+    let stage = |word: u32, base: u16, regs: [u32; 5]| {
+        let start = at(word);
+        for (i, reg) in regs.iter().enumerate() {
+            assert_eq!(
+                block[start + 1 + i],
+                str_x(*reg, 21, base + (i as u16) * 8),
+                "0x800 stage {word:#010x} does not record register {reg}"
+            );
+        }
+    };
+    // `addpt x13, x9, x10`: Rm = 10, Rn = 9, Rd = 13, imm3 = 0.
+    assert_eq!(0x9a0a_212d & 0xffe0_e000, CPA_RULES[0].1, "the ADDPT word");
+    stage(0x9a0a_212d, UD_SAVED_ADDPT, [9, 10, 11, 12, 13]);
+    // `mrs x9, S3_6_C15_C1_5`: a read whose destination is x9 itself.
+    stage(0xd53e_f1a9, UD_SAVED_SYSREG, [9, 10, 11, 12, 0]);
+    // Stage (d): each of the three `MADDPT` words puts `0b11111` in exactly one
+    // source position (Rn, Rm, Ra), and each must be followed by the store of
+    // `x13` that records its result.
+    let maddpt_words = [0x9b6a_2fedu32, 0x9b7f_2d4du32, 0x9b6b_7d4du32];
+    for (i, (word, shift)) in maddpt_words.iter().zip([5u32, 16, 10]).enumerate() {
+        assert_eq!(seen(*word), 1, "0x800 word {word:#010x} must appear once");
+        let n = matches(*word);
+        assert_eq!(n, 1, "0x800 word {word:#010x} matched {n} rows");
+        assert_eq!((word >> shift) & 0x1f, 31, "{word:#010x} must name 0b11111");
+        let store = at(*word) + 1;
+        assert_eq!(
+            block[store],
+            str_x(13, 21, UD_SAVED_MADDPT + (i as u16) * 8),
+            "the store after {word:#010x}"
+        );
+    }
+    // The results the run side expects: `X11 + XZR * X10`, `X11 + X10 * XZR`
+    // and `XZR + X10 * X11` with the 3 and 5 the block loads into x10/x11.
+    assert_eq!(UD_SAVED_MADDPT_VALUES, [5, 5, 15]);
+
+    // The block must still end in `exit(0)`: `movz x0, #0`, `movz x16, #1`,
+    // `svc #0x80`, `brk #0`.
+    let tail = &block[block.len() - 4..];
+    assert_eq!(
+        tail,
+        [movz_x(0, 0), movz_x(16, 1), svc(0x80), brk(0)],
+        "the 0x800 block does not end in exit(0)"
+    );
+
+    // Pairwise disjointness of every row: a word can match both only if they
+    // agree on every bit their masks share, so a differing shared bit is exactly
+    // what keeps two rows apart.
+    for i in 0..rows.len() {
+        for j in (i + 1)..rows.len() {
+            let (mi, vi) = rows[i];
+            let (mj, vj) = rows[j];
+            assert_ne!(
+                mi & mj & (vi ^ vj),
+                0,
+                "rows {i} ({vi:#010x}) and {j} ({vj:#010x}) overlap"
+            );
+        }
+    }
+}
+
 /// `__LINKEDIT` chained-fixups blob with `seg_count` segments and no chains.
 fn empty_fixups_blob(seg_count: usize) -> Vec<u8> {
     const HEADER_LEN: usize = 28;
@@ -1998,6 +2543,13 @@ fn main() {
     let path = out_dir.join("pauth_lr_test.bin");
     fs::write(&path, &pauth_lr).expect("write pauth_lr_test.bin");
     println!("cargo:pauth_lr_test={}", path.display());
+
+    // ---- EC 0 dispatch: the page the FEAT_CPA / sysreg rules run ----
+    let undefined = undefined_test_program();
+    verify_undefined_test(&undefined);
+    let path = out_dir.join("undefined_test.bin");
+    fs::write(&path, &undefined).expect("write undefined_test.bin");
+    println!("cargo:undefined_test={}", path.display());
 }
 
 // ---------------------------------------------------------------------------

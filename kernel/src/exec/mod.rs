@@ -46,6 +46,7 @@ pub mod payload;
 pub mod payload_run;
 pub mod stack;
 pub mod stubs;
+pub mod undefined_run;
 
 use crate::abi::constants::*;
 use crate::abi::structs::{MachHeader64, SegmentCommand64};

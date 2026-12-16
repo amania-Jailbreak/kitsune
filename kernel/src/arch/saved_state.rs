@@ -101,6 +101,35 @@ impl ArmSavedState64 {
     pub fn x0(&self) -> u64 {
         self.x[0]
     }
+
+    /// Read a saved register by its architectural index.
+    ///
+    /// `29`, `30` and `31` name the saved `FP`, `LR` and `SP` fields; `31` is
+    /// the stack pointer here because that is what the undefined-instruction
+    /// rules mean by an operand field of `0b11111` in a `REG_SP` position
+    /// (`ADDPT x0, sp, x1`). A rule that needs `XZR` in such a position must not
+    /// call this for index 31.
+    #[inline]
+    pub fn read_reg(&self, n: u32) -> u64 {
+        match n {
+            29 => self.fp,
+            30 => self.lr,
+            31 => self.sp,
+            _ => self.x[(n & 31) as usize],
+        }
+    }
+
+    /// Write a saved register by its architectural index; `31` writes the
+    /// saved stack pointer.
+    #[inline]
+    pub fn write_reg(&mut self, n: u32, v: u64) {
+        match n {
+            29 => self.fp = v,
+            30 => self.lr = v,
+            31 => self.sp = v,
+            _ => self.x[(n & 31) as usize] = v,
+        }
+    }
 }
 
 /// Return-from-exception decision: `true` means the handler wanted the CPU to

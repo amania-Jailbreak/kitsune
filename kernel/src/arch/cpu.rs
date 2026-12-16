@@ -214,6 +214,11 @@ pub const PFR1_BT_SHIFT: u32 = 0;
 /// `feature_requirement.identification`).
 pub const ISAR3_PACM_SHIFT: u32 = 12;
 
+/// `ID_AA64ISAR3_EL1.CPA`, bits [3:0]: `FEAT_CPA`, the checked pointer
+/// arithmetic instructions (`arm64_cpa_emulation.jsonl`,
+/// `feature_requirement.identification`).
+pub const ISAR3_CPA_SHIFT: u32 = 0;
+
 /// `SCTLR_EL1.EnIA`, bit 31: pointer authentication of instruction addresses
 /// with `APIAKey` (EL0 and EL1).
 pub const SCTLR_ENIA: u64 = 1 << 31;
@@ -341,6 +346,18 @@ impl CryptoFeatures {
         self.pacm() != 0
     }
 
+    /// `ID_AA64ISAR3_EL1.CPA` [3:0].
+    pub fn cpa(&self) -> u64 {
+        Self::field(self.isar3, ISAR3_CPA_SHIFT)
+    }
+
+    /// `FEAT_CPA` is present when `CPA` is non-zero. A zero field means either
+    /// absent or an older register layout that predates the field; both cases
+    /// take the emulation path (`feature_requirement.detection_caveat`).
+    pub fn cpa_implemented(&self) -> bool {
+        self.cpa() != 0
+    }
+
     /// `FEAT_PAuth` is present when at least one of the six authentication
     /// fields is non-zero (`0b0001` is what a plain Armv8.3-A implementation
     /// reports; later architecture versions widen the field).
@@ -390,6 +407,18 @@ pub fn crypto_features() -> CryptoFeatures {
 pub fn pauth_lr_implemented() -> bool {
     let isar3 = read_id_aa64isar3_el1();
     CryptoFeatures::field(isar3, ISAR3_PACM_SHIFT) != 0
+}
+
+/// True when the CPU reports `FEAT_CPA` as implemented.
+///
+/// The undefined-instruction path consults this before it consumes one of the
+/// four checked-pointer words: the rules are only valid while the feature is
+/// absent, and a core that implements it executes the words itself
+/// (`arm64_cpa_emulation.jsonl`, `emulation_requirement`).
+#[inline]
+pub fn cpa_implemented() -> bool {
+    let isar3 = read_id_aa64isar3_el1();
+    CryptoFeatures::field(isar3, ISAR3_CPA_SHIFT) != 0
 }
 
 // Fixed key material for the five 128-bit keys. The architecture only requires

@@ -5,7 +5,8 @@ conversion routines in the libsystem_kernel image inside
 `dyld_shared_cache_arm64e`.
 
 ## Calling convention
-- The syscall number goes in **x16**. `x16 == 0` selects the BSD/Unix syscall path (any other value means a different path, such as a Mach trap).
+- The syscall number goes in **x16**. The low 32 bits of x16, read as a signed 32-bit integer, select the path: negative selects a Mach trap with index `-x16`; zero or positive selects a BSD/Unix syscall. The `svc` immediate is a fixed constant and takes no part in the decision.
+- When the whole 64-bit x16 is zero, the BSD syscall number is read from **x0** instead and the arguments start at **x1**. The ordered rule and its boundary cases are in `mach_traps.jsonl`, record `svc_dispatch_order`.
 - Arguments go in **x0–x7** (the generic wrapper loads x1–x7 from the caller's stack).
 - The issuing instruction is **`svc #0x80`**.
 - The return value is in **x0**.

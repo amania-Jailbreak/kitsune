@@ -130,10 +130,11 @@ exc_common:
     str w0, [sp, #OFF_KIND]
     str w1, [sp, #OFF_ORIGIN]
 
-    /* Guest x0..x3 come from the stash the vector stub pushed. */
-    add x9, sp, #FRAME_SIZE
-    ldp x0, x1, [x9]
-    ldp x2, x3, [x9, #16]
+    /* Guest x0..x3 come from the stash the vector stub pushed. The offset is an
+     * immediate, so no guest register is used as scratch: x9 below is the
+     * guest's own value, not a pointer into the frame. */
+    ldp x0, x1, [sp, #FRAME_SIZE]
+    ldp x2, x3, [sp, #(FRAME_SIZE + 16)]
 
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
@@ -196,6 +197,16 @@ exc_common:
     msr spsr_el1, x4
     msr elr_el1, x3
 
+    /* For lower-EL returns, restore SP_EL0 from the saved frame. x9 is the
+     * scratch here; the guest's own x9 is loaded from the frame just below, so
+     * no user register is destroyed on the way out. */
+    ldr w9, [sp, #OFF_ORIGIN]
+    cmp w9, #2
+    b.lo 4f                     /* origins 0,1: not a lower-EL return */
+    ldr x9, [sp, #OFF_SP]
+    msr sp_el0, x9
+4:
+
     /* Restore GPRs. */
     ldp x4,  x5,  [sp, #32]
     ldp x6,  x7,  [sp, #48]
@@ -214,13 +225,6 @@ exc_common:
     ldp x0,  x1,  [sp, #0]
     ldp x2,  x3,  [sp, #16]
 
-    /* For lower-EL returns, restore SP_EL0 from the saved frame. */
-    ldr w10, [sp, #OFF_ORIGIN]
-    cmp w10, #2
-    b.lo 4f                     /* origins 0,1: not a lower-EL return */
-    ldr x10, [sp, #OFF_SP]
-    msr sp_el0, x10
-4:
     add sp, sp, #(FRAME_SIZE + STASH_SIZE)
     eret
 

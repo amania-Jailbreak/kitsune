@@ -9,8 +9,10 @@ use crate::arch::vectors::{ExceptionKind, ExceptionOrigin};
 use crate::drivers::uart;
 use core::fmt::Write;
 
+pub mod cpa;
 pub mod esr;
 pub mod pauth_lr;
+pub mod undefined;
 
 pub use esr::{ExceptionClass, decode_ec};
 
@@ -123,18 +125,19 @@ pub unsafe extern "C" fn rust_exception_handler(
                 crate::syscall::dispatch_from_frame(frame, sel);
                 return;
             }
-            // FEAT_PAuth_LR: a core without the feature reports the six
-            // link-register forms as undefined instructions (`EC` 0, `IL` 1,
-            // `ISS` 0) with `ELR_EL1` on the word itself. The degradation rules
-            // turn such a word into the no-op / return-to-`X30` step the
-            // instruction would have been, and only for an AArch64 lower-EL
-            // exception whose word matches a rule after its own full mask.
-            // Everything else — any other `EC`, an `EC` 0 taken at EL1, and
-            // every word outside the six encodings — keeps falling through to
-            // the fatal path below.
+            // An undefined instruction from EL0 (`EC` 0, `IL` 1, `ISS` 0) may
+            // match one row of the ordered dispatch table in
+            // `arm64_undefined_insn_emulation.jsonl`: the six `FEAT_PAuth_LR`
+            // link-register forms, the four `FEAT_CPA` pointer arithmetic
+            // instructions, and three system-register encodings this
+            // implementation does not decode. A matched word is executed on
+            // behalf of EL0 and the frame is moved to where it continues;
+            // everything else — any other `EC`, an `EC` 0 taken at EL1, a word
+            // outside every mask — keeps falling through to the fatal path
+            // below.
             if matches!(origin, ExceptionOrigin::LowerElA64) {
-                if let Some(applied) = pauth_lr::emulate(frame) {
-                    crate::syscall::trace::pauth_lr_emulated(&applied);
+                if let Some(consumed) = undefined::emulate(frame) {
+                    crate::syscall::trace::undefined_emulated(&consumed);
                     return;
                 }
             }

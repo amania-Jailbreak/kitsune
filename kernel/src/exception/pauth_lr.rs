@@ -135,36 +135,22 @@ pub struct Applied {
     pub resume: u64,
 }
 
-/// True when the syndrome is exactly the unknown-reason undefined-instruction
-/// event the degradation rules may consume: `EC == 0`, `IL == 1`, `ISS == 0`.
-///
-/// `EC` 9 (a trapped pointer-authentication instruction) and `EC` 0x1c (a
-/// verification failure) are deliberately excluded, and so is a 32-bit
-/// instruction (`IL == 0`), which none of the six encodings can be.
-#[inline]
-pub fn is_undefined_instruction(esr: u64) -> bool {
-    esr::decode_ec(esr) == esr::ExceptionClass::Uncategorized && esr::il(esr) && esr::iss(esr) == 0
-}
-
 /// Degrade one of the six words if the frame holds one, and move the frame to
 /// where the specification says execution continues.
 ///
-/// Returns `None` — leaving `frame` untouched — when the syndrome is not an
-/// undefined instruction, when the feature is implemented (nothing to degrade:
-/// the core executes the word itself), when the word at `ELR_EL1` cannot be read
-/// as a mapped user-executable instruction, or when no rule matches. In those
-/// cases the caller keeps treating the exception as a fatal one.
-pub fn emulate(frame: &mut ArmSavedState64) -> Option<Applied> {
-    if !is_undefined_instruction(frame.esr) {
-        return None;
-    }
+/// `insn` is the word the dispatcher ([`crate::exception::undefined::emulate`])
+/// read from `ELR_EL1` after the gate of `arm64_undefined_insn_emulation.jsonl`
+/// had already passed; this row is first in its dispatch table.
+///
+/// Returns `None` — leaving `frame` untouched — when the feature is implemented
+/// (nothing to degrade: the core executes the word itself) or when no rule
+/// matches under its own full mask. In those cases the caller keeps treating the
+/// exception as a fatal one.
+pub fn apply(insn: u32, frame: &mut ArmSavedState64) -> Option<Applied> {
     // The degradation is defined only for a core that lacks the feature.
     if crate::arch::cpu::pauth_lr_implemented() {
         return None;
     }
-    // `instruction_word` walks the user page tables, so an `ELR_EL1` that is not
-    // a mapped, EL0-executable address yields `None` instead of faulting.
-    let insn = esr::instruction_word(frame.pc)?;
     let rule = decode(insn)?;
     let pc = frame.pc;
     let resume = match rule.action {
