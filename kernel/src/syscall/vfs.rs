@@ -2,7 +2,8 @@
 //!
 //! There is no disk, no vnode layer and no vnode-backed `mmap` in this kernel.
 //! What exists is a read-only table of images the kernel itself carries
-//! (`exec::dyld::embedded_files`): the dynamic linker, the main executable and
+//! (`exec::dyld::embedded_files`) plus, when a build staged one, the external
+//! payload tree (`exec::payload`): the dynamic linker, the main executable and
 //! `/dev/null`. `open`/`pread`/`fstat`/`close` are served from that table so a
 //! user-space loader can stat and read the same bytes the kernel loaded, and any
 //! other path fails with `ENOENT` — which is exactly what a missing
@@ -54,8 +55,16 @@ fn index_of(fd: i32) -> Option<usize> {
     }
 }
 
-/// Find an embedded file by path.
+/// Find a file by path.
+///
+/// The external payload tree staged from `KITSUNE_PAYLOAD_DIR` is searched
+/// first (`exec::payload`), then the images `build.rs` generates
+/// (`exec::dyld::embedded_files`). An empty payload bundle leaves the lookup
+/// exactly as before.
 pub fn lookup(path: &str) -> Option<&'static [u8]> {
+    if let Some(data) = crate::exec::payload::lookup(path) {
+        return Some(data);
+    }
     crate::exec::dyld::embedded_files()
         .iter()
         .find(|(p, _)| *p == path)

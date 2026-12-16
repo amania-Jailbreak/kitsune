@@ -214,6 +214,11 @@ pub fn dispatch_from_frame(frame: &mut ArmSavedState64, sel: Selector) {
             frame.set_x0(crate::arch::cpu::cntpct_el0());
         }
     }
+    // A bounded payload trace ends the user context once a ceiling is crossed:
+    // the vector code unwinds to the launcher instead of eret'ing back.
+    if let Some(status) = trace::take_stop_reason() {
+        unsafe { crate::arch::request_user_exit(status) };
+    }
     // NOTE: for AArch64 SVC, ELR_EL1 already holds the address of the
     // instruction *after* the SVC, so we must NOT advance pc here.
 }

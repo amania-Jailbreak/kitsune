@@ -16,6 +16,7 @@ against the specifications in `../specs/`.
 | BSD/Mach syscall & trap dispatch tables | `src/abi/dispatch.rs` | `bsd_syscalls_extended`, `mach_traps` |
 | Syscall dispatcher (`svc` immediate selects BSD/Mach, number in `x16`) | `src/syscall/{mod,bsd,mach}.rs` | `10_syscall_abi`, `11_errno_convention`, `mach_traps` |
 | Mach-O 64-bit header/segment parser skeleton | `src/macho/mod.rs` | `macho_loader`, `21_image_headers` |
+| External payload VFS + auto-boot trace (`KITSUNE_PAYLOAD_DIR`) | `build.rs`, `src/exec/{payload,payload_run}.rs`, `src/syscall/{vfs,trace}.rs` | `dyld_runtime_abi`, `macho_loader`, `bsd_syscalls_extended`, `mach_traps` |
 
 ### Milestone 2A — MMU, EL0 and user-mode Mach-O execution
 
@@ -129,6 +130,106 @@ Config lives in `.cargo/config.toml` (`target = "aarch64-unknown-none"`,
 qemu-system-aarch64 -machine virt -cpu cortex-a72 -nographic \
   -kernel target/aarch64-unknown-none/release/kitsune-kernel
 ```
+
+## External payload (`KITSUNE_PAYLOAD_DIR`)
+
+The kernel normally serves only the images `build.rs` generates. Pointing the
+build at an external tree swaps in real files without touching a single line of
+kernel source:
+
+```sh
+KITSUNE_PAYLOAD_DIR=/path/to/rootfs-subset cargo build --release
+```
+
+At build time every regular file below that directory is staged under
+`$OUT_DIR/payload_bundle/` and indexed by its virtual path
+(`<root>/usr/lib/dyld` -> `/usr/lib/dyld`), and `$OUT_DIR/payload_bundle.rs` holds
+the resulting `(path, bytes)` table. `src/exec/payload.rs` *is* that table, so no
+external path appears anywhere in the sources, `cargo:rerun-if-env-changed`
+rebuilds when the variable changes, and a build without it links no payload bytes
+at all (the table is `&[]` and the image size is unchanged).
+
+`syscall::vfs::lookup` searches the payload first and the built-in images second,
+so `open`/`open_nocancel`/`fstatat64`, `csops`' size lookups and the loaders all
+resolve against one table.
+
+### What runs
+
+After `MILESTONE 2C/2B/3A/3B` have reported `PASS`, `exec::payload_run::run`
+starts the staged program at EL0:
+
+* the program is `/usr/bin/true` when the bundle has it, otherwise the first file
+  that parses as an `MH_EXECUTE` arm64 Mach-O;
+* its `LC_LOAD_DYLINKER` is read back through the same VFS (a linker the bundle
+  does not carry falls back to the built-in one; a path missing from both stops
+  the run with a message);
+* an image with a linker is mapped like 3A (linker at `0x1_1000_0000`, the
+  `dyld_runtime_abi` stack, `pfz=` pointing at the commpage), one without goes
+  through the 2C loader, which applies its chained fixups and installs the stub
+  page;
+* the transcript lists the slice selected in each universal container, every
+  `LC_SEGMENT_64` (`segname`, `vmaddr`, `vmsize`, file range, `rwx`), every BSD
+  syscall / Mach trap in order, and the teardown counters.
+
+Without the variable the step prints one line
+(`> payload: no tree staged by this build -> nothing to run`) and the rest of the
+boot is unchanged.
+
+### Trace format and ceilings
+
+```text
+[trace #7] bsd #5 (open) args=(0x110001840, 0x0, 0x0, 0x16fdffe70, 0x0, 0x0) at dyld+0x10e8 -> 0x3
+[trace #19] mach -15 (_kernelrpc_mach_vm_map_trap) args=(...) at dyld+0x1260 -> 0x0
+[trace] EL0 fault DABORT_EL0 at dyld+0x1310 (FAR_EL1=0x1000, ELR_EL1=0x110001310, ESR_EL1=0x92000006)
+```
+
+`#N` is the record's position, `at image+offset` is `ELR_EL1` resolved against the
+loaded images, and the reply is a value or `errno N`. A call with no handler is
+marked `UNIMPLEMENTED` and answered `ENOSYS` (BSD) or `KERN_INVALID_ARGUMENT`
+(Mach) instead of faulting.
+
+Two ceilings keep an unknown binary from spinning: `trace::DEFAULT_STEP_LIMIT`
+(512 records) and `trace::DEFAULT_MISSING_LIMIT` (8 consecutive calls without a
+handler). Reaching either ends the user context with `trace::LIMIT_STATUS` (200),
+prints the reason and the totals, and tears the address space down:
+
+```text
+[trace] limit reached: 6 call(s) traced, 1 consecutive without a handler -> stopping the user context (status 200)
+> payload: /usr/lib/dyld stopped with status 200: 6 call(s) traced, 2 without a handler, 0 EL0 fault(s)
+> payload: teardown released 12 frame(s), 7 page table(s) -> 0/1024 frames, 14/128 tables
+```
+
+An EL0 abort dumps `FAR_EL1`/`ELR_EL1`/`ESR_EL1`, the faulting `image+offset`,
+`pc`/`sp`/`cpsr` and `x0..x30` before stopping the same way (status 139).
+
+### Self-test tree
+
+`build.rs` also writes `target/dummy_payload/` from its own generators, so the
+payload path can be exercised with no external binary at all:
+
+```text
+/usr/bin/true    main executable with LC_LOAD_DYLINKER /usr/lib/dyld
+/usr/lib/dyld    linker image (MH_DYLINKER, LC_UNIXTHREAD EL0 program)
+/usr/bin/hello   standalone MH_EXECUTE (chained fixups + stub calls)
+```
+
+```sh
+KITSUNE_PAYLOAD_DIR=target/dummy_payload cargo build --release
+qemu-system-aarch64 -machine virt -cpu cortex-a72 -nographic \
+  -kernel target/aarch64-unknown-none/release/kitsune-kernel
+```
+
+That run traces the linker through 21 calls and then faults on the `__PAGEZERO`
+probe the 3B program performs deliberately, which is what produces the fault
+dump. A bundle holding only `/usr/bin/hello` takes the static path and exits 0
+after `mmap`/`write`/`mprotect`/`exit`.
+
+### Limits
+
+There is no shared cache and no real Apple dyld in this repository, so a genuine
+rootfs subset is traced for as long as the implemented surface carries it: a
+missing symbol service, `libSystem` or the shared cache ends in an
+`UNIMPLEMENTED`/`ENOENT` trace line, exactly as the milestone runs document.
 
 ## Milestone 2C result
 
@@ -641,6 +742,11 @@ layer really does operate on the extended space rather than on a window.
   unregistered BSD number logs the call and returns `ENOSYS`; an empty Mach trap
   slot logs the trap and returns `KERN_INVALID_ARGUMENT`. Nothing is guessed to
   make a caller happy.
+* The external payload bundle is build output, not a specification: `build.rs`
+  decides the staging layout and the virtual-path mapping, the kernel sees only
+  the generated `(path, bytes)` table, and the coordinates of an injected rootfs
+  never appear in the sources. The dummy tree under `target/` is regenerated on
+  every build for the same reason.
 * The initial stack is 8-byte aligned only (`stack_alignment_rule`): the kernel
   performs no 16-byte rounding, leaving that to the linker after entry.
 

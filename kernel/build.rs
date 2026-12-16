@@ -60,7 +60,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
 // Image constants
@@ -675,6 +675,172 @@ fn generate_commpage_spec(out_dir: &PathBuf) -> CommpageSpec {
         specs_dir().join("dyld_runtime_abi.jsonl").display()
     );
     spec
+}
+
+// ---------------------------------------------------------------------------
+// External payload bundle (`KITSUNE_PAYLOAD_DIR`)
+// ---------------------------------------------------------------------------
+//
+// The kernel's file table normally carries only the images this script
+// generates. A build can inject an external tree instead — an Apple rootfs
+// subset, for instance — by pointing `KITSUNE_PAYLOAD_DIR` at it. Every regular
+// file below that directory is staged under `$OUT_DIR/payload_bundle/` and
+// indexed by its virtual path (`<root>/usr/bin/true` -> `/usr/bin/true`), so the
+// kernel serves the bytes without knowing where they came from. A build without
+// the variable stages nothing and links nothing.
+
+/// Environment variable that selects an external payload tree.
+const PAYLOAD_ENV: &str = "KITSUNE_PAYLOAD_DIR";
+
+/// One file staged for the bundle.
+struct StagedPayload {
+    /// Virtual path the kernel serves (`/usr/bin/true`).
+    path: String,
+    /// File name inside `$OUT_DIR/payload_bundle/`.
+    staged: String,
+}
+
+/// Virtual path of a host file below the payload root.
+fn payload_virtual_path(root: &Path, file: &Path) -> String {
+    let rel = file.strip_prefix(root).unwrap_or(file);
+    let mut out = String::from("/");
+    for (i, part) in rel.components().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(&part.as_os_str().to_string_lossy());
+    }
+    out
+}
+
+/// Collect every regular file below `dir`, following symbolic links but never
+/// visiting the same directory twice (a link loop would otherwise hang the
+/// build).
+fn walk_payload(root: &Path, dir: &Path, seen: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if seen.contains(&canonical) {
+        return;
+    }
+    seen.push(canonical);
+
+    let entries = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read payload directory {}: {e}", dir.display()));
+    let mut paths: Vec<PathBuf> = entries
+        .map(|e| {
+            e.unwrap_or_else(|err| panic!("read payload directory {}: {err}", dir.display()))
+                .path()
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        // `metadata` follows a symbolic link, so the target's kind decides.
+        let meta = fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("stat payload file {}: {e}", path.display()));
+        if meta.is_dir() {
+            walk_payload(root, &path, seen, out);
+        } else if meta.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// Stage the payload tree, emit `<OUT_DIR>/payload_bundle.rs`, and return the
+/// number of files that were staged.
+fn generate_payload_bundle(out_dir: &PathBuf) -> usize {
+    println!("cargo:rerun-if-env-changed={PAYLOAD_ENV}");
+    let bundle_dir = out_dir.join("payload_bundle");
+    // A bundle staged by an earlier build must not survive: the kernel links
+    // exactly what this run reports.
+    let _ = fs::remove_dir_all(&bundle_dir);
+
+    let mut staged: Vec<StagedPayload> = Vec::new();
+    let root = env::var_os(PAYLOAD_ENV)
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(root) = root {
+        if root.is_dir() {
+            let root = fs::canonicalize(&root).unwrap_or(root);
+            println!("cargo:rerun-if-changed={}", root.display());
+            let mut files = Vec::new();
+            walk_payload(&root, &root, &mut Vec::new(), &mut files);
+            files.sort();
+            fs::create_dir_all(&bundle_dir)
+                .unwrap_or_else(|e| panic!("create {}: {e}", bundle_dir.display()));
+            for (index, file) in files.iter().enumerate() {
+                let bytes = fs::read(file)
+                    .unwrap_or_else(|e| panic!("read payload file {}: {e}", file.display()));
+                let name = format!("{index:04}.bin");
+                let path = bundle_dir.join(&name);
+                fs::write(&path, &bytes)
+                    .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+                staged.push(StagedPayload {
+                    path: payload_virtual_path(&root, file),
+                    staged: name,
+                });
+            }
+        } else {
+            println!(
+                "cargo:warning={PAYLOAD_ENV}={} is not a directory; staging nothing",
+                root.display()
+            );
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("// Generated by build.rs from $KITSUNE_PAYLOAD_DIR.\n");
+    out.push_str("// Edit the environment variable or build.rs, never this file.\n\n");
+    out.push_str(
+        "/// One file of the external payload tree, addressed by its virtual path.\n\
+         pub struct PayloadFile {\n\
+         \x20   pub path: &'static str,\n\
+         \x20   pub data: &'static [u8],\n\
+         }\n\n",
+    );
+    if staged.is_empty() {
+        out.push_str("/// No payload tree was staged for this build.\n");
+        out.push_str("pub static PAYLOAD_FILES: &[PayloadFile] = &[];\n");
+    } else {
+        out.push_str("/// Every file of the external payload tree, sorted by virtual path.\n");
+        out.push_str("pub static PAYLOAD_FILES: &[PayloadFile] = &[\n");
+        for file in &staged {
+            let escaped: String = file.path.chars().flat_map(|c| c.escape_default()).collect();
+            out.push_str(&format!(
+                "    PayloadFile {{ path: \"{escaped}\", data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/payload_bundle/{}\")) }},\n",
+                file.staged
+            ));
+        }
+        out.push_str("];\n");
+    }
+    let path = out_dir.join("payload_bundle.rs");
+    fs::write(&path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    staged.len()
+}
+
+/// Write the payload self-test tree used by the `KITSUNE_PAYLOAD_DIR` check.
+///
+/// It lives under `target/`, never in the kernel image, and carries this
+/// script's own images so the payload path can be exercised without any
+/// external binary:
+///
+/// ```text
+/// /usr/bin/true    main executable  (LC_LOAD_DYLINKER /usr/lib/dyld)
+/// /usr/lib/dyld    the linker image (LC_UNIXTHREAD EL0 program)
+/// /usr/bin/hello   standalone MH_EXECUTE (no linker)
+/// ```
+fn write_dummy_payload(root: &Path, main: &[u8], dyld: &[u8], hello: &[u8]) {
+    let _ = fs::remove_dir_all(root);
+    for (rel, bytes) in [
+        ("usr/bin/true", main),
+        ("usr/lib/dyld", dyld),
+        ("usr/bin/hello", hello),
+    ] {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .unwrap_or_else(|e| panic!("create {}: {e}", parent.display()));
+        }
+        fs::write(&path, bytes).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1591,6 +1757,19 @@ fn main() {
     let dyl_thin = build_dylinker(&commpage);
     verify_main_executable(&main_thin);
     verify_dylinker(&dyl_thin);
+
+    // ---- payload: self-test tree first, then the external bundle ----
+    //
+    // Order matters: the self-test tree is written before the bundle is staged,
+    // so `KITSUNE_PAYLOAD_DIR=target/dummy_payload` works on a clean tree too.
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    write_dummy_payload(
+        &manifest.join("target").join("dummy_payload"),
+        &main_thin,
+        &dyl_thin,
+        &image,
+    );
+    let _ = generate_payload_bundle(&out_dir);
 
     // Slice order is deliberate: the plain arm64 slice is last, so a selector
     // that simply takes the first arm64 slice picks arm64e and fails.

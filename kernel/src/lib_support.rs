@@ -160,7 +160,16 @@ pub extern "C" fn kernel_main() -> ! {
     uart::flush();
     let _ = exec_3b;
 
-    // 12. Exercise the EL1 exception vector table + register-frame dump.
+    // 12. External payload: when the build was pointed at a tree with
+    //     `KITSUNE_PAYLOAD_DIR`, boot its executable through the payload VFS
+    //     with the traced syscall surface. Without the variable this does
+    //     nothing at all.
+    println!();
+    let payload_status = unsafe { crate::exec::payload_run::run() };
+    uart::flush();
+    let _ = payload_status;
+
+    // 13. Exercise the EL1 exception vector table + register-frame dump.
     crate::exception::trigger_breakpoint_selftest();
 
     println!("[boot] Kitsune foundation initialised. Entering idle loop.");

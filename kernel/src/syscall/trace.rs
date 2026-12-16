@@ -1,4 +1,5 @@
-//! Syscall / Mach-trap tracing for the dynamic-linker bootstrap (Milestone 3A).
+//! Syscall / Mach-trap tracing for a traced user context (Milestones 3A/3B and
+//! the external payload run).
 //!
 //! A real `/usr/lib/dyld` calls the kernel through dozens of entry points before
 //! it has done anything useful. When the trace is enabled the dispatcher logs
@@ -8,6 +9,15 @@
 //! marked `UNIMPLEMENTED` and answered with `ENOSYS` (BSD) or `KERN_FAILURE`
 //! (Mach) instead of faulting, so a foreign binary can keep running and the
 //! transcript still shows exactly where it touched an unimplemented surface.
+//!
+//! Two output shapes share one set of counters:
+//!
+//! * the compact form the 3A/3B transcripts use (`[trace] bsd #5 ...`);
+//! * the numbered payload form ([`begin_payload`], `[trace #12] bsd 5 (open)
+//!   args=(...) at dyld+0x1104 -> 0x3`), which also bounds the run: a step
+//!   ceiling and a ceiling on consecutive calls without a handler. Either
+//!   ceiling stops the user context through [`LIMIT_STATUS`] instead of letting
+//!   an unknown binary spin forever.
 //!
 //! Counters are plain statics: the kernel is single-core and the dispatcher runs
 //! with interrupts masked.
@@ -35,6 +45,14 @@ pub struct Counters {
     pub faults: u32,
 }
 
+/// Default ceiling on the number of calls a payload run traces.
+pub const DEFAULT_STEP_LIMIT: u32 = 512;
+/// Default ceiling on consecutive calls that no handler answers.
+pub const DEFAULT_MISSING_LIMIT: u32 = 8;
+/// Status handed to the user context when a ceiling stops it (128 + `SIGKILL`
+/// style value beyond the kernel's own statuses).
+pub const LIMIT_STATUS: i32 = 200;
+
 static mut ENABLED: bool = false;
 static mut COUNTERS: Counters = Counters {
     bsd_calls: 0,
@@ -44,12 +62,44 @@ static mut COUNTERS: Counters = Counters {
     faults: 0,
 };
 
+/// Numbered output with the argument tuple spelled out (payload runs).
+static mut PAYLOAD_MODE: bool = false;
+/// Sequence number of the most recent record.
+static mut STEP: u32 = 0;
+/// Calls allowed in this run (`0` = unlimited).
+static mut STEP_LIMIT: u32 = 0;
+/// Consecutive unhandled calls allowed (`0` = unlimited).
+static mut MISSING_LIMIT: u32 = 0;
+/// Consecutive calls that no handler answered.
+static mut MISSING_STREAK: u32 = 0;
+/// A ceiling has been crossed; the dispatcher must stop the user context.
+static mut STOP: bool = false;
+
 /// Start recording (called just before control passes to a traced image).
 pub fn begin() {
     unsafe {
         let c = &mut *core::ptr::addr_of_mut!(COUNTERS);
         *c = Counters::default();
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(PAYLOAD_MODE), false);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(STEP), 0);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(STEP_LIMIT), 0);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(MISSING_LIMIT), 0);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(MISSING_STREAK), 0);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(STOP), false);
         core::ptr::write_volatile(core::ptr::addr_of_mut!(ENABLED), true);
+    }
+}
+
+/// Start a numbered, bounded trace for one payload run.
+///
+/// `step_limit` caps the number of records, `missing_limit` the number of
+/// consecutive calls that no handler answers; `0` disables that ceiling.
+pub fn begin_payload(step_limit: u32, missing_limit: u32) {
+    begin();
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(PAYLOAD_MODE), true);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(STEP_LIMIT), step_limit);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(MISSING_LIMIT), missing_limit);
     }
 }
 
@@ -57,6 +107,9 @@ pub fn begin() {
 pub fn end() {
     unsafe {
         core::ptr::write_volatile(core::ptr::addr_of_mut!(ENABLED), false);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(PAYLOAD_MODE), false);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(STEP_LIMIT), 0);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(MISSING_LIMIT), 0);
     }
 }
 
@@ -65,9 +118,69 @@ pub fn enabled() -> bool {
     unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ENABLED)) }
 }
 
+/// True while the numbered payload format is in use.
+pub fn payload_mode() -> bool {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PAYLOAD_MODE)) }
+}
+
 /// Snapshot the counters.
 pub fn counters() -> Counters {
     unsafe { *core::ptr::addr_of!(COUNTERS) }
+}
+
+/// Sequence number of the most recent record.
+pub fn step() -> u32 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(STEP)) }
+}
+
+/// Count one record, updating the missing streak, and report the sequence
+/// number it takes. A payload run's ceilings are crossed here.
+fn count_step(handled: bool) -> u32 {
+    unsafe {
+        let step = &mut *core::ptr::addr_of_mut!(STEP);
+        *step += 1;
+        let n = *step;
+        if payload_mode() {
+            let streak = &mut *core::ptr::addr_of_mut!(MISSING_STREAK);
+            if handled {
+                *streak = 0;
+            } else {
+                *streak = streak.saturating_add(1);
+            }
+            let stop = &mut *core::ptr::addr_of_mut!(STOP);
+            if !*stop {
+                let max_steps = core::ptr::read_volatile(core::ptr::addr_of!(STEP_LIMIT));
+                let max_missing = core::ptr::read_volatile(core::ptr::addr_of!(MISSING_LIMIT));
+                if (max_steps != 0 && n >= max_steps) || (max_missing != 0 && *streak >= max_missing)
+                {
+                    *stop = true;
+                }
+            }
+        }
+        n
+    }
+}
+
+/// Take the reason a ceiling stopped the payload run, logging it once.
+///
+/// The dispatcher calls this after every record; a value means the user context
+/// must be ended with that status.
+pub fn take_stop_reason() -> Option<i32> {
+    unsafe {
+        if !core::ptr::read_volatile(core::ptr::addr_of!(STOP)) {
+            return None;
+        }
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(STOP), false);
+        let n = core::ptr::read_volatile(core::ptr::addr_of!(STEP));
+        let streak = core::ptr::read_volatile(core::ptr::addr_of!(MISSING_STREAK));
+        crate::println!(
+            "[trace] limit reached: {} call(s) traced, {} consecutive without a handler -> stopping the user context (status {})",
+            n,
+            streak,
+            LIMIT_STATUS
+        );
+        Some(LIMIT_STATUS)
+    }
 }
 
 /// Present a program counter as `image+0xoffset` (or a bare address).
@@ -115,6 +228,25 @@ pub fn record_bsd(number: u32, args: &[u64; 8], elr: u64, value: u64, error: boo
         w.len()
     };
     let reply = crate::exec::stack::written(&rbuf[..rn]);
+    let step = count_step(handled);
+    if payload_mode() {
+        crate::println!(
+            "[trace #{}] bsd #{} ({}) args=({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) at {} -> {}{}",
+            step,
+            number,
+            name,
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            args[4],
+            args[5],
+            caller(elr, &mut cbuf),
+            if handled { "" } else { "UNIMPLEMENTED " },
+            reply
+        );
+        return;
+    }
     crate::println!(
         "[trace] bsd #{:<3} {}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) <- {}{} -> {}",
         number,
@@ -145,6 +277,25 @@ pub fn record_mach(index: u32, args: &[u64; 8], elr: u64, value: u64, handled: b
         .map(|e| e.name)
         .unwrap_or("?");
     let mut cbuf = [0u8; 40];
+    let step = count_step(handled);
+    if payload_mode() {
+        crate::println!(
+            "[trace #{}] mach -{} ({}) args=({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) at {} -> {}{:#x}",
+            step,
+            index,
+            name,
+            args[0],
+            args[1],
+            args[2],
+            args[3],
+            args[4],
+            args[5],
+            caller(elr, &mut cbuf),
+            if handled { "" } else { "UNIMPLEMENTED " },
+            value
+        );
+        return;
+    }
     crate::println!(
         "[trace] mach -{:<3} {}({:#x}, {:#x}, {:#x}, {:#x}) <- {}{} -> {:#x}",
         index,
@@ -161,22 +312,42 @@ pub fn record_mach(index: u32, args: &[u64; 8], elr: u64, value: u64, handled: b
 
 /// Log an exception taken from EL0 that is not an `svc` (fault, undefined
 /// instruction, …) and count it.
+///
+/// The dump names the faulting image offset and every register that the frame
+/// carries, so a crash inside a foreign binary can be placed in that binary
+/// without a debugger.
 pub fn user_fault(frame: &ArmSavedState64, ec_name: &str) {
     let c = unsafe { &mut *core::ptr::addr_of_mut!(COUNTERS) };
     c.faults += 1;
     let mut cbuf = [0u8; 40];
     crate::println!(
-        "[trace] EL0 fault {} at {} (FAR={:#x}, ELR={:#x}, x16={:#x})",
+        "[trace] EL0 fault {} at {} (FAR_EL1={:#018x}, ELR_EL1={:#018x}, ESR_EL1={:#018x})",
         ec_name,
         caller(frame.pc, &mut cbuf),
         frame.far,
         frame.pc,
-        frame.x[16]
+        frame.esr
     );
-    crate::println!(
-        "[trace]        x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} sp={:#x}",
-        frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[8], frame.sp
-    );
+    crate::println!("[trace]   pc={:#018x} sp={:#018x} cpsr={:#010x}", frame.pc, frame.sp, frame.cpsr);
+    for row in 0..8 {
+        let base = row * 4;
+        let mut buf = [0u8; 128];
+        let n = {
+            use core::fmt::Write;
+            let mut w = crate::exec::stack::StrBuf::new(&mut buf);
+            let _ = write!(w, "[trace]  ");
+            for i in base..core::cmp::min(base + 4, 31) {
+                let v = match i {
+                    29 => frame.fp,
+                    30 => frame.lr,
+                    _ => frame.x[i],
+                };
+                let _ = write!(w, " x{:<2}={:#018x}", i, v);
+            }
+            w.len()
+        };
+        crate::println!("{}", crate::exec::stack::written(&buf[..n]));
+    }
 }
 
 /// Print the end-of-run summary.

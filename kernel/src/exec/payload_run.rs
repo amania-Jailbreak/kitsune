@@ -1,0 +1,502 @@
+//! External payload run: boot the program a build staged from
+//! `KITSUNE_PAYLOAD_DIR`.
+//!
+//! Nothing here runs unless `build.rs` staged a tree, so a plain boot is
+//! unchanged. The program's bytes are read back through the payload VFS
+//! (`syscall::vfs::lookup`) rather than from the images the kernel generates, so
+//! the kernel finds `main` and its `LC_LOAD_DYLINKER` exactly the way a user-space
+//! loader would.
+//!
+//! The run reports, in order:
+//!
+//! 1. the payload manifest;
+//! 2. the slice selected for the main executable and for the linker;
+//! 3. every `LC_SEGMENT_64` of both images (`segname`, `vmaddr`, `vmsize`,
+//!    protection and the runtime address after the slide);
+//! 4. every BSD syscall / Mach trap in order, with the caller's
+//!    `image+offset` and the reply (`[trace #N] ...`);
+//! 5. a full register dump if an EL0 fault ends the program.
+//!
+//! Two ceilings bound the run (`trace::DEFAULT_STEP_LIMIT`,
+//! `trace::DEFAULT_MISSING_LIMIT`): the dispatcher ends the user context with
+//! `trace::LIMIT_STATUS` instead of letting an unknown binary spin. Teardown
+//! then returns every frame and page table to the pool.
+//!
+//! An image with `LC_LOAD_DYLINKER` is mapped the way the Milestone 3A path maps
+//! it (linker at `DYLD_BASE`, `dyld_runtime_abi.jsonl` stack, linker entry). An
+//! image without one is not a dynamic process: it goes through the Milestone 2C
+//! loader, which applies its chained fixups, installs the syscall stub page and
+//! builds a plain stack.
+//!
+//! Licence: MIT OR Apache-2.0.
+
+use crate::abi::constants::{MH_DYLINKER, MH_EXECUTE, VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
+use crate::exec::dyld::DYLD_BASE;
+use crate::exec::payload::{self, PayloadFile};
+use crate::exec::stack::{self, StackRequest, StrBuf};
+use crate::exec::{self, MappedImage, MAIN_BASE};
+use crate::macho::fat;
+use crate::macho::MachOImage;
+use crate::mm::commpage;
+use crate::mm::desc::PAGE_SIZE;
+use crate::mm::paging;
+use crate::syscall::{trace, vfs};
+
+/// Path preferred as the program to boot when the bundle carries it.
+const PREFERRED_MAIN: &str = "/usr/bin/true";
+
+/// Render `write!(buf, ...)` and return the written prefix.
+macro_rules! render {
+    ($buf:expr, $($arg:tt)*) => {{
+        use core::fmt::Write;
+        let n = {
+            let mut w = StrBuf::new(&mut $buf);
+            let _ = write!(w, $($arg)*);
+            w.len()
+        };
+        crate::exec::stack::written(&$buf[..n])
+    }};
+}
+
+/// Where to eret, and with which process arguments.
+struct Launch {
+    entry: u64,
+    sp: u64,
+    argc: u64,
+    argv: u64,
+    envp: u64,
+    apple: u64,
+}
+
+/// True when the bytes are a Mach-O this kernel can start as a main executable.
+fn is_executable(bytes: &[u8]) -> bool {
+    match fat::select_arm64_image(bytes) {
+        Ok(selected) => MachOImage::parse(selected.bytes)
+            .map(|m| m.header.filetype == MH_EXECUTE)
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// `/usr/bin/true` when the bundle has it, else the first staged executable.
+fn choose_main() -> Option<&'static PayloadFile> {
+    if let Some(file) = payload::entry(PREFERRED_MAIN) {
+        return Some(file);
+    }
+    payload::files().iter().find(|f| is_executable(f.data))
+}
+
+/// Report the container layout and the slice that was selected, then parse it.
+fn describe_slice(path: &str, bytes: &'static [u8]) -> Option<MachOImage<'static>> {
+    match fat::FatImage::parse(bytes) {
+        Some(container) => {
+            crate::println!(
+                "[payload] {}: universal container, {} slice(s)",
+                path,
+                container.count()
+            );
+            container.describe(path);
+        }
+        None => crate::println!("[payload] {}: thin Mach-O, nothing to select", path),
+    }
+    let selected = match fat::select_arm64_image(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::println!("[payload] {}: no runnable arm64 slice ({:?})", path, e);
+            return None;
+        }
+    };
+    if let Some(slice) = selected.slice {
+        crate::println!(
+            "[payload] {}: selected slice [{}] {} cputype={:#x} cpusubtype={:#x} offset={:#x} size={:#x} arm64e={}",
+            path,
+            slice.index,
+            slice.arch_name(),
+            slice.cputype,
+            slice.cpusubtype,
+            slice.offset,
+            slice.size,
+            slice.is_arm64e()
+        );
+    }
+    let macho = match MachOImage::parse(selected.bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            crate::println!("[payload] {}: mach header rejected ({:?})", path, e);
+            return None;
+        }
+    };
+    crate::println!(
+        "[payload] {}: filetype={} ncmds={} sizeofcmds={} flags={:#x} link-time entry={:#x}",
+        path,
+        macho.header.filetype,
+        macho.header.ncmds,
+        macho.header.sizeofcmds,
+        macho.header.flags,
+        macho.entry_vmaddr_any().unwrap_or(0)
+    );
+    Some(macho)
+}
+
+/// Print `segname vmaddr vmsize file prot -> runtime` for one image.
+fn list_segments(path: &str, macho: &MachOImage, slide: u64) {
+    crate::println!(
+        "[payload] {} LC_SEGMENT_64 map (runtime = vmaddr + slide {:#x}):",
+        path,
+        slide
+    );
+    for (seg, _) in macho.iter_segments() {
+        let start = seg.vmaddr.wrapping_add(slide);
+        let guard = seg.filesize == 0 && seg.initprot == 0;
+        crate::println!(
+            "[payload]   {:<16} vmaddr {:#012x} vmsize {:#010x} file {:#06x}+{:#07x} {}{}{} {}-> {:#x}",
+            seg.name(),
+            seg.vmaddr,
+            seg.vmsize,
+            seg.fileoff,
+            seg.filesize,
+            if seg.initprot & VM_PROT_READ != 0 { 'r' } else { '-' },
+            if seg.initprot & VM_PROT_WRITE != 0 { 'w' } else { '-' },
+            if seg.initprot & VM_PROT_EXECUTE != 0 { 'x' } else { '-' },
+            if guard { "guard " } else { "" },
+            start
+        );
+    }
+}
+
+/// Map the main executable and, when the image asks for one, its linker.
+///
+/// Returns the process launch parameters, or `None` when a mapping failed.
+unsafe fn launch_dynamic(
+    main_file: &PayloadFile,
+    main_macho: &MachOImage,
+    main_bytes: &'static [u8],
+    linker_path: &str,
+    linker_bytes: &'static [u8],
+    linker_macho: &MachOImage,
+) -> Option<Launch> {
+    let main: MappedImage = match exec::map_image_only(main_bytes, MAIN_BASE) {
+        Ok(m) => m,
+        Err(e) => {
+            crate::println!("> payload: {} load failed: {:?}", main_file.path, e);
+            return None;
+        }
+    };
+    list_segments(main_file.path, main_macho, main.slide);
+
+    crate::println!();
+    let linker: MappedImage = match exec::map_image_only(linker_bytes, DYLD_BASE) {
+        Ok(m) => m,
+        Err(e) => {
+            crate::println!("> payload: {} load failed: {:?}", linker_path, e);
+            return None;
+        }
+    };
+    list_segments(linker_path, linker_macho, linker.slide);
+
+    // ---- commpage + initial stack (`apple[]` per dyld_runtime_abi.jsonl) ----
+    let comm = match commpage::install() {
+        Some(base) => base,
+        None => {
+            crate::println!("> payload: commpage mapping failed");
+            return None;
+        }
+    };
+    crate::println!(
+        "> payload: commpage {:#x} ({} byte(s)), pfz= points at it",
+        comm,
+        commpage::SIZE
+    );
+
+    let seed = crate::arch::cpu::cntpct_el0();
+    let (stack_base, stack_top) = stack::geometry(0);
+    let pages = (stack_top - stack_base) / PAGE_SIZE as u64;
+    let mut b_pfz = [0u8; 96];
+    let mut b_guard = [0u8; 96];
+    let mut b_entropy = [0u8; 96];
+    let mut b_munge = [0u8; 96];
+    let mut b_mainstack = [0u8; 128];
+    let mut b_thport = [0u8; 96];
+    let mut b_security = [0u8; 96];
+    let pfz = render!(b_pfz, "pfz=0x{:x}", comm);
+    let guard = seed & !0xff00u64;
+    let guard_s = render!(b_guard, "stack_guard=0x{:x}", guard);
+    let entropy_s = render!(
+        b_entropy,
+        "malloc_entropy=0x{:x},0x{:x}",
+        seed.rotate_left(17),
+        0xa5a5_5a5a_c3c3_3c3c ^ seed
+    );
+    let munge_s = render!(b_munge, "ptr_munge=0x{:x}", seed.rotate_right(7));
+    let mainstack_s = render!(
+        b_mainstack,
+        "main_stack=0x{:x},0x{:x},0x{:x},0x{:x}",
+        stack_top - stack::RESERVED_TOP_BYTES,
+        stack_top - stack::RESERVED_TOP_BYTES - stack_base,
+        stack_base,
+        pages * PAGE_SIZE as u64
+    );
+    let thport_s = render!(
+        b_thport,
+        "th_port=0x{:x}",
+        crate::abi::constants::mach_port_name(0x20, 1)
+    );
+    let security_s = render!(b_security, "security_config=0x{:x}", 0u32);
+    let apple = [
+        pfz,
+        guard_s,
+        entropy_s,
+        munge_s,
+        mainstack_s,
+        thport_s,
+        security_s,
+    ];
+    let argv = [main_file.path];
+    let envp = ["KITSUNE=1"];
+    let layout = match stack::build(&StackRequest {
+        argv: &argv,
+        envp: &envp,
+        apple: &apple,
+        exec_path: main_file.path,
+        main_mach_header: Some(main.image_base),
+        stack_pages: 0,
+    }) {
+        Ok(l) => l,
+        Err(e) => {
+            crate::println!("> payload: stack build failed: {:?}", e);
+            return None;
+        }
+    };
+    crate::println!(
+        "> payload: stack [0x{:x}..0x{:x}) {} page(s), sp={:#x} argc={} argv={:#x} envp={:#x} apple={:#x}",
+        layout.base,
+        layout.top,
+        layout.pages,
+        layout.sp,
+        layout.argc,
+        layout.argv,
+        layout.envp,
+        layout.apple
+    );
+    crate::println!(
+        "> payload: eret entry {:#x} (main base {:#x}, linker base {:#x})",
+        linker.entry,
+        main.image_base,
+        linker.image_base
+    );
+    Some(Launch {
+        entry: linker.entry,
+        sp: layout.sp,
+        argc: layout.argc,
+        argv: layout.argv,
+        envp: layout.envp,
+        apple: layout.apple,
+    })
+}
+
+/// Map, relocate and stage a static image through the Milestone 2C loader.
+unsafe fn launch_static(
+    main_file: &PayloadFile,
+    main_macho: &MachOImage,
+    main_bytes: &'static [u8],
+) -> Option<Launch> {
+    let argv = [main_file.path];
+    let envp = ["KITSUNE=1"];
+    let image = match exec::load_at(main_bytes, &argv, &envp, Some(MAIN_BASE)) {
+        Ok(i) => i,
+        Err(e) => {
+            crate::println!("> payload: {} load failed: {:?}", main_file.path, e);
+            return None;
+        }
+    };
+    list_segments(main_file.path, main_macho, image.slide);
+    if commpage::install().is_none() {
+        crate::println!("> payload: commpage mapping failed");
+        return None;
+    }
+    crate::println!(
+        "> payload: eret entry {:#x} (image base {:#x}, slide {:#x}), stubs and fixups applied",
+        image.entry,
+        image.image_base,
+        image.slide
+    );
+    Some(Launch {
+        entry: image.entry,
+        sp: image.user_sp,
+        argc: image.argc,
+        argv: image.argv,
+        envp: image.envp,
+        apple: 0,
+    })
+}
+
+/// Run one bounded, traced EL0 context, report it, and tear the space down.
+unsafe fn execute(label: &str, launch: &Launch) -> i32 {
+    crate::println!(
+        "> payload: trace ceiling {} call(s), {} consecutive unimplemented call(s)",
+        trace::DEFAULT_STEP_LIMIT,
+        trace::DEFAULT_MISSING_LIMIT
+    );
+    crate::println!("---------------------------------------------");
+    crate::drivers::uart::flush();
+
+    trace::begin_payload(trace::DEFAULT_STEP_LIMIT, trace::DEFAULT_MISSING_LIMIT);
+    crate::exception::set_user_fault_recovery(true);
+    crate::arch::clear_exit_request();
+    crate::arch::run_user(
+        launch.entry,
+        launch.sp,
+        launch.argc,
+        launch.argv,
+        launch.envp,
+        launch.apple,
+    );
+    crate::exception::set_user_fault_recovery(false);
+    trace::end();
+
+    let status = core::ptr::read_volatile(
+        core::ptr::addr_of!(crate::arch::vectors::user_exit_code) as *const u32,
+    ) as i32;
+    let calls = trace::counters();
+    trace::summary();
+    crate::println!(
+        "> payload: {} stopped with status {}: {} call(s) traced, {} without a handler, {} EL0 fault(s)",
+        label,
+        status,
+        calls.bsd_calls + calls.mach_calls,
+        calls.bsd_missing + calls.mach_missing,
+        calls.faults
+    );
+
+    // ---- teardown: no frame and no page table may be left behind ----
+    let (frames, tables) = exec::release_address_space();
+    crate::println!(
+        "> payload: teardown released {} frame(s), {} page table(s) -> {}/{} frames, {}/{} tables",
+        frames,
+        tables,
+        paging::frames_in_use(),
+        paging::frames_total(),
+        paging::tables_in_use(),
+        paging::tables_total()
+    );
+    crate::drivers::uart::flush();
+    status
+}
+
+/// Run the staged payload program at EL0 and report its exit status.
+///
+/// # Safety
+/// Must run at EL1 after MMU init and after the earlier milestones released
+/// their user mappings.
+pub unsafe fn run() -> i32 {
+    crate::println!("---------------------------------------------");
+    crate::println!("[payload] external payload VFS (KITSUNE_PAYLOAD_DIR)");
+    if payload::is_empty() {
+        crate::println!("> payload: no tree staged by this build -> nothing to run");
+        return 0;
+    }
+    crate::println!("> payload: {} file(s) staged", payload::count());
+    for file in payload::files() {
+        crate::println!("> payload: {:<28} {} byte(s)", file.path, file.data.len());
+    }
+
+    // ---- 1. which program, and where its bytes come from ----
+    let main_file = match choose_main() {
+        Some(f) => f,
+        None => {
+            crate::println!("> payload: no MH_EXECUTE in the bundle -> nothing to run");
+            return 0;
+        }
+    };
+    let main_bytes = match vfs::lookup(main_file.path) {
+        Some(b) => b,
+        None => {
+            crate::println!("> payload: {} is not readable through the VFS", main_file.path);
+            return 1;
+        }
+    };
+    crate::println!(
+        "> payload: program {} ({} byte(s)) read through the VFS",
+        main_file.path,
+        main_bytes.len()
+    );
+    let main_macho = match describe_slice(main_file.path, main_bytes) {
+        Some(m) => m,
+        None => return 1,
+    };
+
+    // ---- 2. the linker the image asks for, also from the payload VFS ----
+    let mut linker_bytes: Option<&'static [u8]> = None;
+    let mut linker_path = "";
+    if let Some(requested) = main_macho.dylinker() {
+        match vfs::lookup(requested) {
+            Some(bytes) => {
+                crate::println!(
+                    "> payload: LC_LOAD_DYLINKER {} -> VFS hit ({} byte(s))",
+                    requested,
+                    bytes.len()
+                );
+                linker_bytes = Some(bytes);
+                linker_path = requested;
+            }
+            None => {
+                crate::println!(
+                    "> payload: LC_LOAD_DYLINKER {} is not in the payload VFS -> cannot start",
+                    requested
+                );
+                return 1;
+            }
+        }
+    } else {
+        crate::println!("> payload: no LC_LOAD_DYLINKER (static image)");
+    }
+    let linker_macho = match linker_bytes {
+        Some(bytes) => match describe_slice(linker_path, bytes) {
+            Some(m) => {
+                if m.header.filetype != MH_DYLINKER {
+                    crate::println!(
+                        "> payload: {} is filetype {} (not MH_DYLINKER {}) -> its entry is used as-is",
+                        linker_path,
+                        m.header.filetype,
+                        MH_DYLINKER
+                    );
+                }
+                Some(m)
+            }
+            None => return 1,
+        },
+        None => None,
+    };
+
+    // ---- 3. one fresh address space for the payload process ----
+    let (freed_frames, freed_tables) = exec::release_address_space();
+    crate::println!(
+        "> payload: released the previous address space: {} frame(s), {} page table(s)",
+        freed_frames,
+        freed_tables
+    );
+    crate::println!();
+
+    let launch = match (linker_bytes, linker_macho) {
+        (Some(bytes), Some(macho)) => launch_dynamic(
+            main_file,
+            &main_macho,
+            main_bytes,
+            linker_path,
+            bytes,
+            &macho,
+        ),
+        _ => launch_static(main_file, &main_macho, main_bytes),
+    };
+    let launch = match launch {
+        Some(l) => l,
+        None => return 1,
+    };
+
+    let label = if linker_bytes.is_some() {
+        linker_path
+    } else {
+        main_file.path
+    };
+    execute(label, &launch)
+}
