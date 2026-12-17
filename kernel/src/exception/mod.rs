@@ -118,11 +118,17 @@ pub unsafe extern "C" fn rust_exception_handler(
 
     match kind {
         ExceptionKind::Sync => {
-            // If this is an SVC from AArch64 (lower EL) we route to the syscall
-            // dispatcher; the selector in x16 picks BSD (>=0) vs Mach (<0).
+            // If this is an SVC from AArch64 we route to the syscall
+            // dispatcher. The route is decided by the trap number in x16 alone
+            // (`mach_traps.jsonl`, `svc_dispatch_order`): the `svc` immediate
+            // is a fixed constant and takes no part in the decision.
             if ec == ExceptionClass::Svc64 && is_user {
-                let sel = crate::syscall::selector_from_esr(frame.esr, frame.x16());
-                crate::syscall::dispatch_from_frame(frame, sel);
+                // `ESR_EL1[15:0]` holds the immediate of the `svc` word. It is
+                // handed to the entry so that a diagnostic can read it, and
+                // takes no part in the routing decision
+                // (`mach_trap_dispatch/svc_dispatch_order.immediate_invariance`).
+                let immediate = (frame.esr & 0xffff) as u16;
+                crate::syscall::dispatch_svc(frame, immediate);
                 return;
             }
             // An undefined instruction from EL0 (`EC` 0, `IL` 1, `ISS` 0) may

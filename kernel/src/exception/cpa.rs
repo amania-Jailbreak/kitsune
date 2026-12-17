@@ -17,18 +17,19 @@
 //!   arithmetic result, which is what a core with `FEAT_CPA` and without
 //!   `FEAT_CPA2` produces.
 //! * `emulation_procedure` — read the operands out of the saved frame, compute
-//!   in 64 bits so bits shifted out are discarded, write `X[Rd]` (the saved
-//!   stack pointer when `Rd` is `0b11111`), resume at the word `+ 4`, and leave
-//!   `PSTATE.NZCV` and every other saved register alone.
-//! * `sp_operand_rules` — `Rn = 0b11111` reads the stack pointer,
-//!   `Rd = 0b11111` writes it, and `Rm = 0b11111` in the two-operand forms is
-//!   `XZR`: a word that names that field reads zero, never the stack pointer.
-//!   In the three-source forms the rule is stronger still — no operand may name
-//!   `SP` — so all three source fields read the zero register when they are
-//!   `0b11111`, and only `Rd` keeps the two-operand writing rule. The record
-//!   lists no test vector for that field value, so the rule is derived from the
-//!   operand statement and from the architecture's own reading of a three-source
-//!   multiply-add, where field `0b11111` is `XZR` in every source position.
+//!   in 64 bits so bits shifted out are discarded, resume at the word `+ 4`, and
+//!   leave `PSTATE.NZCV` and every other saved register alone. The write back
+//!   differs per form: `ADDPT`/`SUBPT` write `X[Rd]`, or the saved stack pointer
+//!   when `Rd` is `0b11111`, while `MADDPT`/`MSUBPT` write nothing at all when
+//!   `Rd` is `0b11111` — the result is discarded and the saved stack pointer
+//!   keeps its value (`operand_0b11111_table`, rows 1 and 4).
+//! * `sp_operand_rules` — `Rn = 0b11111` reads the stack pointer and
+//!   `Rd = 0b11111` writes it in the two-operand forms, and `Rm = 0b11111` there
+//!   is `XZR`: a word that names that field reads zero, never the stack pointer.
+//!   In the three-source forms no operand names `SP` at all: the three source
+//!   fields read the zero register and a destination of `0b11111` is `XZR`, so
+//!   the result is discarded. One rule shared by all four words is therefore
+//!   wrong in one direction whichever way it is chosen.
 //!
 //! License: MIT OR Apache-2.0.
 
@@ -121,6 +122,25 @@ pub fn decode(word: u32) -> Option<&'static Rule> {
     RULES.iter().find(|r| word & r.mask == r.value)
 }
 
+/// Where the result of a `FEAT_CPA` word goes.
+///
+/// The same five-bit value means two different things in the group, which is why
+/// the destination is recorded as an outcome and not as a register number: a
+/// trace that printed `sp = …` for a three-source word with `Rd = 0b11111` would
+/// report a write that never happens
+/// (`arm64_cpa_emulation.jsonl`, `operand_0b11111_table` rows 1 and 4).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dest {
+    /// The value was written to this general register.
+    Reg(u32),
+    /// The value was written to the saved stack pointer (`Rd = 0b11111` of
+    /// `ADDPT`/`SUBPT`).
+    StackPointer,
+    /// The value was discarded and no register was written (`Rd = 0b11111` of
+    /// `MADDPT`/`MSUBPT`).
+    Discard,
+}
+
 /// A word the kernel executed on behalf of EL0, for the trace record.
 #[derive(Clone, Copy)]
 pub struct Applied {
@@ -131,9 +151,12 @@ pub struct Applied {
     pub pc: u64,
     /// Where EL0 continues: the address of the word `+ 4`.
     pub resume: u64,
-    /// Destination field (`0b11111` writes the saved stack pointer).
+    /// Destination field (`0b11111` writes the saved stack pointer in the
+    /// two-operand forms and discards the result in the three-source forms).
     pub rd: u32,
-    /// The value written there.
+    /// Where the result went, which is not the same thing as `rd`.
+    pub dest: Dest,
+    /// The value the word computes; it is written only where the form writes.
     pub value: u64,
 }
 
@@ -218,8 +241,29 @@ pub fn apply(word: u32, frame: &mut ArmSavedState64) -> Option<Applied> {
         Form::MulAdd | Form::MulSub => three_source(rule, word, frame),
     };
     let rd = word & 0x1f;
-    // `Rd == 31` writes the saved stack pointer, which `write_reg` does.
-    frame.write_reg(rd, value);
+    let dest = match rule.form {
+        // `ADDPT`/`SUBPT`: `Rd == 0b11111` names the stack pointer, so the sum
+        // or difference lands in the saved stack pointer.
+        Form::Add | Form::Sub => {
+            frame.write_reg(rd, value);
+            if rd == ZR {
+                Dest::StackPointer
+            } else {
+                Dest::Reg(rd)
+            }
+        }
+        // `MADDPT`/`MSUBPT`: `Rd == 0b11111` is `XZR`. The product and the
+        // addend are summed, the sum is destroyed, no register is written and
+        // the saved stack pointer keeps its value (`operand_0b11111_table`).
+        Form::MulAdd | Form::MulSub => {
+            if rd != ZR {
+                frame.write_reg(rd, value);
+                Dest::Reg(rd)
+            } else {
+                Dest::Discard
+            }
+        }
+    };
     let pc = frame.pc;
     let resume = pc.wrapping_add(esr::INSN_SIZE);
     frame.pc = resume;
@@ -229,6 +273,7 @@ pub fn apply(word: u32, frame: &mut ArmSavedState64) -> Option<Applied> {
         pc,
         resume,
         rd,
+        dest,
         value,
     })
 }

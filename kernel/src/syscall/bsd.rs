@@ -249,7 +249,7 @@ fn h_mmap(args: &[u64; 8]) -> SyscallResult {
                 e
             );
             uart::flush();
-            SyscallResult::err(e)
+            SyscallResult::err(e.errno)
         }
     }
 }
@@ -272,7 +272,7 @@ fn h_munmap(args: &[u64; 8]) -> SyscallResult {
                 e
             );
             uart::flush();
-            SyscallResult::err(e)
+            SyscallResult::err(e.errno)
         }
     }
 }
@@ -304,7 +304,7 @@ fn h_mprotect(args: &[u64; 8]) -> SyscallResult {
                 e
             );
             uart::flush();
-            SyscallResult::err(e)
+            SyscallResult::err(e.errno)
         }
     }
 }

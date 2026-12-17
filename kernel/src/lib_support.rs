@@ -128,6 +128,12 @@ pub extern "C" fn kernel_main() -> ! {
     syscall::selftest();
     syscall::dispatch_selftest();
 
+    // 5b. The failure side of the five port-returning traps
+    //     (`mach_trap_return/trap_return_convention.failure_conditions`): each
+    //     condition this kernel can produce is produced, and x0 is 0 in it.
+    let ports_ok = syscall::ports::selftest();
+    let _ = ports_ok;
+
     // 6. Enable the MMU: identity-map kernel RAM + UART (EL1-only) and set up
     //    TTBR0 for user space.
     println!();
@@ -239,6 +245,14 @@ pub extern "C" fn kernel_main() -> ! {
     let pauth_lr_ok = unsafe { crate::exec::pauth_lr_run::run() };
     uart::flush();
     let _ = pauth_lr_ok;
+
+    // 11b2. svc routing: the trap number in x16 decides the path, and the three
+    //       trap numbers the specification says must not return are checked
+    //       against a real EL0 exception round trip.
+    println!();
+    let svc_ok = unsafe { crate::exec::svc_run::run() };
+    uart::flush();
+    let _ = svc_ok;
 
     // 11c. EC 0 dispatch: the four FEAT_CPA pointer arithmetic instructions and
     //      the three system-register encodings of

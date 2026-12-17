@@ -14,6 +14,13 @@
 //!    and `_COMM_PAGE_MEMORY_SIZE` at the specification's offsets, plus the
 //!    `apple[1]` (`pfz=`) pointer, and stores what it saw; the kernel verifies
 //!    the observed values afterwards. No data abort may occur on that path.
+//! 2b. **Second fixed page.** The same program reads the four published offsets
+//!    of `commpage_ro_base` and of `commpage_base`, so the two pages can be
+//!    compared byte for byte, then stores into the second page: that store must
+//!    be a permission fault at level 3 — a translation fault would mean the page
+//!    is missing, which `commpage_ro_rules/second_page_contract` rules out. A
+//!    separate run then fetches from the page and checks the instruction abort
+//!    the same way.
 //! 3. **`__PAGEZERO`.** The same program loads from `0x1000`. The kernel records
 //!    the resulting EL0 data abort (`DABORT_EL0`, `FAR` inside
 //!    `[0, 0x1_0000_0000)`), resumes at the following instruction, and checks the
@@ -51,6 +58,22 @@ const OBS_SIG_LO: u64 = 0x30;
 const OBS_SIG_HI: u64 = 0x38;
 const OBS_PROBE_PRE: u64 = 0x40;
 const OBS_PROBE_POST: u64 = 0x48;
+/// The four published offsets of `commpage_ro_base`, as EL0 read them.
+const OBS_RO_SHIFT32: u64 = 0x50;
+const OBS_RO_SHIFT64: u64 = 0x58;
+const OBS_RO_KSHIFT: u64 = 0x60;
+const OBS_RO_DEVF: u64 = 0x68;
+/// The same four offsets of `commpage_base`, for the comparison.
+const OBS_FIRST_SHIFT32: u64 = 0x70;
+const OBS_FIRST_SHIFT64: u64 = 0x78;
+const OBS_FIRST_KSHIFT: u64 = 0x80;
+const OBS_FIRST_DEVF: u64 = 0x88;
+/// Marker the program stores after the write probe resumed.
+const OBS_RO_WRITE_POST: u64 = 0x90;
+/// What that marker must hold.
+const RO_WRITE_POST_MARKER: u64 = 0x5a5a;
+/// `data/permission fault, level 3` in the ISS of a data or instruction abort.
+const FSC_PERMISSION_LEVEL3: u64 = 0b00_1111;
 
 /// Marker the program stores after the faulting load, proving that the kernel
 /// resumed at the instruction after it.
@@ -193,6 +216,17 @@ pub unsafe fn run() -> bool {
     );
     ok &= comm == commpage::BASE;
     ok &= comm_rx;
+
+    // ---- 3b. the reserved window refuses every request class ----
+    //
+    // The checks run here, before the EL0 program of this milestone reads
+    // either page: everything below (the published-field comparison, the
+    // permission fault of a store, the instruction abort of a fetch) is then
+    // evidence that a refused request left both pages mapped and readable
+    // (`commpage_ro_rules/second_page_contract.requirements`: the read at a
+    // published offset completes normally and never faults).
+    let window_ok = window_refusal_checks();
+    ok &= window_ok;
 
     // ---- 4. the whole layout at once: nothing may overlap ----
     let images_top = core::cmp::max(main.image_base + main.span, linker.image_base + linker.span);
@@ -417,7 +451,7 @@ pub unsafe fn run() -> bool {
         && caps == Some(0)
         && version == Some(commpage::VERSION)
         && ncpus == Some(1)
-        && page_shift == Some(commpage::PAGE_SHIFT)
+        && page_shift == Some(commpage::RO_USER_PAGE_SHIFT_64 as u8)
         && memsize == Some(commpage::PHYS_MEM_BYTES);
     crate::println!(
         "> 3b: EL0 read commpage: signature={:?} caps64={:#x} version={} ncpus={} page_shift={} memory_size={:#x}",
@@ -450,7 +484,9 @@ pub unsafe fn run() -> bool {
     // ---- 10. __PAGEZERO was caught as an EL0 data abort ----
     let probes = crate::exception::probes();
     let probe = probes.iter().find(|p| p.far < PAGEZERO_SIZE);
-    let probe_ok = probes.len() == 1
+    // Two aborts are expected in this run: the `__PAGEZERO` load (a translation
+    // fault) and the store into the second fixed page (a permission fault).
+    let probe_ok = probes.len() == 2
         && probe.map(|p| p.ec == 36).unwrap_or(false)
         && probe.map(|p| p.far < PAGEZERO_SIZE).unwrap_or(false)
         && probe_pre == Some(0)
@@ -483,6 +519,249 @@ pub unsafe fn run() -> bool {
         calls.faults
     );
 
+    // ---- 10b. the second fixed page (commpage_ro_base) ----
+    //
+    // `commpage_ro_rules/second_page_contract` requires the address to be
+    // mapped, readable, equal to the first page at the published offsets where a
+    // consumer reads it, unwritable and non-executable, with the values written
+    // once at boot.
+    crate::println!();
+    let mut ro_ok = true;
+
+    // (a) the leaf: present (not a translation fault), EL0 read-only, no execute.
+    let mut leaf_ok = true;
+    let ro_pages = (commpage::RO_SIZE / PAGE_SIZE as u64) as u64;
+    for i in 0..ro_pages {
+        let va = commpage::RO_BASE + i * PAGE_SIZE as u64;
+        match paging::user_page_bits(va) {
+            Some((_, ap, uxn)) => {
+                let good = ap == 0b11 && uxn;
+                leaf_ok &= good;
+            }
+            None => leaf_ok = false,
+        }
+    }
+    crate::println!(
+        "> 3b: commpage_ro_base [{:#x}..{:#x}) mapped as {} EL0 read-only page(s), ap=0b11 uxn=1 (permission fault for a write or a fetch, not a translation fault): {}",
+        commpage::RO_BASE,
+        commpage::RO_BASE + commpage::RO_SIZE,
+        ro_pages,
+        leaf_ok
+    );
+    ro_ok &= leaf_ok;
+
+    // (b) the four published offsets, read by EL0 from both addresses.
+    let pairs = [
+        (OBS_FIRST_SHIFT32, OBS_RO_SHIFT32, "user page shift, 32-bit"),
+        (OBS_FIRST_SHIFT64, OBS_RO_SHIFT64, "user page shift, 64-bit"),
+        (OBS_FIRST_KSHIFT, OBS_RO_KSHIFT, "kernel page shift"),
+        (OBS_FIRST_DEVF, OBS_RO_DEVF, "developer-mode firmware"),
+    ];
+    for (first_slot, ro_slot, what) in pairs {
+        let a = obs(first_slot).unwrap_or(u64::MAX);
+        let b = obs(ro_slot).unwrap_or(u64::MAX);
+        let pass = a == b && a != u64::MAX;
+        crate::println!(
+            "> 3b: EL0 read {}: commpage_base={:#x} commpage_ro_base={:#x} {}",
+            what,
+            a,
+            b,
+            if pass { "equal" } else { "DIFFER" }
+        );
+        ro_ok &= pass;
+    }
+    // `commpage_ro_field/_COMM_PAGE_USER_PAGE_SHIFT_64.value` is 14.
+    let shift64 = commpage::ro_user_page_shift_64();
+    let shift_ok = shift64 == Some(commpage::RO_USER_PAGE_SHIFT_64 as u8)
+        && commpage::RO_USER_PAGE_SHIFT_64 == 14
+        && obs(OBS_RO_SHIFT64) == Some(commpage::RO_USER_PAGE_SHIFT_64);
+    crate::println!(
+        "> 3b: +0x025 (user page shift, 64-bit) = {:?} (the record fixes {}): {}",
+        shift64,
+        commpage::RO_USER_PAGE_SHIFT_64,
+        shift_ok
+    );
+    ro_ok &= shift_ok;
+
+    // (c) the kernel's own byte-for-byte comparison of the published offsets.
+    let (compared, differing) = commpage::compare_published();
+    crate::println!(
+        "> 3b: published bytes compared through both user mappings: {} equal, {} differing",
+        compared - differing,
+        differing
+    );
+    ro_ok &= differing == 0 && compared > 0;
+
+    // (d) the EL0 store that was expected to fault.
+    let ro_write = probes
+        .iter()
+        .find(|p| p.far == commpage::RO_BASE);
+    let ro_write_ok = ro_write
+        .map(|p| p.ec == 36 && (p.esr & 0x3f) == FSC_PERMISSION_LEVEL3)
+        .unwrap_or(false)
+        && obs(OBS_RO_WRITE_POST) == Some(RO_WRITE_POST_MARKER);
+    crate::println!(
+        "> 3b: EL0 store to {:#x} -> {} , marker after it {:#x} (expect {:#x}): {}",
+        commpage::RO_BASE,
+        match ro_write {
+            Some(p) => {
+                if p.ec == 36 && (p.esr & 0x3f) == FSC_PERMISSION_LEVEL3 {
+                    "permission fault, level 3"
+                } else {
+                    "wrong fault class"
+                }
+            }
+            None => "no fault",
+        },
+        obs(OBS_RO_WRITE_POST).unwrap_or(u64::MAX),
+        RO_WRITE_POST_MARKER,
+        if ro_write_ok { "ok" } else { "MISMATCH" }
+    );
+    ro_ok &= ro_write_ok;
+
+    // (e) an EL0 instruction fetch from the page. The fetch faults on every
+    // retry because the probe convention resumes at `ELR + 4`, which is inside
+    // the same non-executable page, so the context is expected to end; what the
+    // kernel checks is the first recorded abort.
+    let mut fetch_ok = false;
+    {
+        let page = match vm::map_anon(0, PAGE_SIZE as u64, vm::PROT_ALL, false, VmaKind::Anon, "ro-fetch") {
+            Ok(p) => p,
+            Err(e) => {
+                crate::println!("> 3b: mapping the fetch-probe page failed (errno {})", e);
+                ro_ok = false;
+                0
+            }
+        };
+        if page != 0 {
+            // `movz` + one `movk` per non-zero halfword of `RO_BASE`, then
+            // `br x9` and a `brk #0` in case the fetch ever returns.
+            let half = |shift: u32| ((commpage::RO_BASE >> (16 * shift)) & 0xffff) as u32;
+            let mut prog: [u32; 8] = [0; 8];
+            let mut n = 0usize;
+            prog[n] = 0xd280_0000 | (half(0) << 5) | 9; // movz x9, #bits[15:0]
+            n += 1;
+            for shift in 1..4u32 {
+                if half(shift) != 0 {
+                    prog[n] = 0xf280_0000 | (shift << 21) | (half(shift) << 5) | 9;
+                    n += 1;
+                }
+            }
+            prog[n] = 0xd61f_0000 | (9 << 5); // br x9
+            n += 1;
+            prog[n] = 0xd420_0000; // brk #0
+            n += 1;
+            let words = &prog[..n];
+            let mut bytes = [0u8; PAGE_SIZE];
+            for (i, w) in words.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            vm::write_user(page, &bytes);
+            vm::protect(page, PAGE_SIZE as u64, vm::PROT_READ | vm::PROT_EXEC)
+                .unwrap_or_else(|_| ());
+            crate::arch::cpu::clean_dcache_range(page, PAGE_SIZE as u64);
+            crate::arch::cpu::invalidate_icache_all();
+            crate::exception::set_probe_recovery(true);
+            crate::exception::set_user_fault_recovery(true);
+            crate::arch::clear_exit_request();
+            crate::arch::run_user(page, layout.sp, 0, 0, 0, 0);
+            crate::exception::set_probe_recovery(false);
+            crate::exception::set_user_fault_recovery(false);
+            let status = core::ptr::read_volatile(
+                core::ptr::addr_of!(crate::arch::vectors::user_exit_code) as *const u32,
+            ) as i32;
+            let fp = crate::exception::probes();
+            let first = fp.first();
+            let ec_iabort = first.map(|p| p.ec == 32).unwrap_or(false);
+            let fsc = first.map(|p| p.esr & 0x3f).unwrap_or(u64::MAX);
+            let inside = fp
+                .iter()
+                .all(|p| p.far >= commpage::RO_BASE && p.far < commpage::RO_BASE + commpage::RO_SIZE);
+            fetch_ok = ec_iabort
+                && fsc == FSC_PERMISSION_LEVEL3
+                && inside
+                && first.map(|p| p.far == commpage::RO_BASE).unwrap_or(false)
+                && status == crate::exception::USER_FAULT_STATUS;
+            crate::println!(
+                "> 3b: EL0 fetch from {:#x} -> IABORT_EL0={} FSC={:#x} (permission level 3 = {:#x}), {} retry(ies) inside the page, context ended with status {}: {}",
+                commpage::RO_BASE,
+                ec_iabort,
+                fsc,
+                FSC_PERMISSION_LEVEL3,
+                fp.len(),
+                status,
+                if fetch_ok { "ok" } else { "MISMATCH" }
+            );
+            if let Err(e) = vm::unmap(page, PAGE_SIZE as u64) {
+                crate::println!("> 3b: releasing the fetch-probe page failed (errno {})", e);
+                ro_ok = false;
+            }
+        }
+    }
+    ro_ok &= fetch_ok;
+
+    // (f) the fixed address and the reserved region around it are not handed out
+    // to a user mapping: a fixed request that names either page is refused, and
+    // the ranges are recorded as reserved.
+    let fixed_refused = vm::map_anon(
+        commpage::RO_BASE,
+        PAGE_SIZE as u64,
+        vm::PROT_READ,
+        true,
+        VmaKind::Anon,
+        "commpage-probe",
+    )
+    .is_err()
+        && vm::map_anon(
+            commpage::BASE,
+            PAGE_SIZE as u64,
+            vm::PROT_READ,
+            true,
+            VmaKind::Anon,
+            "commpage-probe",
+        )
+        .is_err();
+    let reserved = !vma::is_free(commpage::RO_BASE, commpage::RO_BASE + PAGE_SIZE as u64)
+        && !vma::is_free(commpage::BASE, commpage::BASE + PAGE_SIZE as u64)
+        && paging::translate(commpage::RO_BASE).is_some();
+    crate::println!(
+        "> 3b: fixed addresses refused by MAP_FIXED={} and reserved in the VMA table={}: {}",
+        fixed_refused,
+        reserved,
+        if fixed_refused && reserved { "ok" } else { "MISMATCH" }
+    );
+    ro_ok &= fixed_refused && reserved;
+
+    // (g) the refusals of step 3b are still in force after the EL0 program ran:
+    // both pages are mapped, both VMA records are present, the published bytes
+    // are unchanged and equal, and a second release request is refused the same
+    // way. A consumer that cached a field at the first address and compares it
+    // with the second therefore still sees one value.
+    let release_again = matches!(
+        unsafe { vm::unmap(commpage::RO_BASE, PAGE_SIZE as u64) },
+        Err(e) if e.refusal == Some(commpage::Refusal::Release)
+    );
+    let (compared, differing) = commpage::compare_published();
+    let window_intact = release_again
+        && paging::translate(commpage::BASE).is_some()
+        && paging::translate(commpage::RO_BASE).is_some()
+        && vma::find(commpage::BASE).is_some()
+        && vma::find(commpage::RO_BASE).is_some()
+        && compared == 7
+        && differing == 0;
+    crate::println!(
+        "> 3b: reserved window still refused after the EL0 run, pages intact and equal ({} byte(s), {} differing): {}",
+        compared,
+        differing,
+        if window_intact { "ok" } else { "MISMATCH" }
+    );
+    ro_ok &= window_intact;
+    crate::println!(
+        "> 3b: second fixed page contract (mapped, equal, read-only, non-executable, written once): {}",
+        if ro_ok { "ok" } else { "MISMATCH" }
+    );
+    ok &= ro_ok;
+
     // ---- 11. release the address space: no frame and no table may leak ----
     let (frames, tables) = exec::release_address_space();
     let end_frames = paging::frames_in_use();
@@ -507,9 +786,10 @@ pub unsafe fn run() -> bool {
 
     // ---- 12. verdict ----
     crate::println!(
-        "[exec] 3b checks: layout={}, commpage={}, pagezero={}, leak-free={}, exit={}",
+        "[exec] 3b checks: layout={}, commpage={}, second-page={}, pagezero={}, leak-free={}, exit={}",
         layout_disjoint,
         commpage_ok && pfz_ok,
+        ro_ok,
         probe_ok,
         leak_free,
         status == 0
@@ -520,5 +800,258 @@ pub unsafe fn run() -> bool {
         crate::println!("[exec] MILESTONE 3B: FAIL");
     }
     crate::drivers::uart::flush();
+    ok
+}
+
+/// The bytes the four published offsets of one fixed page hold, read through the
+/// user mapping — i.e. exactly what an EL0 consumer reads.
+fn published_bytes(base: u64) -> Option<[u8; 7]> {
+    let mut out = [0u8; 7];
+    let mut n = 0usize;
+    for (off, width) in commpage::RO_PUBLISHED {
+        for i in 0..width as u64 {
+            let pa = paging::translate(base + off + i)?;
+            out[n] = unsafe { core::ptr::read_volatile(pa as *const u8) };
+            n += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Call one BSD VM syscall on a synthetic frame and require the errno the
+/// specification's `bsd_interfaces` list expects, reported as x0 = errno with the
+/// carry flag set.
+fn bsd_call(number: u32, args: [u64; 8], want_errno: i32) -> bool {
+    use crate::arch::saved_state::PSR_C;
+    use crate::syscall::{dispatch_from_frame, Route};
+    let mut frame = crate::arch::saved_state::ArmSavedState64::zeroed();
+    frame.x[16] = number as u64;
+    for (i, a) in args.iter().enumerate() {
+        frame.x[i] = *a;
+    }
+    dispatch_from_frame(&mut frame, Route::Bsd { number, arg_base: 0 });
+    let carry = (frame.cpsr & PSR_C as u32) != 0;
+    let got = frame.x[0] as i32;
+    let pass = carry && got == want_errno;
+    crate::println!(
+        "> 3b:   {} bsd #{} refused -> x0={} carry={} (want errno {} with carry): {}",
+        if pass { "ok  " } else { "FAIL" },
+        number,
+        got,
+        carry,
+        want_errno,
+        if pass { "refused" } else { "MISMATCH" }
+    );
+    pass
+}
+
+/// Check one refusal: the class it reports in both conventions, and that it left
+/// the address space alone.
+fn refusal_is(name: &str, got: Result<(), vm::VmError>, want: commpage::Refusal) -> bool {
+    let pass = match got {
+        Err(e) => e.refusal == Some(want) && e.errno == want.errno(),
+        Ok(()) => false,
+    };
+    crate::println!(
+        "> 3b:   {} {} -> errno {} / status {} (want {} / {}): {}",
+        if pass { "ok  " } else { "FAIL" },
+        name,
+        match got {
+            Err(e) => e.errno,
+            Ok(()) => 0,
+        },
+        match got {
+            Err(e) => e.refusal.map(|r| r.kern_return()).unwrap_or(0),
+            Ok(()) => 0,
+        },
+        want.errno(),
+        want.kern_return(),
+        if pass { "refused" } else { "MISMATCH" }
+    );
+    pass
+}
+
+/// `commpage_ro_rules/second_page_contract.fixed_address_request_rule`, checked
+/// request class by request class.
+///
+/// Nothing here is allowed to succeed except the one request the record calls
+/// allowed, and nothing here may leave a published page unmapped, downgraded or
+/// different from the other page. A failure of this function is a real defect:
+/// after an accepted release or downgrade the read at a fixed address faults,
+/// and the consumer has no fallback.
+fn window_refusal_checks() -> bool {
+    use crate::mm::vm::{PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
+    let page = PAGE_SIZE as u64;
+    let before_ro = published_bytes(commpage::RO_BASE);
+    let before_base = published_bytes(commpage::BASE);
+    let mut ok = true;
+
+    // ---- release: a range that names any byte of either page ----
+    ok &= refusal_is(
+        "munmap(commpage_ro_base, 4K)",
+        unsafe { vm::unmap(commpage::RO_BASE, page) },
+        commpage::Refusal::Release,
+    );
+    ok &= refusal_is(
+        "vm_deallocate(commpage_base, 16K)",
+        unsafe { vm::unmap(commpage::BASE, commpage::SIZE) },
+        commpage::Refusal::Release,
+    );
+    // A partial overlap: the refusal covers the whole request, never the part
+    // that lies outside the window.
+    ok &= refusal_is(
+        "munmap(window - 4K, 8K) (partial overlap)",
+        unsafe { vm::unmap(commpage::RO_BASE - page, 2 * page) },
+        commpage::Refusal::Release,
+    );
+    // The guard page below the first published page is part of the window too.
+    ok &= refusal_is(
+        "munmap(first guard page)",
+        unsafe { vm::unmap(commpage::WINDOW_BASE, page) },
+        commpage::Refusal::Release,
+    );
+
+    // ---- protection: adding write or execute, removing read, widening max ----
+    ok &= refusal_is(
+        "mprotect(commpage_ro_base, rw)",
+        unsafe { vm::protect(commpage::RO_BASE, page, PROT_READ | PROT_WRITE) },
+        commpage::Refusal::Protection,
+    );
+    ok &= refusal_is(
+        "mprotect(commpage_ro_base, rx)",
+        unsafe { vm::protect(commpage::RO_BASE, page, PROT_READ | PROT_EXEC) },
+        commpage::Refusal::Protection,
+    );
+    ok &= refusal_is(
+        "mprotect(commpage_base, rw) (widen the maximum)",
+        unsafe { vm::protect(commpage::BASE, commpage::SIZE, PROT_READ | PROT_WRITE) },
+        commpage::Refusal::Protection,
+    );
+    ok &= refusal_is(
+        "mprotect(commpage_ro_base, none)",
+        unsafe { vm::protect(commpage::RO_BASE, page, PROT_NONE) },
+        commpage::Refusal::Protection,
+    );
+
+    // ---- the one allowed request: the protection the page already has ----
+    let kept = unsafe { vm::protect(commpage::RO_BASE, page, PROT_READ) };
+    let leaf_after = paging::user_page_bits(commpage::RO_BASE);
+    let kept_ok = kept.is_ok()
+        && leaf_after.map(|l| l.1 == 0b11 && l.2).unwrap_or(false);
+    crate::println!(
+        "> 3b:   {} mprotect(commpage_ro_base, r) -> {}, leaf still ap=0b11 uxn=1: {}",
+        if kept_ok { "ok  " } else { "FAIL" },
+        match kept {
+            Ok(()) => "ok",
+            Err(_) => "refused",
+        },
+        kept_ok
+    );
+    ok &= kept_ok;
+
+    // ---- allocation at a fixed address inside the window ----
+    let mut fixed_ok = true;
+    for (name, addr, len) in [
+        ("MAP_FIXED(commpage_ro_base)", commpage::RO_BASE, page),
+        ("MAP_FIXED(commpage_base)", commpage::BASE, commpage::SIZE),
+        ("MAP_FIXED(window, 64K)", commpage::WINDOW_BASE, commpage::WINDOW_END - commpage::WINDOW_BASE),
+        ("MAP_FIXED(second guard page)", commpage::BASE - page, page),
+    ] {
+        let got = unsafe {
+            vm::map_anon(addr, len, PROT_READ, true, VmaKind::Anon, "commpage-probe")
+        };
+        let pass = match got {
+            Err(e) => {
+                e.refusal == Some(commpage::Refusal::FixedMap) && e.errno == commpage::Refusal::FixedMap.errno()
+            }
+            Ok(_) => false,
+        };
+        crate::println!(
+            "> 3b:   {} {} -> errno 12 / status 3: {}",
+            if pass { "ok  " } else { "FAIL" },
+            name,
+            if pass { "refused" } else { "MISMATCH" }
+        );
+        fixed_ok &= pass;
+    }
+    ok &= fixed_ok;
+
+    // ---- automatic allocation never lands in the window ----
+    let mut auto_ok = vma::find_free(commpage::WINDOW_BASE, page)
+        .map(|a| a >= commpage::WINDOW_END)
+        .unwrap_or(true);
+    for len in [page, 4 * page, 16 * page, 64 * page] {
+        if let Some(a) = vma::find_free(commpage::WINDOW_BASE - len, len) {
+            auto_ok &= !commpage::names_window(a, a + len);
+        }
+        if let Ok(a) = unsafe { vm::map_anon(0, len, PROT_READ | PROT_WRITE, false, VmaKind::Anon, "auto") } {
+            auto_ok &= !commpage::names_window(a, a + len);
+            let _ = unsafe { vm::unmap(a, len) };
+        } else {
+            auto_ok = false;
+        }
+    }
+    crate::println!(
+        "> 3b:   {} automatic allocation stays out of the window: {}",
+        if auto_ok { "ok  " } else { "FAIL" },
+        auto_ok
+    );
+    ok &= auto_ok;
+
+    // ---- the same three classes through the BSD interface ----
+    //
+    // `fixed_address_request_rule.error_convention.bsd_interfaces`: the kernel
+    // boundary reports the errno in x0 with the carry flag set (the user stub
+    // turns that into `-1` and a global errno, per `10_syscall_abi`),
+    // so the numbers a caller sees are 22, 13 and 12.
+    let bsd_munmap = bsd_call(73, [commpage::RO_BASE, page, 0, 0, 0, 0, 0, 0], 22);
+    ok &= bsd_munmap;
+    let bsd_protect = bsd_call(
+        74,
+        [commpage::RO_BASE, page, (PROT_READ | PROT_WRITE) as u64, 0, 0, 0, 0, 0],
+        13,
+    );
+    ok &= bsd_protect;
+    let bsd_mmap = bsd_call(
+        197,
+        [
+            commpage::RO_BASE,
+            page,
+            PROT_READ as u64,
+            0x1012, // MAP_ANON | MAP_PRIVATE | MAP_FIXED
+            0,
+            0,
+            0,
+            0,
+        ],
+        12,
+    );
+    ok &= bsd_mmap;
+
+    // ---- a refusal changes nothing ----
+    let after_ro = published_bytes(commpage::RO_BASE);
+    let after_base = published_bytes(commpage::BASE);
+    let (compared, differing) = commpage::compare_published();
+    let intact = paging::translate(commpage::RO_BASE).is_some()
+        && paging::translate(commpage::BASE).is_some()
+        && vma::find(commpage::RO_BASE).is_some()
+        && vma::find(commpage::BASE).is_some()
+        && before_ro == after_ro
+        && before_base == after_base
+        && after_ro == after_base
+        && differing == 0
+        && compared == 7;
+    crate::println!(
+        "> 3b:   both pages still mapped, both VMA records present, published bytes unchanged and equal ({} byte(s) compared, {} differing): {}",
+        compared,
+        differing,
+        if intact { "ok" } else { "MISMATCH" }
+    );
+    ok &= intact;
+
+    crate::println!(
+        "> 3b: refused request classes leave the two fixed pages intact: {}",
+        if ok { "ok" } else { "MISMATCH" }
+    );
     ok
 }

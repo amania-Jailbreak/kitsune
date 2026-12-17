@@ -350,17 +350,28 @@ pub fn pauth_lr_emulated(applied: &crate::exception::pauth_lr::Applied) {
 pub fn undefined_emulated(consumed: &crate::exception::undefined::Consumed) {
     use crate::exception::undefined::Consumed;
     let mut cbuf = [0u8; 40];
-    let mut dbuf = [0u8; 40];
+    let mut dbuf = [0u8; 64];
     match consumed {
         Consumed::PauthLr(applied) => pauth_lr_emulated(applied),
         Consumed::Pointer(a) => {
+            use crate::exception::cpa::Dest;
             let n = {
                 use core::fmt::Write;
                 let mut w = crate::exec::stack::StrBuf::new(&mut dbuf);
-                if a.rd == 31 {
-                    let _ = write!(w, "sp={:#x}", a.value);
-                } else {
-                    let _ = write!(w, "x{}={:#x}", a.rd, a.value);
+                // `Rd = 0b11111` is the stack pointer only in the two-source
+                // forms; in the three-source forms it discards the result and no
+                // register is written at all, which the record must say so that
+                // a log cannot be read as a write (`operand_0b11111_table`).
+                match a.dest {
+                    Dest::Reg(reg) => {
+                        let _ = write!(w, "x{}={:#x}", reg, a.value);
+                    }
+                    Dest::StackPointer => {
+                        let _ = write!(w, "sp={:#x}", a.value);
+                    }
+                    Dest::Discard => {
+                        let _ = write!(w, "discarded: no register written");
+                    }
                 }
                 w.len()
             };

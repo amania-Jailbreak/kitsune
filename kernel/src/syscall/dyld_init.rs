@@ -22,14 +22,12 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
-use crate::abi::constants::{
-    mach_port_name, CPU_SUBTYPE_ARM64_ALL, CPU_TYPE_ARM64,
-};
+use crate::abi::constants::{CPU_SUBTYPE_ARM64_ALL, CPU_TYPE_ARM64};
 use crate::abi::errno;
 use crate::abi::structs::{Stat64, Timespec};
 use crate::mm::uaccess;
 use crate::mm::vm::{self, kern_return};
-use crate::syscall::{mach_vm, register_bsd, register_mach, vfs, SyscallResult};
+use crate::syscall::{mach_vm, ports, register_bsd, register_mach, vfs, SyscallResult};
 
 /// Longest path/name string read from user space.
 const MAX_PATH: usize = 1024; // MAXPATHLEN, per `syscall_error_rules` for 274
@@ -1033,38 +1031,68 @@ fn h_getentropy(args: &[u64; 8]) -> SyscallResult {
 // ---------------------------------------------------------------------------
 // Mach traps (`mach_traps.jsonl` numbers, `mach_ipc_vm.jsonl` results)
 // ---------------------------------------------------------------------------
+// The five port-returning traps hand their work to `syscall::ports`, which owns
+// the name table. Each of them reports *failure* as `0` in `x0` and a *success*
+// as a non-zero name, and never a status value
+// (`mach_trap_return/trap_return_convention.value_rules`,
+// `mach_trap_descriptor/trap_table_entry_semantics.returns_port_failure`).
+
+/// `mach_reply_port` — index 26.
 fn h_mach_reply_port(_args: &[u64; 8]) -> u64 {
-    mach_port_name(0x10, 1) as u64
+    ports::reply_port() as u64
 }
 
+/// `thread_self_trap` — index 27.
 fn h_thread_self(_args: &[u64; 8]) -> u64 {
-    mach_port_name(0x20, 1) as u64
+    ports::self_port(ports::Kind::ThreadSelf) as u64
 }
 
+/// `task_self_trap` — index 28.
 fn h_task_self(_args: &[u64; 8]) -> u64 {
-    mach_port_name(0x30, 1) as u64
+    ports::self_port(ports::Kind::TaskSelf) as u64
 }
 
+/// `host_self_trap` — index 29.
 fn h_host_self(_args: &[u64; 8]) -> u64 {
-    mach_port_name(0x40, 1) as u64
+    ports::self_port(ports::Kind::HostSelf) as u64
 }
 
+/// `thread_get_special_reply_port` — index 50.
 fn h_special_reply_port(_args: &[u64; 8]) -> u64 {
-    mach_port_name(0x18, 1) as u64
+    ports::special_reply_port() as u64
 }
 
 /// `mach_port_allocate(target_task, right, name*)` — index 16.
+///
+/// This trap is **not** port-returning: the name goes into the caller's buffer
+/// and `x0` carries a `kern_return_t`, so a shortage is reported as a non-zero
+/// status and never as `0`.
 fn h_mach_port_allocate(args: &[u64; 8]) -> u64 {
     let name_ptr = args[2];
-    let port = mach_port_name(0x50, 1) as u64;
-    if unsafe { vm::write_user_u64(name_ptr, port) }.is_none() {
+    let port = match ports::allocate() {
+        Ok(name) => name,
+        Err(_) => return kern_return::NO_SPACE as u64,
+    };
+    if unsafe { vm::write_user_u64(name_ptr, port as u64) }.is_none() {
+        ports::deallocate(port);
         return kern_return::INVALID_ARGUMENT as u64;
     }
     kern_return::SUCCESS as u64
 }
 
-/// `mach_port_deallocate` / `mach_port_mod_refs` — the port namespace is a stub,
-/// so both report success.
+/// `mach_port_deallocate` — index 18: release one name and the right behind it.
+///
+/// The release is what makes a bounded namespace usable, and it is also the
+/// teardown path `port_namespace.refcount_rule` describes.
+fn h_mach_port_deallocate(args: &[u64; 8]) -> u64 {
+    match ports::deallocate(args[1] as u32) {
+        Some(_) => kern_return::SUCCESS as u64,
+        None => kern_return::INVALID_ARGUMENT as u64,
+    }
+}
+
+/// `mach_port_mod_refs` — index 19: the reference count is not modelled, so the
+/// trap reports success without changing the namespace.
 fn h_mach_port_noop(_args: &[u64; 8]) -> u64 {
     kern_return::SUCCESS as u64
 }
@@ -1092,7 +1120,7 @@ fn h_mach_vm_allocate(args: &[u64; 8]) -> u64 {
 fn h_mach_vm_deallocate(args: &[u64; 8]) -> u64 {
     match unsafe { vm::unmap(args[1], args[2]) } {
         Ok(()) => kern_return::SUCCESS as u64,
-        Err(e) => vm::errno_to_kern_return(e) as u64,
+        Err(e) => e.kern_return() as u64,
     }
 }
 
@@ -1101,7 +1129,7 @@ fn h_mach_vm_deallocate(args: &[u64; 8]) -> u64 {
 fn h_mach_vm_protect(args: &[u64; 8]) -> u64 {
     match unsafe { vm::protect(args[1], args[2], args[4] as i32) } {
         Ok(()) => kern_return::SUCCESS as u64,
-        Err(e) => vm::errno_to_kern_return(e) as u64,
+        Err(e) => e.kern_return() as u64,
     }
 }
 
@@ -1133,7 +1161,7 @@ fn h_mach_vm_map(args: &[u64; 8]) -> u64 {
         }
         return match unsafe { vm::protect(addr, size, mask) } {
             Ok(()) => kern_return::SUCCESS as u64,
-            Err(e) => vm::errno_to_kern_return(e) as u64,
+            Err(e) => e.kern_return() as u64,
         };
     }
     kr as u64
@@ -1212,7 +1240,7 @@ pub fn install() {
     register_mach(14, h_mach_vm_protect);
     register_mach(15, h_mach_vm_map);
     register_mach(16, h_mach_port_allocate);
-    register_mach(18, h_mach_port_noop);
+    register_mach(18, h_mach_port_deallocate);
     register_mach(19, h_mach_port_noop);
     // Message traps.
     register_mach(31, h_mach_msg);

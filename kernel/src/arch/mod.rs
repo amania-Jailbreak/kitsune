@@ -47,6 +47,14 @@ pub fn clear_exit_request() {
     }
 }
 
+/// True while a user->kernel handoff has been requested.
+pub fn exit_requested() -> bool {
+    unsafe {
+        core::ptr::read_volatile(core::ptr::addr_of!(crate::arch::vectors::user_exit_requested))
+            != 0
+    }
+}
+
 /// Request a user->kernel handoff (called by the `exit` syscall handler).
 ///
 /// # Safety

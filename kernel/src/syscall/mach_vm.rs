@@ -115,7 +115,7 @@ pub unsafe fn mach_vm_allocate(address: &mut u64, size: u64, anywhere: bool) -> 
             *address = a;
             kern_return::SUCCESS
         }
-        Err(e) => vm::errno_to_kern_return(e),
+        Err(e) => e.kern_return(),
     }
 }
 
@@ -126,7 +126,7 @@ pub unsafe fn mach_vm_deallocate(address: u64, size: u64) -> u32 {
     }
     match vm::unmap(address, size) {
         Ok(()) => kern_return::SUCCESS,
-        Err(e) => vm::errno_to_kern_return(e),
+        Err(e) => e.kern_return(),
     }
 }
 
@@ -143,6 +143,17 @@ pub unsafe fn mach_vm_protect(
     if size == 0 || new_protection & !PROT_ALL != 0 {
         return kern_return::INVALID_ARGUMENT;
     }
+    // A request that names the reserved window is decided by the window rule and
+    // by nothing else: the maximum protection of those pages is pinned to what
+    // they are mapped with, so a `set_maximum` request can neither lower nor
+    // raise it (`fixed_address_request_rule.covered_requests`, class 2). The
+    // decision is taken before the recorded maximum is touched, so a refused
+    // request leaves the VMA records as it found them.
+    if let crate::mm::commpage::Window::Refused(r) =
+        crate::mm::commpage::protection(address, address + size, new_protection)
+    {
+        return r.kern_return();
+    }
     if set_maximum {
         // Tighten max_prot first so the subsequent protect() is checked against
         // the narrowed ceiling (a maximum can only be lowered, never raised).
@@ -150,7 +161,7 @@ pub unsafe fn mach_vm_protect(
     }
     match vm::protect(address, size, new_protection) {
         Ok(()) => kern_return::SUCCESS,
-        Err(e) => vm::errno_to_kern_return(e),
+        Err(e) => e.kern_return(),
     }
 }
 

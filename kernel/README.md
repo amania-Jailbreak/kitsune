@@ -18,7 +18,7 @@ against the specifications in `../specs/`.
 | ABI `#[repr(C)]` structs (with offset asserts) | `src/abi/structs.rs` | `abi_structs`, `macho_loader`, `mach_ipc_vm` |
 | Constants (LC_*, MH_*, vm_prot, msgh_bits, errno…) | `src/abi/constants.rs`, `src/abi/errno.rs` | spec tables |
 | BSD/Mach syscall & trap dispatch tables | `src/abi/dispatch.rs` | `bsd_syscalls_extended`, `mach_traps` |
-| Syscall dispatcher (`svc` immediate selects BSD/Mach, number in `x16`) | `src/syscall/{mod,bsd,mach}.rs` | `10_syscall_abi`, `11_errno_convention`, `mach_traps` |
+| Syscall dispatcher: the trap number in **`x16`** selects BSD or Mach (the `svc` immediate is never read) | `src/syscall/{mod,bsd,mach}.rs` | `10_syscall_abi`, `11_errno_convention`, `mach_traps` (`svc_routing`, `svc_dispatch_order`) |
 | Mach-O 64-bit header/segment parser skeleton | `src/macho/mod.rs` | `macho_loader`, `21_image_headers` |
 | External payload VFS + auto-boot trace (`KITSUNE_PAYLOAD_DIR`) | `build.rs`, `src/exec/{payload,payload_run}.rs`, `src/syscall/{vfs,trace}.rs` | `dyld_runtime_abi`, `macho_loader`, `bsd_syscalls_extended`, `mach_traps` |
 
@@ -67,10 +67,11 @@ against the specifications in `../specs/`.
 | Image mapping at an explicit base (`vmaddr + slide`), shared by the 2C and linker paths | `src/exec/mod.rs` | `segment_command_64.segment_mapping`, `initial_process_stack` |
 | Linker load, initial stack, traced bootstrap run | `src/exec/dyld.rs`, `src/exec/stack.rs` | `initial_stack_layout`, `apple_vector`, `apple_vector_rules`, `exec_stack_build`, `stack_alignment_rule`, `entry_transfer` |
 | Chained-fixups *inspection* (never applied on the linker path) | `src/macho/fixups.rs` (`inspect`) | `dyld_runtime_abi.chained_fixups_apply` |
-| `svc` selector decoding, `ENOSYS`/`KERN_INVALID_ARGUMENT` for empty slots | `src/syscall/mod.rs` | `mach_trap_dispatch`, `syscall_error_rules` |
+| `svc` selector decoding on the low 32 bits of `x16` (signed), `ENOSYS`/`KERN_INVALID_ARGUMENT` for empty slots | `src/syscall/mod.rs` | `mach_trap_dispatch`, `svc_dispatch_order`, `syscall_error_rules` |
 | Trace of every BSD/Mach call (number, `x0..x5`, caller `image+offset`) | `src/syscall/trace.rs`, `src/exec/images.rs` | task brief |
 | Bootstrap syscalls: `sysctl`/`sysctlbyname` over the spec MIB tree, `csops`, `open`/`pread`/`fstat64`/`close`/`fcntl` on an embedded file table, `kdebug_trace`, `getentropy` | `src/syscall/dyld_init.rs`, `src/syscall/vfs.rs` | `sysctl_mib`, `sysctl_resolution`, `csops_ops`, `cs_status_flags`, `kdebug_contract`, `bsd_syscalls_extended` |
 | Mach traps: port traps 26/27/28/29/50, kernel RPC VM traps 10/12/14, port allocate/deallocate | `src/syscall/dyld_init.rs` | `mach_traps` descriptor table, `mach_ipc_vm` results |
+| Port-name namespace: finite name table, bounded port-object supply, per-thread special reply port limit; a port-returning trap reports a failure as `0` in `x0` and a status trap as a non-zero `kern_return_t` | `src/syscall/ports.rs` | `mach_trap_return.trap_return_convention.failure_conditions`, `trap_table_entry_semantics.returns_port_failure`, `mach_ipc_vm.port_namespace` |
 | Universal containers + `MH_EXECUTE` / `MH_DYLINKER` images generated at build time | `build.rs` | — |
 
 ### Milestone 3B — 48-bit user space, commpage and the `dyld` bootstrap surface
@@ -81,6 +82,9 @@ against the specifications in `../specs/`.
 | Leak-free teardown: every EL0 leaf frame and every emptied page table returns to the pool | `src/mm/paging.rs` (`release_user_space`, `prune_tables`), `src/exec/mod.rs` (`release_address_space`) | `tt_geometry` |
 | `__PAGEZERO` as a frame-less reserved range (`VMA` kind `guard`), access traps as `DABORT_EL0` | `src/exec/mod.rs`, `src/mm/vma.rs` | `segment_mapping`, `esr_ec_encodings` |
 | Commpage at the fixed VA `0xf_ffff_c000`: dedicated frame, spec field layout, `r-x` for EL0 (`AP=0b11`, `UXN` clear) | `src/mm/commpage.rs`, `build.rs` (generated `commpage_spec.rs`) | `commpage_base`, all 23 `commpage_field` records |
+| Second fixed page at `0xf_ffff_4000`: EL0 read-only and execute-never (`AP=0b11`, `UXN` set), so an EL0 write or fetch is a level-3 permission fault and not a translation fault | `src/mm/commpage.rs` | `commpage_ro_base`, `commpage_ro_field`, `commpage_ro_rules.second_page_contract` |
+| Two-page content contract: one computation per field during boot, copied into the second frame before either page is mapped for EL0, then never written again; the kernel write path refuses the window, and `install` reads the four published ranges back through both mappings and fails if they differ | `src/mm/commpage.rs`, `src/mm/vm.rs` (`write_user`) | `second_page_contract.two_page_content_contract` (`equal_bytes`, `write_model`) |
+| Reserved window `0xf_ffff_0000..0x1_0000_0000` (four 16 KiB pages): every release, remap, protection downgrade, maximum-protection widening and fixed-address allocation that names it is refused at the point of the request, with the status of its class (VM 1/2/3, BSD 22/13/12); a request for the protection a page already has succeeds and changes nothing | `src/mm/commpage.rs` (`Refusal`, `Window`), `src/mm/vm.rs`, `src/mm/vma.rs`, `src/syscall/{bsd,mach_vm}.rs` | `commpage_ro_rules.second_page_contract.guard_region` (`guard_region.window`, `automatic_allocation`), `fixed_address_request_rule` (`covered_requests`, `error_convention`) |
 | `pfz=` in `apple[]` points at the mapped commpage (the record's "commpage text area") | `src/exec/stack.rs`, `src/exec/dyld.rs`, `src/exec/milestone3b.rs` | `apple_vector` (order 1) |
 | Recoverable EL0 abort probe (records `ESR`/`FAR`/`ELR`, resumes at `PC+4`, bounded) | `src/exception/mod.rs`, `src/exception/esr.rs` | `esr_ec_encodings` (+ the architected lower-EL abort encodings) |
 | `shared_region_check_np` 294 with `EINVAL`/`ENOMEM` fallback semantics and both sentinel arguments | `src/syscall/dyld_init.rs` | `syscall_abi` 294 |
@@ -88,12 +92,97 @@ against the specifications in `../specs/`.
 | `csrctl` 483, `kdebug` family 177–180, `getpid`/`getuid`/`geteuid`/`getgid`/`getegid`/`issetugid`/`thread_selfid`/`bsdthread_register` | `src/syscall/dyld_init.rs` | `syscall_abi`, `kdebug_contract` |
 | Path tracing on every file lookup (`open`/`stat`/`fstatat`/`getattrlist`), then `ENOENT` | `src/syscall/dyld_init.rs`, `src/syscall/vfs.rs` | `syscall_error_rules` |
 | Mach traps 15/31/32/47 added; the full 15-entry descriptor table names every trap in the trace | `src/syscall/dyld_init.rs`, `src/abi/dispatch.rs` | `mach_trap_descriptor.trap_table_entry_semantics` |
-| 3B run: layout, commpage read-back, `__PAGEZERO` fault, leak check | `src/exec/milestone3b.rs` | — |
+| 3B run: layout, commpage read-back, the refusal of every window request class, `__PAGEZERO` fault, leak check | `src/exec/milestone3b.rs` | — |
 
 The commpage base, its page size and all 23 field offsets are **generated** from
 `specs/dyld_runtime_abi.jsonl` by `build.rs` into `$OUT_DIR/commpage_spec.rs`; the
 kernel source contains no transcribed copy of them, and the build fails if a
 record disappears.
+
+### The two fixed pages and the reserved window
+
+`specs/dyld_runtime_abi.jsonl` names **two** fixed user pages, not one:
+
+| page | address | protection for EL0 | what it carries |
+|---|---|---|---|
+| `commpage_base` | `0xf_ffff_c000` (16 KiB) | `r-x`, never writable | the commpage field layout; `pfz=` points here |
+| `commpage_ro_base` | `0xf_ffff_4000` (16 KiB) | `r--`, execute-never | the fields a consumer reads with no fallback: `+0x024`, `+0x025`, `+0x037`, `+0x084` |
+
+Both pages are installed by `mm::commpage::install`, and the four 16 KiB pages
+around and between them are the reserved window
+`0xf_ffff_0000..0x1_0000_0000` of
+`commpage_ro_rules.second_page_contract.guard_region`. The window is refused to
+**every** user request, and the refusal is decided on the range *before* any
+mapping work — a release, a remap, a protection downgrade or a fixed-address
+allocation all reach the published pages with no fixed-address allocation
+involved, and any of them removes a page or its read permission
+(`fixed_address_request_rule.insufficient`). The status of a refusal is the one
+its class carries:
+
+| request class | VM layer | BSD layer |
+|---|---|---|
+| release / unmap / replacement of the mapping | `1` (`INVALID_ADDRESS`) | `22` and carry set |
+| protection change that adds write or execute, removes read, or widens the maximum protection | `2` (`PROTECTION_FAILURE`) | `13` and carry set |
+| allocation or mapping at a fixed address inside the window | `3` (`NO_SPACE`) | `12` and carry set |
+| protection change that asks for the protection the page already has | `0` | `0` |
+
+A partial overlap is refused in full. An allocation that lets the kernel choose
+the address never returns one inside the window (`vma::find_free` skips it
+explicitly, and `map_anon` re-checks the chosen base). A refused request leaves
+both pages mapped, readable and equal — milestone 3B performs the whole set of
+requests *before* its EL0 program reads either page, so the read that follows is
+the evidence.
+
+The two pages publish equal bytes because they are written once: `install` fills
+the first frame with one computation per field, copies that 4 KiB frame into the
+second page's frame before either page is mapped for EL0, then reads the four
+published ranges back through both mappings and fails the install if they
+differ. Nothing writes a published byte afterwards: `vm::write_user` and
+`vm::write_user_u64` refuse the window, which is what turns "no kernel path
+changes a published byte after boot"
+(`two_page_content_contract.write_model`) into a property of the code rather
+than a convention. The bytes outside the published ranges are left equal by that
+copy but are not constrained by the record.
+
+### SVC routing: the number is in `x16`
+
+The path a call takes is decided by the low 32 bits of **`x16`**, read as a
+signed integer (`mach_trap_dispatch/svc_dispatch_order`): platform entry first,
+then `-3` and `-4` before the table, then any other negative value as a Mach trap
+index, then the BSD path with the number in the low 16 bits of `x16` (or of `x0`
+when the whole 64-bit `x16` is zero). The `svc` immediate is a fixed constant of
+the calling convention and takes no part in the decision, which
+`svc_run` forces at two levels: the router self-test evaluates the
+specification's own vectors, and `immediate_invariance` runs the same `x16` under
+the immediates `0x80` / `0x8F` / `0x1F3` / `0x7F` / `0xFFFF` / `0x0000` through
+the entry the vector code uses and requires one observation (path, index, `x0`,
+whether the context resumes) from each pair. The pairs are generated from the
+record by `build.rs`.
+
+### What a port-returning trap reports when it fails
+
+The five indices `26`, `27`, `28`, `29` and `50` have `returns_port = 1` in
+`mach_trap_descriptor.trap_table_entry_semantics`. Success is a **non-zero name**
+in `x0`; failure is **`0`** and nothing else — no status value, no condition flag
+and no second output register (`mach_trap_return.trap_return_convention`). Every
+other trap inverts that: success is `0`, failure is a non-zero `kern_return_t`,
+which is why `mach_port_allocate` reports `NO_SPACE` instead of `0` when it
+cannot install a name.
+
+`src/syscall/ports.rs` owns a finite name table and the two small supplies the
+record's `failure_conditions` bound. Three of the five conditions can hold in
+this kernel and are produced by the boot self-test and again from EL0:
+
+| condition | in this kernel |
+|---|---|
+| `namespace_full` | implemented: `MAX_NAMES` = 24 slots; the EL0 block fills them and then reads `0` from all five indices |
+| `no_right` | implemented: `MAX_PORT_OBJECTS` = 8; an exhausted supply makes a port trap answer `0` |
+| `special_reply_port_limit` | implemented: `MAX_SPECIAL_REPLY_PORTS` = 4 per thread; the fifth call answers `0` |
+| `caller_gone` | cannot hold: the only caller is the running thread of the only task, and no state exists in which a name could be installed for a dead holder |
+| `denied_before_the_trap` | cannot hold: there is no policy engine and no task-level denial |
+
+The sizes are the kernel's own; the record marks the numeric limits as
+`unobserved`.
 
 Every constant on this path comes from a `specs/` record: the container magics are
 the only exception (`specs/` has no universal-binary record), and `build.rs` both
@@ -117,6 +206,8 @@ never overlap, and 3B verifies that at runtime:
 | initial stack | top `USRSTACK64 = 0x0000_0001_6fe0_0000` | 16 KiB default | grows down |
 | anonymous region (`USER_ANON_BASE`) | `0x0000_0001_8000_0000` | first fit upwards | `mmap`, `mach_vm_allocate` |
 | commpage (`commpage_base`) | `0x0000_000f_ffff_c000` | 16 KiB (spec) | `r-x`, `pfz=` points here |
+| second fixed page (`commpage_ro_base`) | `0x0000_000f_ffff_4000` | 16 KiB (spec) | `r--`, no kernel write after boot |
+| reserved window | `0x0000_000f_ffff_0000..0x0000_0010_0000_0000` | 64 KiB (four 16 KiB pages) | refused to every user request; guard pages unmapped |
 
 ## Build
 

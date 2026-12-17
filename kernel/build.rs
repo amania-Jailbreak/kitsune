@@ -596,12 +596,390 @@ fn hex_prefix(s: &str) -> Option<u64> {
     u64::from_str_radix(&rest[..end], 16).ok()
 }
 
+// ---------------------------------------------------------------------------
+// A small JSON reader for the structured fields of a specification
+// ---------------------------------------------------------------------------
+//
+// A few readers below only need one flat string out of a record line, which the
+// helpers above do. The structured fields a mechanical check has to read
+// (`dispatch_table.match`, `vector_inventory.rows[].form_structured`,
+// `immediate_invariance.vector_pairs`, …) are nested objects, so they are read
+// with this reader instead: a check then sees numbers, fixed keywords and
+// absence, and never the prose of a record. Every check that reads a
+// `form_structured` field goes through here, which is what makes the comparison
+// independent of how a sentence is worded.
+
+/// One JSON value.
+#[derive(Clone, Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// The value of one object member.
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// A member by a path of keys, `None` when any step is absent.
+    fn dig(&self, path: &[&str]) -> Option<&Json> {
+        let mut cur = self;
+        for key in path {
+            cur = cur.get(key)?;
+        }
+        Some(cur)
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+
+    fn as_arr(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn as_obj(&self) -> Option<&[(String, Json)]> {
+        match self {
+            Json::Obj(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// A hexadecimal string value (`"0xffe0e000"`), as an integer.
+    fn as_hex(&self) -> Option<u32> {
+        self.as_str()
+            .and_then(hex_prefix)
+            .map(|v| v as u32)
+    }
+
+    /// A hexadecimal string value of 64 bits (`"0xFFFFFFFFFFFFFFE6"`).
+    fn as_hex_str64(&self) -> Option<u64> {
+        self.as_str().and_then(hex_prefix)
+    }
+}
+
+/// Parser for one JSONL record line.
+struct JsonParser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            b: text.as_bytes(),
+            i: 0,
+        }
+    }
+
+    fn parse_value(&mut self) -> Json {
+        self.ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => Json::Str(self.parse_string()),
+            Some(b't') => {
+                self.expect_word("true");
+                Json::Bool(true)
+            }
+            Some(b'f') => {
+                self.expect_word("false");
+                Json::Bool(false)
+            }
+            Some(b'n') => {
+                self.expect_word("null");
+                Json::Null
+            }
+            Some(_) => self.parse_number(),
+            None => Json::Null,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')) {
+            self.i += 1;
+        }
+    }
+
+    fn expect_word(&mut self, word: &str) {
+        assert!(
+            self.b[self.i..].starts_with(word.as_bytes()),
+            "expected {word:?} at byte {}",
+            self.i
+        );
+        self.i += word.len();
+    }
+
+    fn parse_object(&mut self) -> Json {
+        assert_eq!(self.peek(), Some(b'{'));
+        self.i += 1;
+        let mut members = Vec::new();
+        self.ws();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Json::Obj(members);
+        }
+        loop {
+            self.ws();
+            let key = self.parse_string();
+            self.ws();
+            assert_eq!(self.peek(), Some(b':'), "expected ':' at byte {}", self.i);
+            self.i += 1;
+            let value = self.parse_value();
+            members.push((key, value));
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Json::Obj(members);
+                }
+                other => panic!("unexpected {other:?} in object at byte {}", self.i),
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Json {
+        assert_eq!(self.peek(), Some(b'['));
+        self.i += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Json::Arr(items);
+        }
+        loop {
+            items.push(self.parse_value());
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Json::Arr(items);
+                }
+                other => panic!("unexpected {other:?} in array at byte {}", self.i),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> String {
+        assert_eq!(self.peek(), Some(b'"'), "expected a string at byte {}", self.i);
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                None => panic!("unterminated string"),
+                Some(b'"') => {
+                    self.i += 1;
+                    return out;
+                }
+                Some(b'\\') => {
+                    self.i += 1;
+                    let esc = self.peek().expect("truncated escape");
+                    self.i += 1;
+                    match esc {
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'u' => {
+                            let digits = &self.b[self.i..self.i + 4];
+                            let code = u32::from_str_radix(
+                                core::str::from_utf8(digits).expect("utf8 escape"),
+                                16,
+                            )
+                            .expect("hex escape");
+                            self.i += 4;
+                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        }
+                        other => panic!("unknown escape \\{}", other as char),
+                    }
+                }
+                Some(_) => {
+                    // Copy one UTF-8 sequence.
+                    let start = self.i;
+                    let first = self.b[self.i];
+                    let len = if first < 0x80 {
+                        1
+                    } else if first >> 5 == 0b110 {
+                        2
+                    } else if first >> 4 == 0b1110 {
+                        3
+                    } else {
+                        4
+                    };
+                    self.i += len;
+                    out.push_str(core::str::from_utf8(&self.b[start..self.i]).expect("utf8"));
+                }
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Json {
+        let start = self.i;
+        while matches!(
+            self.peek(),
+            Some(b'-') | Some(b'+') | Some(b'.') | Some(b'e') | Some(b'E') | Some(b'0'..=b'9')
+        ) {
+            self.i += 1;
+        }
+        let text = core::str::from_utf8(&self.b[start..self.i]).expect("utf8 number");
+        Json::Num(text.parse::<f64>().expect("number"))
+    }
+}
+
+/// Parse one JSONL line.
+fn json_line(line: &str) -> Json {
+    let mut p = JsonParser::new(line);
+    p.parse_value()
+}
+
+/// Every record of one specification file, in file order.
+fn spec_records(file: &str) -> Vec<Json> {
+    let path = specs_dir().join(file);
+    let text =
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(json_line)
+        .collect()
+}
+
+/// The `kind` of one record.
+fn record_kind(r: &Json) -> &str {
+    r.get("kind").and_then(Json::as_str).unwrap_or("")
+}
+
+/// The one record of a `kind` and a `name`.
+fn record_named<'a>(all: &'a [Json], kind: &str, name: &str) -> &'a Json {
+    all.iter()
+        .find(|r| {
+            record_kind(r) == kind && r.get("name").and_then(Json::as_str) == Some(name)
+        })
+        .unwrap_or_else(|| panic!("record {kind}/{name} is missing"))
+}
+
+/// Compare the reserved window of `commpage_ro_rules.second_page_contract
+/// .guard_region` with the window the kernel derives from the two fixed pages.
+///
+/// The record gives the window as `"0x… .. 0x… (end exclusive), 0x10000 bytes =
+/// four 16KB pages"` and lists a role for each of the four page addresses. The
+/// kernel's own derivation is `commpage_ro_base & !0xffff` for the base and one
+/// 64 KiB span for the end; both are checked against the record, and so is the
+/// role of the two published pages, so a window that no longer starts at the
+/// aligned block holding both pages fails the build rather than the EL0 run.
+fn verify_guard_window(path: &Path, ro_base: u64, page_size: u64, base: u64) {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut window = None;
+    let mut pages: Vec<(u64, String)> = Vec::new();
+    for line in text.lines() {
+        if !line.contains("\"kind\": \"commpage_ro_rules\"") {
+            continue;
+        }
+        let record = json_line(line);
+        let region = record
+            .get("guard_region")
+            .expect("commpage_ro_rules/second_page_contract.guard_region");
+        let text = region
+            .get("window")
+            .and_then(Json::as_str)
+            .expect("guard_region.window");
+        let start = hex_prefix(text).expect("the window has no start address");
+        let end_at = text.find("..").expect("the window has no end") + 2;
+        let end = hex_prefix(&text[end_at..]).expect("the window has no end address");
+        window = Some((start, end));
+        for page in region
+            .get("pages")
+            .and_then(Json::as_arr)
+            .expect("guard_region.pages")
+        {
+            pages.push((
+                page.get("address").and_then(Json::as_hex_str64).expect("page address"),
+                page.get("role").and_then(Json::as_str).expect("page role").to_string(),
+            ));
+        }
+    }
+    let (start, end) = window.expect("dyld_runtime_abi.jsonl: guard_region is missing");
+
+    // The kernel's derivation: the aligned 64 KiB block that holds both pages.
+    let derived_base = ro_base & !0xffff;
+    let derived_end = derived_base + 0x1_0000;
+    assert_eq!(
+        (start, end),
+        (derived_base, derived_end),
+        "the reserved window of the record is not the 64 KiB block around the two fixed pages"
+    );
+    assert_eq!(
+        end - start,
+        4 * page_size,
+        "the reserved window must be four pages of the specified size"
+    );
+    assert_eq!(pages.len(), 4, "the window must list its four pages");
+    let roles = |addr: u64| -> String {
+        pages
+            .iter()
+            .find(|(a, _)| *a == addr)
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| panic!("the window does not list {addr:#x}"))
+    };
+    for (addr, published) in [(ro_base, "commpage_ro_base"), (base, "commpage_base")] {
+        assert!(
+            roles(addr).contains(published),
+            "the window does not publish {published} at {addr:#x}"
+        );
+        assert_eq!(addr % page_size, 0, "{published} is not page aligned");
+    }
+    for (addr, role) in &pages {
+        if *addr == ro_base || *addr == base {
+            continue;
+        }
+        assert!(
+            role.contains("guard"),
+            "the page at {addr:#x} is neither published nor a guard page: {role}"
+        );
+    }
+}
+
 /// The commpage layout the specification describes.
 struct CommpageSpec {
     base: u64,
     size: u64,
     /// `(OFF_<NAME>, offset)` for every `commpage_field` record.
     fields: Vec<(String, u64)>,
+    /// `commpage_ro_base.base_address` — the second fixed user page.
+    ro_base: u64,
+    /// `commpage_ro_base.page_size`.
+    ro_size: u64,
+    /// `(RO_OFF_<NAME>, offset, required value)` for every `commpage_ro_field`
+    /// record; the value is `None` where the record marks it unobserved.
+    ro_fields: Vec<(String, u64, Option<u64>)>,
 }
 
 impl CommpageSpec {
@@ -611,6 +989,27 @@ impl CommpageSpec {
             .find(|(n, _)| n == name)
             .map(|(_, o)| *o)
     }
+
+    fn ro_offset(&self, name: &str) -> Option<u64> {
+        self.ro_fields
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, o, _)| *o)
+    }
+}
+
+/// A JSON number that follows `"key": ` on the same line, if it is a literal.
+fn spec_num(line: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\": ");
+    let start = line.find(&pat)? + pat.len();
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse::<u64>().ok()
 }
 
 fn read_commpage_spec() -> CommpageSpec {
@@ -620,10 +1019,18 @@ fn read_commpage_spec() -> CommpageSpec {
     let mut base = None;
     let mut size = None;
     let mut fields = Vec::new();
+    let mut ro_base = None;
+    let mut ro_size = None;
+    let mut ro_fields = Vec::new();
     for line in text.lines() {
         if line.contains("\"kind\": \"commpage\"") && line.contains("\"commpage_base\"") {
             base = spec_str(line, "base_address").and_then(hex_prefix);
             size = spec_str(line, "page_size").and_then(hex_prefix);
+        } else if line.contains("\"kind\": \"commpage\"")
+            && line.contains("\"commpage_ro_base\"")
+        {
+            ro_base = spec_str(line, "base_address").and_then(hex_prefix);
+            ro_size = spec_str(line, "page_size").and_then(hex_prefix);
         } else if line.contains("\"kind\": \"commpage_field\"") {
             let name = spec_str(line, "name").expect("commpage_field without a name");
             let off = spec_str(line, "offset_from_base")
@@ -633,12 +1040,45 @@ fn read_commpage_spec() -> CommpageSpec {
                 .strip_prefix("_COMM_PAGE_")
                 .unwrap_or_else(|| panic!("{name}: unexpected field prefix"));
             fields.push((format!("OFF_{short}"), off));
+        } else if line.contains("\"kind\": \"commpage_ro_field\"") {
+            let name = spec_str(line, "name").expect("commpage_ro_field without a name");
+            let off = spec_str(line, "offset_from_base")
+                .and_then(hex_prefix)
+                .unwrap_or_else(|| panic!("{name}: no offset_from_base"));
+            let short = name
+                .strip_prefix("_COMM_PAGE_")
+                .unwrap_or_else(|| panic!("{name}: unexpected field prefix"));
+            ro_fields.push((format!("RO_OFF_{short}"), off, spec_num(line, "value")));
         }
     }
+    let ro_base = ro_base.expect("dyld_runtime_abi.jsonl: commpage_ro_base record missing");
+    let ro_size = ro_size.expect("dyld_runtime_abi.jsonl: commpage_ro_base page_size missing");
+    let size = size.expect("dyld_runtime_abi.jsonl: commpage_base page_size missing");
+    // `commpage_ro_base.distance_from_commpage_base` is checked rather than
+    // transcribed: the two fixed pages are `0x8000` apart and both are aligned
+    // to their own page size.
+    assert_eq!(
+        base.expect("dyld_runtime_abi.jsonl: commpage_base record missing"),
+        ro_base + 0x8000,
+        "commpage_ro_base must sit 0x8000 below commpage_base"
+    );
+    assert_eq!(ro_base % ro_size, 0, "commpage_ro_base is not page aligned");
+    assert_eq!(ro_size, size, "the two fixed pages must have one size");
+
+    // `commpage_ro_rules.second_page_contract.guard_region`: the reserved window
+    // is four pages of this size, and the two published pages are two of them.
+    // The kernel derives the window from `commpage_ro_base` and a 64 KiB span
+    // (`mm::commpage::WINDOW_BASE`), so the derivation is compared with the
+    // record here instead of being trusted: a spec change that moves the window
+    // without moving the pages, or the other way round, fails the build.
+    verify_guard_window(&path, ro_base, ro_size, base.expect("commpage_base record missing"));
     CommpageSpec {
         base: base.expect("dyld_runtime_abi.jsonl: commpage_base record missing"),
-        size: size.expect("dyld_runtime_abi.jsonl: commpage_base page_size missing"),
+        size,
         fields,
+        ro_base,
+        ro_size,
+        ro_fields,
     }
 }
 
@@ -659,6 +1099,32 @@ fn generate_commpage_spec(out_dir: &PathBuf) -> CommpageSpec {
     for (name, off) in &spec.fields {
         out.push_str(&format!("pub const {name}: u64 = {off:#x};\n"));
     }
+    // ---- the second fixed user page (`commpage_ro_base`) ----
+    out.push_str(&format!(
+        "\n/// `commpage_ro_base.base_address`.\npub const COMMPAGE_RO_BASE: u64 = {:#x};\n",
+        spec.ro_base
+    ));
+    out.push_str(&format!(
+        "/// `commpage_ro_base.page_size`.\npub const COMMPAGE_RO_SIZE: u64 = {:#x};\n\n",
+        spec.ro_size
+    ));
+    for (name, off, _) in &spec.ro_fields {
+        out.push_str(&format!("pub const {name}: u64 = {off:#x};\n"));
+    }
+    // The one `commpage_ro_field` whose value the record pins down.
+    let pinned = spec
+        .ro_offset("RO_OFF_USER_PAGE_SHIFT_64")
+        .expect("commpage_ro_field _COMM_PAGE_USER_PAGE_SHIFT_64 missing");
+    let shift64 = spec
+        .ro_fields
+        .iter()
+        .find(|(n, _, _)| n == "RO_OFF_USER_PAGE_SHIFT_64")
+        .and_then(|(_, _, v)| *v)
+        .expect("commpage_ro_field _COMM_PAGE_USER_PAGE_SHIFT_64 pins no value");
+    assert_eq!(pinned, 0x025, "the pinned 64-bit page shift belongs to +0x025");
+    out.push_str(&format!(
+        "\n/// `commpage_ro_field/_COMM_PAGE_USER_PAGE_SHIFT_64.value`.\npub const RO_USER_PAGE_SHIFT_64: u64 = {shift64};\n"
+    ));
     out.push_str("\n/// Kernel-chosen 16-byte signature (the record fixes only its length).\n");
     let sig = COMMPAGE_SIGNATURE;
     out.push_str(&format!(
@@ -673,6 +1139,407 @@ fn generate_commpage_spec(out_dir: &PathBuf) -> CommpageSpec {
     println!(
         "cargo:rerun-if-changed={}",
         specs_dir().join("dyld_runtime_abi.jsonl").display()
+    );
+    spec
+}
+
+// ---------------------------------------------------------------------------
+// Mach trap table: the two index sets and the routing vectors
+// ---------------------------------------------------------------------------
+//
+// `mach_traps.jsonl` records the svc routing as an ordered decision on the low
+// 32 bits of x16 (`mach_trap_dispatch/svc_dispatch_order`), the slot rules of
+// the 128-entry trap table (`mach_trap_descriptor/trap_table_entry_semantics`)
+// and eleven test vectors. They are emitted as a generated module so the kernel
+// carries no transcribed copy of either list, and so the boot self-test can
+// check the router against the vectors the specification wrote down instead of
+// against a table written next to the implementation.
+
+/// One routing test vector: the `x16` it starts from and the path the
+/// specification says it must take.
+struct RouteVector {
+    x16: u64,
+    outcome: RouteOutcome,
+}
+
+/// The outcome `svc_dispatch_order.test_vectors` names for one `x16`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RouteOutcome {
+    /// `platform syscall entry`.
+    Platform,
+    /// `absolute time`.
+    AbsoluteTime,
+    /// `continuous time`.
+    ContinuousTime,
+    /// `mach trap, index N`.
+    Mach(u32),
+    /// `EXC_SYSCALL, exception code N`.
+    ExcSyscall(u32),
+    /// `BSD path`, number from the low 16 bits of `x0`, arguments from `x1`.
+    BsdFromX0,
+    /// `BSD path`, number N from the low 16 bits of `x16`, arguments from `x0`.
+    BsdFromX16(u32),
+}
+
+/// The last decimal number of a specification phrase ("mach trap, index 26").
+fn trailing_number(s: &str) -> u32 {
+    let digits: String = s
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("no number at the end of {s:?}"))
+}
+
+/// The path a `test_vectors` row names, out of its `outcome` string.
+///
+/// The vocabulary is the record's own: it lists fixed phrases, and every phrase
+/// contains the number the vector produces. The match is a prefix test on those
+/// phrases only, so a rewriting of the surrounding prose cannot change which
+/// path a vector is compared against.
+fn route_outcome_of(outcome: &str) -> RouteOutcome {
+    if outcome.starts_with("mach trap, index ") {
+        RouteOutcome::Mach(trailing_number(outcome))
+    } else if outcome == "absolute time" {
+        RouteOutcome::AbsoluteTime
+    } else if outcome == "continuous time" {
+        RouteOutcome::ContinuousTime
+    } else if outcome.starts_with("EXC_SYSCALL, exception code ") {
+        RouteOutcome::ExcSyscall(trailing_number(outcome))
+    } else if outcome == "platform syscall entry" {
+        RouteOutcome::Platform
+    } else if outcome.starts_with("BSD path, number = low 16 bits of x0") {
+        RouteOutcome::BsdFromX0
+    } else if outcome.starts_with("BSD path, number ") {
+        RouteOutcome::BsdFromX16(trailing_number(outcome))
+    } else {
+        panic!("svc_dispatch_order: unknown vector outcome {outcome:?}")
+    }
+}
+
+/// The path a `vector_pairs` row names, out of its `path` string.
+fn pair_outcome_of(path: &str) -> RouteOutcome {
+    if path.starts_with("Mach trap, index ") {
+        RouteOutcome::Mach(trailing_number(path))
+    } else if path.starts_with("BSD syscall number ") {
+        RouteOutcome::BsdFromX16(trailing_number(path))
+    } else if path.starts_with("exception, code ") {
+        RouteOutcome::ExcSyscall(trailing_number(path))
+    } else {
+        panic!("immediate_invariance: unknown pair path {path:?}")
+    }
+}
+
+/// One `immediate_invariance.vector_pairs` row: the `x16` held constant, the
+/// `svc` immediates it must be indistinguishable under, and the path all of
+/// them must take.
+struct ImmediateVector {
+    x16: u64,
+    immediates: Vec<u16>,
+    want: RouteOutcome,
+}
+
+/// Everything the kernel needs from `mach_traps.jsonl`.
+struct MachTrapSpec {
+    populated: Vec<u32>,
+    unpopulated: Vec<u32>,
+    vectors: Vec<RouteVector>,
+    /// `svc_dispatch_order.immediate_invariance.vector_pairs`.
+    immediate_vectors: Vec<ImmediateVector>,
+    /// `mach_trap_descriptor.trap_table_entry_semantics.returns_port_failure
+    /// .port_returning_indices`.
+    port_returning: Vec<u32>,
+    /// `mach_trap_descriptor.slot_count` (128) as recorded by the index note.
+    slot_count: u32,
+}
+
+fn read_mach_trap_spec() -> MachTrapSpec {
+    let all = spec_records("mach_traps.jsonl");
+    let descriptor = record_named(&all, "mach_trap_descriptor", "trap_table_entry_semantics");
+
+    let mut populated = Vec::new();
+    for v in descriptor
+        .get("populated_indices")
+        .and_then(Json::as_arr)
+        .expect("populated_indices")
+    {
+        populated.push(v.as_u64().expect("populated index") as u32);
+    }
+    let mut unpopulated = Vec::new();
+    for v in descriptor
+        .get("unpopulated_indices")
+        .and_then(Json::as_arr)
+        .expect("unpopulated_indices")
+    {
+        unpopulated.push(v.as_u64().expect("unpopulated index") as u32);
+    }
+
+    // `returns_port` = 1 is what makes a trap report a failure as `0` instead of
+    // a status, so the list is read out of the record rather than transcribed.
+    let mut port_returning = Vec::new();
+    for v in descriptor
+        .dig(&["returns_port_failure", "port_returning_indices"])
+        .and_then(Json::as_arr)
+        .expect("returns_port_failure.port_returning_indices")
+    {
+        port_returning.push(v.as_u64().expect("port index") as u32);
+    }
+    let mut flagged = Vec::new();
+    for t in descriptor
+        .get("traps")
+        .and_then(Json::as_arr)
+        .expect("traps")
+    {
+        let index = t.get("index").and_then(Json::as_u64).expect("trap index") as u32;
+        if t.get("returns_port").and_then(Json::as_u64) == Some(1) {
+            flagged.push(index);
+        }
+    }
+    assert_eq!(
+        flagged, port_returning,
+        "mach_traps.jsonl: the returns_port flags of `traps` disagree with \
+         returns_port_failure.port_returning_indices"
+    );
+
+    let order = record_named(&all, "mach_trap_dispatch", "svc_dispatch_order");
+
+    let mut vectors = Vec::new();
+    for v in order
+        .get("test_vectors")
+        .and_then(Json::as_arr)
+        .expect("svc_dispatch_order.test_vectors")
+    {
+        let x16 = v.get("x16").and_then(Json::as_hex_str64).expect("vector x16");
+        let outcome = v.get("outcome").and_then(Json::as_str).expect("vector outcome");
+        vectors.push(RouteVector {
+            x16,
+            outcome: route_outcome_of(outcome),
+        });
+    }
+
+    let mut immediate_vectors = Vec::new();
+    for p in order
+        .dig(&["immediate_invariance", "vector_pairs"])
+        .and_then(Json::as_arr)
+        .expect("immediate_invariance.vector_pairs")
+    {
+        let x16 = p.get("x16").and_then(Json::as_hex_str64).expect("pair x16");
+        let want = pair_outcome_of(
+            p.get("path").and_then(Json::as_str).expect("pair path"),
+        );
+        let mut immediates = Vec::new();
+        for m in p
+            .get("immediates")
+            .and_then(Json::as_arr)
+            .expect("pair immediates")
+        {
+            let imm = m.as_hex().expect("immediate") as u16;
+            // Every pair member is one of the recorded vectors: the record's
+            // own consistency claim, checked here so a pair cannot name an
+            // immediate no `test_vectors` row covers.
+            let known = vectors
+                .iter()
+                .any(|v| v.x16 == x16 && v.outcome == want);
+            assert!(
+                known,
+                "immediate_invariance: x16 {x16:#018x} is not a test vector"
+            );
+            immediates.push(imm);
+        }
+        assert!(
+            immediates.len() >= 2,
+            "immediate_invariance: a pair needs two immediates"
+        );
+        immediate_vectors.push(ImmediateVector {
+            x16,
+            immediates,
+            want,
+        });
+    }
+    assert!(
+        !immediate_vectors.is_empty(),
+        "mach_traps.jsonl: immediate_invariance.vector_pairs is missing"
+    );
+
+    assert!(
+        !populated.is_empty() && !unpopulated.is_empty(),
+        "mach_traps.jsonl: the two index sets are missing"
+    );
+    // The record's own claim: every index 0..127 belongs to exactly one list.
+    let slot_count = 128u32;
+    let mut seen = vec![0u8; slot_count as usize];
+    for i in populated.iter().chain(unpopulated.iter()) {
+        assert!(*i < slot_count, "trap index {i} is outside the table");
+        seen[*i as usize] += 1;
+    }
+    assert!(
+        seen.iter().all(|&n| n == 1),
+        "populated_indices and unpopulated_indices must partition 0..127"
+    );
+    for i in &port_returning {
+        assert!(
+            populated.contains(i),
+            "port-returning index {i} is not in populated_indices"
+        );
+    }
+    assert!(
+        !vectors.is_empty(),
+        "svc_dispatch_order: the test vector list is missing"
+    );
+    MachTrapSpec {
+        populated,
+        unpopulated,
+        vectors,
+        immediate_vectors,
+        port_returning,
+        slot_count,
+    }
+}
+
+/// Emit `<OUT_DIR>/mach_trap_spec.rs` from `specs/mach_traps.jsonl`.
+fn generate_mach_trap_spec(out_dir: &Path) -> MachTrapSpec {
+    let spec = read_mach_trap_spec();
+    let mut out = String::new();
+    out.push_str("// Generated by build.rs from specs/mach_traps.jsonl.\n");
+    out.push_str("// Edit the specification or build.rs, never this file.\n\n");
+    out.push_str(&format!(
+        "/// `trap_table_entry_semantics.index_note`: the table holds this many slots.\npub const SLOT_COUNT: u32 = {};\n",
+        spec.slot_count
+    ));
+    out.push_str(
+        "/// Highest usable index (`svc_number_routing.mach_trap.index_range`).\npub const INDEX_MAX: u32 = SLOT_COUNT - 1;\n\n",
+    );
+    let emit_set = |out: &mut String, name: &str, doc: &str, set: &[u32]| {
+        out.push_str(&format!("/// {doc}\npub const {name}: [u32; {}] = [", set.len()));
+        for (i, v) in set.iter().enumerate() {
+            if i % 12 == 0 {
+                out.push_str("\n    ");
+            }
+            out.push_str(&format!("{v}, "));
+        }
+        out.push_str("\n];\n\n");
+    };
+    emit_set(
+        &mut out,
+        "POPULATED_INDICES",
+        "`trap_table_entry_semantics.populated_indices`.",
+        &spec.populated,
+    );
+    emit_set(
+        &mut out,
+        "UNPOPULATED_INDICES",
+        "`trap_table_entry_semantics.unpopulated_indices`.",
+        &spec.unpopulated,
+    );
+    out.push_str("/// One row of `svc_dispatch_order.test_vectors`.\npub struct RouteVector {\n");
+    out.push_str("    /// The calling-convention register value the vector starts from.\n    pub x16: u64,\n");
+    out.push_str("    /// The path the specification says it must take.\n    pub want: RouteOutcome,\n}\n\n");
+    out.push_str("/// The path one `x16` selects (`svc_dispatch_order.ordered_rules`).\n");
+    out.push_str("#[derive(Clone, Copy, PartialEq, Eq, Debug)]\npub enum RouteOutcome {\n");
+    out.push_str("    /// Rule 1: platform syscall entry; no normal return.\n    Platform,\n");
+    out.push_str("    /// Rule 2: `x0` = absolute time; the table is not consulted.\n    AbsoluteTime,\n");
+    out.push_str("    /// Rule 3: `x0` = continuous time; the table is not consulted.\n    ContinuousTime,\n");
+    out.push_str("    /// Rule 4: Mach trap table, `index = -trap_number`.\n    Mach(u32),\n");
+    out.push_str("    /// Rule 4 with an unusable index: `EXC_SYSCALL`, code = index.\n    ExcSyscall(u32),\n");
+    out.push_str("    /// Rule 5, number from `x0`: arguments start at `x1`.\n    BsdFromX0,\n");
+    out.push_str("    /// Rule 5, number from `x16`: arguments start at `x0`.\n    BsdFromX16(u32),\n}\n\n");
+    out.push_str("/// `svc_dispatch_order.test_vectors`, in the order the record lists them.\n");
+    out.push_str(&format!(
+        "pub const TEST_VECTORS: [RouteVector; {}] = [\n",
+        spec.vectors.len()
+    ));
+    for v in &spec.vectors {
+        let want = match v.outcome {
+            RouteOutcome::Platform => "RouteOutcome::Platform".to_string(),
+            RouteOutcome::AbsoluteTime => "RouteOutcome::AbsoluteTime".to_string(),
+            RouteOutcome::ContinuousTime => "RouteOutcome::ContinuousTime".to_string(),
+            RouteOutcome::Mach(n) => format!("RouteOutcome::Mach({n})"),
+            RouteOutcome::ExcSyscall(n) => format!("RouteOutcome::ExcSyscall({n})"),
+            RouteOutcome::BsdFromX0 => "RouteOutcome::BsdFromX0".to_string(),
+            RouteOutcome::BsdFromX16(n) => format!("RouteOutcome::BsdFromX16({n})"),
+        };
+        out.push_str(&format!(
+            "    RouteVector {{ x16: {:#018x}, want: {want} }},\n",
+            v.x16
+        ));
+    }
+    out.push_str("];\n\n");
+
+    // ---- `immediate_invariance.vector_pairs` ----
+    out.push_str(
+        "/// One row of `svc_dispatch_order.immediate_invariance.vector_pairs`.\n\
+         ///\n\
+         /// The same `x16` under several `svc` immediates must produce one\n\
+         /// outcome: the path, the number it computes, the value in `x0` and\n\
+         /// whether the context resumes.\n\
+         pub struct ImmediateVector {\n\
+         \x20   /// The calling-convention register value held constant.\n\
+         \x20   pub x16: u64,\n\
+         \x20   /// The `svc` immediates the record pairs for this `x16`.\n\
+         \x20   pub immediates: &'static [u16],\n\
+         \x20   /// The path every one of them must take.\n\
+         \x20   pub want: RouteOutcome,\n\
+         }\n\n",
+    );
+    let emit_outcome = |o: &RouteOutcome| -> String {
+        match o {
+            RouteOutcome::Platform => "RouteOutcome::Platform".to_string(),
+            RouteOutcome::AbsoluteTime => "RouteOutcome::AbsoluteTime".to_string(),
+            RouteOutcome::ContinuousTime => "RouteOutcome::ContinuousTime".to_string(),
+            RouteOutcome::Mach(n) => format!("RouteOutcome::Mach({n})"),
+            RouteOutcome::ExcSyscall(n) => format!("RouteOutcome::ExcSyscall({n})"),
+            RouteOutcome::BsdFromX0 => "RouteOutcome::BsdFromX0".to_string(),
+            RouteOutcome::BsdFromX16(n) => format!("RouteOutcome::BsdFromX16({n})"),
+        }
+    };
+    for (i, v) in spec.immediate_vectors.iter().enumerate() {
+        out.push_str(&format!(
+            "/// `immediate_invariance.vector_pairs` row {}.\nconst PAIR_{i}_IMMS: [u16; {}] = [{}];\n\n",
+            i + 1,
+            v.immediates.len(),
+            v.immediates
+                .iter()
+                .map(|m| format!("{m:#06x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "/// `svc_dispatch_order.immediate_invariance.vector_pairs`, in record order.\n\
+         pub const IMMEDIATE_VECTORS: [ImmediateVector; {}] = [\n",
+        spec.immediate_vectors.len()
+    ));
+    for (i, v) in spec.immediate_vectors.iter().enumerate() {
+        out.push_str(&format!(
+            "    ImmediateVector {{ x16: {:#018x}, immediates: &PAIR_{i}_IMMS, want: {} }},\n",
+            v.x16,
+            emit_outcome(&v.want)
+        ));
+    }
+    out.push_str("];\n\n");
+
+    // ---- the port-returning indices ----
+    out.push_str(&format!(
+        "/// `trap_table_entry_semantics.returns_port_failure.port_returning_indices`:\n\
+         /// a failure of one of these traps is `0` in `x0` and never a status.\n\
+         pub const PORT_RETURNING_INDICES: [u32; {}] = [{}];\n",
+        spec.port_returning.len(),
+        spec.port_returning
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    let path = out_dir.join("mach_trap_spec.rs");
+    fs::write(&path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    println!(
+        "cargo:rerun-if-changed={}",
+        specs_dir().join("mach_traps.jsonl").display()
     );
     spec
 }
@@ -848,6 +1715,7 @@ fn write_dummy_payload(root: &Path, main: &[u8], dyld: &[u8], hello: &[u8]) {
 // ---------------------------------------------------------------------------
 //
 /// Condition codes used here.
+const COND_EQ: u32 = 0;
 const COND_NE: u32 = 1;
 const COND_CS: u32 = 2;
 const COND_CC: u32 = 3;
@@ -918,6 +1786,8 @@ enum Fix {
     Bcc(u32),
     /// `cbz rt, label`
     Cbz(u32),
+    /// `cbnz rt, label`
+    Cbnz(u32),
 }
 
 /// Emitter with symbolic branches resolved in [`Asm::finish`].
@@ -961,6 +1831,12 @@ impl Asm {
 
     fn cbz(&mut self, rt: u32, label: &'static str) -> &mut Self {
         self.fixups.push((self.words.len(), label, Fix::Cbz(rt)));
+        self.words.push(0);
+        self
+    }
+
+    fn cbnz(&mut self, rt: u32, label: &'static str) -> &mut Self {
+        self.fixups.push((self.words.len(), label, Fix::Cbnz(rt)));
         self.words.push(0);
         self
     }
@@ -1017,6 +1893,14 @@ impl Asm {
                         "cbz out of range"
                     );
                     cbz_x(rt) | ((((delta >> 2) as u32) & 0x7ffff) << 5)
+                }
+                Fix::Cbnz(rt) => {
+                    assert!(
+                        delta >= -(1 << 20) && delta < (1 << 20),
+                        "cbnz out of range"
+                    );
+                    // CBNZ: the same encoding as CBZ with op = 1.
+                    (cbz_x(rt) | 0x0100_0000) | ((((delta >> 2) as u32) & 0x7ffff) << 5)
                 }
             };
         }
@@ -1087,11 +1971,26 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
     const OBS_SIG_LO: u16 = 0x30;
     const OBS_SIG_HI: u16 = 0x38;
     const OBS_PROBE_PRE: u16 = 0x40;
+    // The four published offsets of the second fixed page, read from both fixed
+    // addresses, plus the marker that follows the write probe.
+    const OBS_RO_SHIFT32: u16 = 0x50;
+    const OBS_RO_SHIFT64: u16 = 0x58;
+    const OBS_RO_KSHIFT: u16 = 0x60;
+    const OBS_RO_DEVF: u16 = 0x68;
+    const OBS_FIRST_SHIFT32: u16 = 0x70;
+    const OBS_FIRST_SHIFT64: u16 = 0x78;
+    const OBS_FIRST_KSHIFT: u16 = 0x80;
+    const OBS_FIRST_DEVF: u16 = 0x88;
+    const OBS_RO_WRITE_POST: u16 = 0x90;
     const OBS_PROBE_POST: u16 = 0x48;
 
     let off = |name: &str| -> u16 {
         spec.offset(name)
             .unwrap_or_else(|| panic!("commpage field {name} missing from the spec")) as u16
+    };
+    let ro_off = |name: &str| -> u16 {
+        spec.ro_offset(name)
+            .unwrap_or_else(|| panic!("commpage_ro_field {name} missing from the spec")) as u16
     };
 
     let mut a = Asm::new(DYL_ENTRY);
@@ -1146,12 +2045,17 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
         .bcond(COND_CS, "fail")
         .emit(add_x_imm(SP, SP, 64));
     // ---- task_self_trap (mach -28) returns a port name ----
-    a.emit(movn_x(X16, 27)).emit(svc(0xffe4)).cbz(X0, "fail");
-    // ---- undefined Mach trap (-60) reports KERN_INVALID_ARGUMENT (4) ----
-    a.emit(movn_x(X16, 59))
-        .emit(svc(0xffc4))
-        .emit(cmp_x_imm(X0, 4))
-        .bcond(COND_NE, "fail");
+    //
+    // The trap number is carried in `x16` and the `svc` immediate is the fixed
+    // constant `0x80`, exactly as `mach_trap_dispatch/svc_number_routing`
+    // states: a reader that took the number from the immediate would send
+    // `0xffe4` down the BSD path as syscall 65508.
+    a.emit(movn_x(X16, 27)).emit(svc(0x80)).cbz(X0, "fail");
+    // ---- the two pre-table numbers, reached through the same immediate ----
+    // -3 is the absolute time and -4 the continuous time; both answer in x0
+    // without consulting the trap table (index 3 and index 4 are unpopulated).
+    a.emit(movn_x(X16, 2)).emit(svc(0x80)).cbz(X0, "fail");
+    a.emit(movn_x(X16, 3)).emit(svc(0x80)).cbz(X0, "fail");
     // ---- open(linking path) through the embedded file table ----
     a.adr(X0, path_off as u64)
         .emit(movz_x(X1, 0))
@@ -1254,8 +2158,8 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
         .emit(movz_x(X3, 3)) // PROT_READ | PROT_WRITE
         .emit(movz_x(X4, 0))
         .emit(movz_x(X5, 0))
-        .emit(movn_x(X16, 14)) // svc -15
-        .emit(svc(0xfff1))
+        .emit(movn_x(X16, 14)) // x16 = -15
+        .emit(svc(0x80))
         .emit(cmp_x_imm(X0, 0))
         .bcond(COND_NE, "fail");
     a.emit(ldr_x(X10, SP, 0))
@@ -1263,8 +2167,8 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
         .emit(movz_x(X0, 0))
         .emit(mov_x(X1, X10))
         .emit(movz_x(X2, 0x1000))
-        .emit(movn_x(X16, 11)) // svc -12
-        .emit(svc(0xfff4))
+        .emit(movn_x(X16, 11)) // x16 = -12
+        .emit(svc(0x80))
         .emit(cmp_x_imm(X0, 0))
         .bcond(COND_NE, "fail")
         .emit(add_x_imm(SP, SP, 16));
@@ -1273,8 +2177,8 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
         .emit(movz_x(X1, 0))
         .emit(movz_x(X2, 0))
         .emit(movz_x(X3, 0))
-        .emit(movn_x(X16, 30)) // svc -31
-        .emit(svc(0xffe1))
+        .emit(movn_x(X16, 30)) // x16 = -31
+        .emit(svc(0x80))
         .emit(cmp_x_imm(X0, 4)) // KERN_INVALID_ARGUMENT
         .bcond(COND_NE, "fail");
     // ---- Milestone 3B: commpage + apple[1] (pfz=) + __PAGEZERO probe ----
@@ -1304,6 +2208,40 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
         .emit(str_w(X12, X24, OBS_PAGE_SHIFT));
     a.emit(ldr_x(X12, X11, off("OFF_MEMORY_SIZE") as u16))
         .emit(str_x(X12, X24, OBS_MEMSIZE));
+    // ---- the second fixed page (`commpage_ro_base`) ----
+    //
+    // `commpage_ro_rules/second_page_contract`: a consumer reads these fields
+    // from this address with no fallback, so the read must complete normally and
+    // must return the same bytes the first page carries at the same offsets.
+    a.mov_imm(X11, spec.ro_base);
+    a.emit(ldrb_imm(X12, X11, ro_off("RO_OFF_USER_PAGE_SHIFT_32") as u16))
+        .emit(str_w(X12, X24, OBS_RO_SHIFT32));
+    a.emit(ldrb_imm(X12, X11, ro_off("RO_OFF_USER_PAGE_SHIFT_64") as u16))
+        .emit(str_w(X12, X24, OBS_RO_SHIFT64));
+    a.emit(ldrb_imm(X12, X11, ro_off("RO_OFF_KERNEL_PAGE_SHIFT") as u16))
+        .emit(str_w(X12, X24, OBS_RO_KSHIFT));
+    a.emit(ldr_w(X12, X11, ro_off("RO_OFF_DEV_FIRM") as u16))
+        .emit(str_w(X12, X24, OBS_RO_DEVF));
+    // The same four offsets of the first page, for the comparison.
+    a.mov_imm(X11, spec.base);
+    a.emit(ldrb_imm(X12, X11, off("OFF_USER_PAGE_SHIFT_64") as u16))
+        .emit(str_w(X12, X24, OBS_FIRST_SHIFT64));
+    a.emit(ldrb_imm(X12, X11, off("OFF_KERNEL_PAGE_SHIFT") as u16))
+        .emit(str_w(X12, X24, OBS_FIRST_KSHIFT));
+    // The first page publishes the same four offsets; `+0x024` has no
+    // `commpage_field` record of its own, so the offset is taken from the
+    // `commpage_ro_field` that names it.
+    a.emit(ldrb_imm(X12, X11, ro_off("RO_OFF_USER_PAGE_SHIFT_32") as u16))
+        .emit(str_w(X12, X24, OBS_FIRST_SHIFT32));
+    a.emit(ldr_w(X12, X11, off("OFF_CPUFAMILY") as u16))
+        .emit(str_w(X12, X24, OBS_FIRST_DEVF));
+    // An EL0 store to the second page must be a *permission* fault at level 3:
+    // the leaf is present and read-only, so the mapping is not missing. The
+    // kernel's probe recovery records the abort and resumes at the next
+    // instruction, which stores the post marker.
+    a.mov_imm(X11, spec.ro_base);
+    a.emit(str_x(X12, X11, 0));
+    a.emit(movz_x(X12, 0x5a5a)).emit(str_x(X12, X24, OBS_RO_WRITE_POST));
     // __PAGEZERO: the load below must take an EL0 data abort. The kernel
     // records it and resumes at the following instruction, which stores the
     // post-probe marker.
@@ -1583,27 +2521,50 @@ const UD_OBS_REACHED: u16 = 0x90;
 /// `Rt` names them.
 const UD_OBS_X29: u16 = 0x98;
 const UD_OBS_X30: u16 = 0x118;
+/// Slots of `test_vector` 13 and 14 (the `Rd = 0b11111` words of the
+/// three-source forms): the two registers that must keep their value, and the
+/// stack pointer, which must not be written either.
+const UD_OBS_CPA13_X0: u16 = 0x150;
+const UD_OBS_CPA13_X13: u16 = 0x158;
+const UD_OBS_CPA13_SP: u16 = 0x160;
+const UD_OBS_CPA14_X0: u16 = 0x168;
+const UD_OBS_CPA14_SP: u16 = 0x170;
+/// The values vectors 13 and 14 observe: a discarded result leaves both
+/// registers exactly as they were.
+const UD_CPA_DISCARD_X0: u64 = 0x0000_0000_0000_1234;
+const UD_CPA_DISCARD_X13: u64 = 0x0000_0000_0000_5678;
 
-/// The four constants the `0x800` block loads into `x9`..`x12`: distinct in
-/// every halfword above the two low ones, so a register restored from the wrong
-/// frame slot cannot be mistaken for a correct one.
-const UD_SAVED_X9: u64 = 0x0f00_0000_0000_0009;
-const UD_SAVED_X10: u64 = 0x0f00_0000_0000_0010;
-const UD_SAVED_X11: u64 = 0x0f00_0000_0000_0011;
-const UD_SAVED_X12: u64 = 0x0f00_0000_0000_0012;
-/// `ADDPT x13, x9, x10`: the untagged sum, which is the whole result at
-/// `cpta_policy` 0.
-const UD_SAVED_SUM: u64 = UD_SAVED_X9 + UD_SAVED_X10;
+/// `observation_vector 1..3`'s "before" formula: `x(n) = base | n` for n = 0..30,
+/// so `fp` and `lr` follow it too and every register holds a value whose low
+/// byte is its own number.
+const UD_SAVED_BASE: u64 = 0x0f00_0000_0000_0000;
+/// The stack pointer the vectors name.
+const UD_SAVED_SP: u64 = 0x0000_0001_6fe0_0000;
+/// The observation set each stage uses: 32 slots of 8 bytes in frame order
+/// (`fp` at 29, `lr` at 30, `sp` at 31).
+const UD_REG_BEFORE: [u16; 3] = [0x200, 0x400, 0x600];
+const UD_REG_AFTER: [u16; 3] = [0x300, 0x500, 0x700];
+/// The word each stage executes: `svc #0x80`, `addpt x13, x9, x10` and
+/// `mrs x9, S3_6_C15_C1_5` — the three paths of `observation_vector` 1..3.
+const UD_REG_WORDS: [u32; 3] = [0xd400_0001 | (0x80 << 5), 0x9a0a_212d, 0xd53e_f1a9];
+/// The three `test_vector` words of `arm64_cpa_emulation.jsonl` that name
+/// `0b11111` in a source field of a three-source form (`operand_0b11111_table`,
+/// rows 5 to 7). They are executed in the register block, next to the words that
+/// observe the register file.
+const UD_OPERAND_SRC_WORDS: [u32; 3] = [0x9b6a_2fed, 0x9b7f_2d4d, 0x9b6b_7d4d];
+/// The value stage 1's `before` set must hold in every slot (index 31 = sp).
+fn ud_reg_before_value(slot: usize) -> u64 {
+    if slot == 31 {
+        UD_SAVED_SP
+    } else {
+        UD_SAVED_BASE | slot as u64
+    }
+}
 /// BSD number the block issues: `getpid` (`bsd_syscalls_extended`, 0 arguments),
 /// carried in `x16` with `svc #0x80` (`10_syscall_abi.jsonl`). Its answer is a
 /// constant of the kernel's own handler, so the run side asks the dispatcher for
 /// the value it expects rather than pinning one here.
 const UD_SAVED_SYSCALL: u16 = 20;
-/// Observation slots of the three stages of the block (each stage stores its
-/// four registers, then the value the stage was expected to add).
-const UD_SAVED_SVC: u16 = 0xa0;
-const UD_SAVED_ADDPT: u16 = 0xc8;
-const UD_SAVED_SYSREG: u16 = 0xf0;
 /// Slots of the three words that put `0b11111` in one source position of
 /// `MADDPT`.
 const UD_SAVED_MADDPT: u16 = 0x120;
@@ -1632,6 +2593,7 @@ fn undefined_test_program() -> Vec<u8> {
     const X19: u32 = 19;
     const X20: u32 = 20;
     const X21: u32 = 21;
+    const X22: u32 = 22;
     const X29: u32 = 29;
     const X30: u32 = 30;
     /// `SP` / `XZR` as `n` 31; `mov_x(19, 31)` reads the stack pointer.
@@ -1697,6 +2659,26 @@ fn undefined_test_program() -> Vec<u8> {
         .emit(str_x(X0, X21, 0x48));
     // 10: msubpt x0, x1, x2, x3 — 7 - 15 wraps
     a.emit(0x9b62_8c20).emit(str_x(X0, X21, 0x50));
+    // 13: maddpt xzr, x1, x2, x3 — Rd = 0b11111 discards the sum. The word has
+    // no destination, so x0 and x13 are watched instead: both must still hold
+    // what they held before it, and sp must be untouched
+    // (`operand_0b11111_table`, row 4).
+    a.mov_imm(X0, UD_CPA_DISCARD_X0)
+        .mov_imm(X13, UD_CPA_DISCARD_X13)
+        .emit(movz_x(X1, 3))
+        .emit(movz_x(X2, 5))
+        .emit(movz_x(X3, 7))
+        .emit(0x9b62_0c3f)
+        .emit(str_x(X0, X21, UD_OBS_CPA13_X0))
+        .emit(str_x(X13, X21, UD_OBS_CPA13_X13))
+        .emit(add_x_imm(X19, SP, 0))
+        .emit(str_x(X19, X21, UD_OBS_CPA13_SP));
+    // 14: msubpt xzr, x1, x2, x3 — bit 15 selects the difference instead of the
+    // sum, and the discard rule does not change with it.
+    a.emit(0x9b62_8c3f)
+        .emit(str_x(X0, X21, UD_OBS_CPA14_X0))
+        .emit(add_x_imm(X19, SP, 0))
+        .emit(str_x(X19, X21, UD_OBS_CPA14_SP));
 
     // Z must still be 0, C 1, V 0, N 0.
     a.bcond(COND_NE, "cpa_nz");
@@ -1794,46 +2776,87 @@ fn undefined_test_program() -> Vec<u8> {
         put(&mut page, base, &block);
     }
 
-    // ---- 0x800: x9..x12 across an exception ----
-    // The entry/exit path in `src/arch/vectors.S` must hand every general
-    // register back exactly as it found it. Three stages are checked, one per
-    // kind of exception the kernel takes on behalf of EL0: a syscall round trip,
-    // an emulated `ADDPT`, and an emulated system-register read. Each stage
-    // stores `x9`..`x12` (plus the value the stage itself produced) once the
-    // fault has returned, so a register clobbered by the entry stub or by the
-    // epilogue shows up as a wrong slot. A fourth stage then pins the reading of
-    // the `0b11111` source field of the three-source forms.
+    // ---- 0x800: the whole register file across three exceptions ----
+    //
+    // `arm64_mmu_exceptions.jsonl` (`register_preservation_rule`, with
+    // `observation_vector` 1, 2 and 3) requires every one of x0..x28, fp, lr and
+    // sp to come back with the value it held, the only exceptions being the
+    // outputs the class itself defines. Each stage therefore stores all 32 frame
+    // fields immediately before the word and again immediately after it, so the
+    // comparison is "the same slot twice" and needs no value at all. The
+    // registers are loaded with the vectors' own formula
+    // x(n) = 0x0f00000000000000 | n first, so the first "before" set can also be
+    // compared with the specification.
+    //
+    // A fourth stage then pins the reading of the `0b11111` source field of the
+    // three-source forms (`operand_0b11111_table`, rows 5 to 7).
     let mut a = Asm::new(UD_ENTRY_SAVED as u64);
     a.adr(X21, UD_OBS);
-    a.mov_imm(X9, UD_SAVED_X9)
-        .mov_imm(X10, UD_SAVED_X10)
-        .mov_imm(X11, UD_SAVED_X11)
-        .mov_imm(X12, UD_SAVED_X12);
-    // (a) syscall round trip: number in x16, `svc #0x80`, answer in x0.
-    a.emit(movz_x(X16, UD_SAVED_SYSCALL)).emit(svc(0x80));
-    let saved_stage = |a: &mut Asm, base: u16, extra: u32| {
-        a.emit(str_x(X9, X21, base))
-            .emit(str_x(X10, X21, base + 0x08))
-            .emit(str_x(X11, X21, base + 0x10))
-            .emit(str_x(X12, X21, base + 0x18))
-            .emit(str_x(extra, X21, base + 0x20));
+    // x21 keeps the observation base: it is an ordinary register of the file
+    // like every other one, and it is observed through itself.
+    for n in 0..=30u32 {
+        if n != X21 {
+            a.mov_imm(n, UD_SAVED_BASE | n as u64);
+        }
+    }
+    // sp: the value the vectors name. Nothing on the page uses the stack, so the
+    // context can hold it across all three stages.
+    a.mov_imm(X9, UD_SAVED_SP)
+        .emit(add_x_imm(SP, X9, 0))
+        .mov_imm(X9, UD_SAVED_BASE | 9);
+    // 32 slots: x0..x28, fp (29), lr (30) and sp (31). The stack pointer has no
+    // `str` form, so it travels through x9; x9's own constant — the value
+    // `observation_vector 1..3` gives — is put back before its slot is stored,
+    // so the observation never sees the carrier.
+    let store_all = |a: &mut Asm, base: u16| {
+        // x9's own slot first: on the read path x9 is the word's destination, so
+        // its value has to be recorded before x9 becomes the carrier.
+        a.emit(str_x(9, X21, base + 9 * 8))
+            .emit(add_x_imm(9, SP, 0))
+            .emit(str_x(9, X21, base + 31 * 8))
+            .mov_imm(9, UD_SAVED_BASE | 9);
+        for n in 0..=8u32 {
+            a.emit(str_x(n, X21, base + (n * 8) as u16));
+        }
+        for n in 10..=30u32 {
+            a.emit(str_x(n, X21, base + (n * 8) as u16));
+        }
     };
-    saved_stage(&mut a, UD_SAVED_SVC, X0);
-    // (b) an emulated ADDPT — `addpt x13, x9, x10`.
+    // The flags are set with `cmp x22, #1` on the formula value: N=0, Z=0, C=1,
+    // V=0. A stage branches to `fail` when one of them comes back different.
+    //
+    // Stage (a): the synchronous call. The number is the vectors' `x16_override`
+    // 20 and the word is `svc #0x80`.
+    a.emit(movz_x(X16, UD_SAVED_SYSCALL)).emit(cmp_x_imm(X22, 1));
+    store_all(&mut a, UD_REG_BEFORE[0]);
+    a.emit(svc(0x80));
+    store_all(&mut a, UD_REG_AFTER[0]);
+    // N, Z and V must be unchanged; C is the call path's own output.
+    a.bcond(COND_EQ, "fail")
+        .bcond(COND_MI, "fail")
+        .bcond(COND_VS, "fail");
+    // Stage (b): the emulated instruction `addpt x13, x9, x10`.
+    a.emit(cmp_x_imm(X22, 1));
+    store_all(&mut a, UD_REG_BEFORE[1]);
     a.emit(0x9a0a_212d);
-    saved_stage(&mut a, UD_SAVED_ADDPT, X13);
-    // (c) an emulated system-register read — `mrs x9, S3_6_C15_C1_5`; the read
-    // value is zero, so x9 is expected to be zero and the other three keep their
-    // constants. The stage's own slot records x0, which the emulation must leave
-    // alone, so the syscall answer above has to survive it too.
+    store_all(&mut a, UD_REG_AFTER[1]);
+    a.bcond(COND_EQ, "fail")
+        .bcond(COND_MI, "fail")
+        .bcond(COND_CC, "fail")
+        .bcond(COND_VS, "fail");
+    // Stage (c): the emulated system-register read `mrs x9, S3_6_C15_C1_5`.
+    a.emit(cmp_x_imm(X22, 1));
+    store_all(&mut a, UD_REG_BEFORE[2]);
     a.emit(0xd53e_f1a9);
-    saved_stage(&mut a, UD_SAVED_SYSREG, X0);
-    // (d) the source field 0b11111 of the three-source forms is `XZR` in every
-    // position, never the stack pointer (`sp_operand_rules`). The record carries
-    // no test vector for that field value, so these three words pin the reading
-    // derived in `exception::cpa`: with the multiplier and the addend small,
-    // `X31` reads zero, and a kernel that read `SP` instead would store a value
-    // built from the EL0 stack pointer here.
+    store_all(&mut a, UD_REG_AFTER[2]);
+    a.bcond(COND_EQ, "fail")
+        .bcond(COND_MI, "fail")
+        .bcond(COND_CC, "fail")
+        .bcond(COND_VS, "fail");
+    // Stage (d): the source field 0b11111 of the three-source forms is `XZR` in
+    // every position, never the stack pointer (`operand_0b11111_table`). With the
+    // multiplier and the addend small, a reader that took SP from one of those
+    // fields stores a value built from 0x1_6fe0_0000 instead.
     a.emit(movz_x(X10, 3)).emit(movz_x(X11, 5));
     // maddpt x13, xzr, x10, x11  ->  X11 + (XZR * X10)
     a.emit(0x9b6a_2fed).emit(str_x(X13, X21, UD_SAVED_MADDPT + 0x00));
@@ -1841,7 +2864,9 @@ fn undefined_test_program() -> Vec<u8> {
     a.emit(0x9b7f_2d4d).emit(str_x(X13, X21, UD_SAVED_MADDPT + 0x08));
     // maddpt x13, x10, x11, xzr  ->  XZR + (X10 * X11)
     a.emit(0x9b6b_7d4d).emit(str_x(X13, X21, UD_SAVED_MADDPT + 0x10));
-    a.emit(movz_x(X0, 0))
+    a.emit(movz_x(X0, 0)).emit(movz_x(X16, 1)).emit(svc(0x80));
+    a.label("fail");
+    a.emit(movz_x(X0, 1))
         .emit(movz_x(X16, 1))
         .emit(svc(0x80))
         .emit(brk(0));
@@ -1850,6 +2875,321 @@ fn undefined_test_program() -> Vec<u8> {
     put(&mut page, UD_ENTRY_SAVED, &words_bytes(&saved));
 
     page
+}
+
+// ---------------------------------------------------------------------------
+// svc routing — the EL0 page `mach_trap_dispatch/svc_dispatch_order` needs
+// ---------------------------------------------------------------------------
+//
+// One page of EL0 code with five entry points. Every `svc` in it carries the
+// fixed immediate `0x80`, so a reader that took the trap number from the
+// immediate would route every one of these calls into syscall 128:
+//
+// ```asm
+// 0x000  positive path: the four usable routes, each observed
+// 0x400  trap -30   -> EXC_SYSCALL 30   (index 30 is unpopulated)
+// 0x500  trap -200  -> EXC_SYSCALL 200  (above the 128-entry table)
+// 0x600  trap -60   -> EXC_SYSCALL 60   (populated slot this kernel lacks)
+// 0x700  x16 = 0x80000000 -> platform syscall entry, no normal return
+// ```
+//
+// The four fatal blocks each store 7 first and 0xdead afterwards: a route that
+// wrongly returns puts 0xdead in the slot, and a route that ends the context
+// leaves the 7, which is what "does not resume after the instruction" means for
+// an observer outside the kernel.
+
+/// Observation page: one page after the code page (same convention as the
+/// `EC` 0 page).
+const SVC_OBS: u64 = 0x1000;
+/// Entry point of the positive path.
+const SVC_ENTRY_POSITIVE: u16 = 0x000;
+/// Entry point of the unpopulated-slot case (`x16 = -30`).
+const SVC_ENTRY_UNPOPULATED: u16 = 0x400;
+/// Entry point of the out-of-range case (`x16 = -200`).
+const SVC_ENTRY_RANGE: u16 = 0x500;
+/// Entry point of the populated-but-unimplemented case (`x16 = -60`).
+const SVC_ENTRY_UNIMPL: u16 = 0x600;
+/// Entry point of the platform-entry case (`x16 = 0x80000000`).
+const SVC_ENTRY_PLATFORM: u16 = 0x700;
+/// Entry point of the block that forces the five port-returning traps to fail
+/// by exhausting the namespace (`svc_run::ENTRY_PORT_FAIL` must match).
+const SVC_ENTRY_PORT_FAIL: u16 = 0x800;
+
+/// Observation slots of the positive block.
+const SVC_OBS_REPLY_PORT: u16 = 0x00;
+const SVC_OBS_REPLY_PORT2: u16 = 0x08;
+const SVC_OBS_THREAD_SELF: u16 = 0x10;
+const SVC_OBS_TASK_SELF: u16 = 0x18;
+const SVC_OBS_ABS_TIME: u16 = 0x20;
+const SVC_OBS_CONT_TIME: u16 = 0x28;
+const SVC_OBS_BSD_FROM_X0: u16 = 0x30;
+const SVC_OBS_BSD_26: u16 = 0x38;
+const SVC_OBS_BSD_HIGH_X16: u16 = 0x40;
+/// Slot a fatal block writes its marker into before its trap number.
+const SVC_OBS_REACHED: u16 = 0x90;
+/// Slots of the port-trap failure block: the value each of the five
+/// port-returning traps answered, and the marker that follows them.
+const SVC_OBS_PF_26: u16 = 0xa0;
+const SVC_OBS_PF_27: u16 = 0xa8;
+const SVC_OBS_PF_28: u16 = 0xb0;
+const SVC_OBS_PF_29: u16 = 0xb8;
+const SVC_OBS_PF_50: u16 = 0xc0;
+const SVC_OBS_PF_REACHED: u16 = 0xc8;
+/// The marker the port-trap block stores once all five calls returned.
+const SVC_PF_REACHED_MARKER: u64 = 0x5a5a;
+/// The marker a fatal block stores before the trap number.
+const SVC_REACHED_MARKER: u64 = 7;
+/// What a fatal block stores if the call wrongly returns.
+const SVC_FELL_THROUGH: u64 = 0xdead;
+/// BSD number the positive block issues with `x16 == 0` (`getpid`).
+const SVC_BSD_GETPID: u16 = 20;
+/// BSD number the positive block issues through `x16` (not Mach trap 26).
+const SVC_BSD_NUMBER_26: u16 = 26;
+
+/// Build one page of EL0 code for the svc routing rules.
+fn svc_test_program() -> Vec<u8> {
+    const X0: u32 = 0;
+    const X9: u32 = 9;
+    const X16: u32 = 16;
+    const X21: u32 = 21;
+    const X22: u32 = 22;
+
+    let mut page = vec![0u8; 4096];
+
+    // ---- 0x000: the positive path ----
+    let mut a = Asm::new(SVC_ENTRY_POSITIVE as u64);
+    a.adr(X21, SVC_OBS);
+    // A Mach trap does not touch the condition flags (`trap_return_convention`):
+    // C is set once here and checked after every trap. `cmp x22, x22` yields
+    // N=0, Z=1, C=1, V=0.
+    let flags = cmp_x_imm(X22, 0);
+    a.emit(flags);
+    // (1) mach_reply_port, index 26: `-26` in x16.
+    a.emit(movn_x(X16, 25))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, SVC_OBS_REPLY_PORT))
+        .cbz(X0, "fail")
+        .bcond(COND_CC, "fail");
+    // (2) a second reply port: a different name, flags still intact.
+    a.emit(movn_x(X16, 25))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, SVC_OBS_REPLY_PORT2))
+        .cbz(X0, "fail")
+        .bcond(COND_CC, "fail");
+    // (3) thread_self_trap, index 27.
+    a.emit(movn_x(X16, 26))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, SVC_OBS_THREAD_SELF))
+        .cbz(X0, "fail")
+        .bcond(COND_CC, "fail");
+    // (4) task_self_trap, index 28.
+    a.emit(movn_x(X16, 27))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, SVC_OBS_TASK_SELF))
+        .cbz(X0, "fail")
+        .bcond(COND_CC, "fail");
+    // (5) -3: absolute time, answered before the table is consulted.
+    a.emit(movn_x(X16, 2))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, SVC_OBS_ABS_TIME))
+        .cbz(X0, "fail")
+        .bcond(COND_CC, "fail");
+    // (6) -4: continuous time.
+    a.emit(movn_x(X16, 3))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, SVC_OBS_CONT_TIME))
+        .cbz(X0, "fail")
+        .bcond(COND_CC, "fail");
+    // (7) BSD path with the whole 64-bit x16 zero: the number moves into the
+    // low 16 bits of x0 and the arguments start at x1.
+    a.emit(movz_x(X16, 0))
+        .emit(movz_x(X0, SVC_BSD_GETPID))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, SVC_OBS_BSD_FROM_X0))
+        .bcond(COND_CS, "fail");
+    // (8) x16 = 26: a BSD syscall number, not Mach trap 26. The BSD path
+    // answers ENOSYS with carry set, which a Mach route could never produce.
+    a.emit(movz_x(X16, SVC_BSD_NUMBER_26))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, SVC_OBS_BSD_26))
+        .bcond(COND_CC, "fail");
+    // (9) x16 = 0x8000000000000000: the 32-bit truncation is zero, so the call
+    // takes the BSD path with number 0 and arguments from x0. The magnitude of
+    // the 64-bit value is never formed.
+    a.mov_imm(X16, 0x8000_0000_0000_0000)
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, SVC_OBS_BSD_HIGH_X16))
+        .bcond(COND_CC, "fail")
+        .emit(movz_x(X0, 0))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    a.label("fail");
+    a.emit(movz_x(X0, 1))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let positive = a.finish();
+    assert!(
+        positive.len() * 4 <= (SVC_ENTRY_UNPOPULATED - SVC_ENTRY_POSITIVE) as usize
+    );
+    put(&mut page, SVC_ENTRY_POSITIVE as usize, &words_bytes(&positive));
+
+    // ---- 0x800: the five port-returning traps, forced to fail ----
+    //
+    // `mach_trap_return/trap_return_convention.failure_conditions` and
+    // `test_observable`: exhaust the caller's namespace, then observe that each
+    // of the five indices answers `0` in x0, that no exception is raised and that
+    // the instruction after the `svc` is the one executed next. The loop that
+    // fills the namespace runs until `thread_self_trap` stops producing a name,
+    // so the program never needs to know how many slots the kernel has.
+    let mut a = Asm::new(SVC_ENTRY_PORT_FAIL as u64);
+    a.adr(X21, SVC_OBS);
+    a.label("fill");
+    a.emit(movn_x(X16, 26)) // -27: thread_self_trap
+        .emit(svc(0x80))
+        .cbnz(X0, "fill");
+    // The namespace is full. Every port-returning trap must now answer 0, and
+    // x0 must carry no status value at all.
+    for (index, slot) in [
+        (26u16, SVC_OBS_PF_26),
+        (27, SVC_OBS_PF_27),
+        (28, SVC_OBS_PF_28),
+        (29, SVC_OBS_PF_29),
+        (50, SVC_OBS_PF_50),
+    ] {
+        a.emit(movn_x(X16, index - 1))
+            .emit(svc(0x80))
+            .emit(str_x(X0, X21, slot))
+            .cbnz(X0, "fail");
+    }
+    // Reaching this store proves that the call after the last `svc` returned to
+    // the following instruction.
+    a.emit(movz_x(X9, SVC_PF_REACHED_MARKER as u16))
+        .emit(str_x(X9, X21, SVC_OBS_PF_REACHED))
+        .emit(movz_x(X0, 0))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    a.label("fail");
+    a.emit(movz_x(X0, 1))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let port_fail = a.finish();
+    assert!(
+        port_fail.len() * 4 <= 0x1000 - SVC_ENTRY_PORT_FAIL as usize,
+        "the port-trap block does not fit on the page"
+    );
+    put(&mut page, SVC_ENTRY_PORT_FAIL as usize, &words_bytes(&port_fail));
+
+    // ---- 0x400..0x700: the four trap numbers that must not return ----
+    let fatal_block = |base: u64, words: &[u32]| -> Vec<u8> {
+        let mut a = Asm::new(base);
+        a.adr(X21, SVC_OBS)
+            .emit(movz_x(X9, SVC_REACHED_MARKER as u16))
+            .emit(str_x(X9, X21, SVC_OBS_REACHED));
+        for w in words {
+            a.emit(*w);
+        }
+        a.emit(movz_x(X9, SVC_FELL_THROUGH as u16))
+            .emit(str_x(X9, X21, SVC_OBS_REACHED))
+            .emit(movz_x(X0, 0))
+            .emit(movz_x(X16, 1))
+            .emit(svc(0x80))
+            .emit(brk(0));
+        a.finish().iter().flat_map(|w| le32(*w)).collect::<Vec<u8>>()
+    };
+    for (base, words) in [
+        // x16 = -30: index 30 is in the specification's unpopulated_indices.
+        (SVC_ENTRY_UNPOPULATED, vec![movn_x(X16, 29), svc(0x80)]),
+        // x16 = -200: index 200 is above the table.
+        (SVC_ENTRY_RANGE, vec![movn_x(X16, 199), svc(0x80)]),
+        // x16 = -60: index 60 is populated, but this kernel has no handler for
+        // it, so it is treated as unregistered rather than answered with a
+        // status value.
+        (SVC_ENTRY_UNIMPL, vec![movn_x(X16, 59), svc(0x80)]),
+        // x16 low 32 bits = 0x80000000: the platform entry number.
+        (
+            SVC_ENTRY_PLATFORM,
+            vec![movz_x(X16, 0), movk_x(X16, 0x8000, 16), svc(0x80)],
+        ),
+    ] {
+        let block = fatal_block(base as u64, &words);
+        assert!(block.len() <= 0x100);
+        put(&mut page, base as usize, &block);
+    }
+
+    page
+}
+
+/// The trap index each fatal block carries in `x16`, for the run side.
+const SVC_FATAL_CASES: [(u16, u16, u32, &str); 4] = [
+    // (entry point, `movn` immediate, index the exception code carries, label).
+    // `movn x16, imm` produces `~imm`, so a trap number of `-index` is built
+    // with `index - 1`.
+    (SVC_ENTRY_UNPOPULATED, 29, 30, "unpopulated slot (index 30)"),
+    (SVC_ENTRY_RANGE, 199, 200, "above the table (index 200)"),
+    (SVC_ENTRY_UNIMPL, 59, 60, "populated but not implemented (index 60)"),
+    (SVC_ENTRY_PLATFORM, 0, 0x8000_0000, "platform syscall entry"),
+];
+
+/// Build-time check of the svc page: every `svc` in it carries the fixed
+/// immediate `0x80`, the trap numbers are the ones the blocks claim, and the
+/// positive block reads its routes through `x16`.
+fn verify_svc_test(page: &[u8]) {
+    assert_eq!(page.len(), 4096, "the svc test page must be one page");
+    let words: Vec<u32> = page
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // Every `svc` on the page is `svc #0x80`: the routing record states that
+    // the immediate is a fixed constant and takes no part in the decision, so a
+    // page that carried the number in the immediate would not test the rule.
+    let mut svcs = 0usize;
+    for (i, w) in words.iter().enumerate() {
+        if w & 0xffe0_001f == 0xd400_0001 {
+            assert_eq!(
+                *w,
+                svc(0x80),
+                "word {} is an svc with an immediate other than 0x80",
+                i
+            );
+            svcs += 1;
+        }
+    }
+    assert!(svcs >= 12, "the page carries only {svcs} svc words");
+
+    let at = |entry: u16, off: u16| -> u32 { words[(entry + off) as usize / 4] };
+    // Each fatal block: `adr`, `movz`, `str`, then the two words that set x16
+    // and trap (three for the platform number, which needs a `movz` + `movk`).
+    for (entry, x16_movn, index, _why) in SVC_FATAL_CASES {
+        let first = at(entry, 0x0c);
+        if index == 0x8000_0000 {
+            assert_eq!(first, movz_x(16, 0), "platform block does not clear x16");
+            assert_eq!(at(entry, 0x10), movk_x(16, 0x8000, 16));
+            assert_eq!(at(entry, 0x14), svc(0x80));
+        } else {
+            assert_eq!(first, movn_x(16, x16_movn), "block {entry:#x} sets x16 wrong");
+            assert_eq!(at(entry, 0x10), svc(0x80));
+        }
+        // The marker stores bracket the trap number, so a call that returns
+        // overwrites 7 with 0xdead.
+        assert_eq!(at(entry, 0x04), movz_x(9, SVC_REACHED_MARKER as u16));
+        assert_eq!(at(entry, 0x08), str_x(9, 21, SVC_OBS_REACHED));
+    }
+    // The positive block reads every route back: its nine observation stores
+    // and the getpid number it puts in x0.
+    assert_eq!(SVC_BSD_GETPID, 20, "vector 9 reads getpid through x0");
+    assert_eq!(at(SVC_ENTRY_POSITIVE, 0x00), 0x1000_0000 | (((SVC_OBS as i64 - 0x000) >> 2) as u32 & 0x1f_ffff) << 5 | 21);
+    // Vector 8 reaches BSD number 26 through `x16`, which is also Mach index 26:
+    // the routing word must be a plain `movz` of 26 followed by the fixed `svc`.
+    assert!(
+        words
+            .windows(2)
+            .any(|w| w == [movz_x(16, SVC_BSD_NUMBER_26), svc(0x80)]),
+        "the positive block never issues BSD number 26 through x16"
+    );
 }
 
 /// Mask/value of the four `FEAT_CPA` encodings (`insn_encoding`).
@@ -1881,11 +3221,272 @@ fn dispatch_rows() -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// Build-time check of the generated page and of the table it exercises: every
-/// word under test is the encoding the specifications record, the negative
-/// controls match no row, every word of each family matches its own row, and the
-/// rows are pairwise disjoint — which is what makes "first match" the same thing
-/// as "exactly one match" (`acceptance_criteria`).
+// ---------------------------------------------------------------------------
+// The vector inventories of the two emulation specifications
+// ---------------------------------------------------------------------------
+//
+// `arm64_cpa_emulation.jsonl` and `arm64_undefined_insn_emulation.jsonl` each
+// carry a `vector_inventory` record: "list every word this file expects an
+// implementation to execute, so that the words of a test page and the vectors of
+// this file can be compared mechanically: same count, same set, no extra word and
+// no missing word". These readers make that comparison the build's, not a
+// reader's: the sets are parsed out of the specification and matched against the
+// words of the generated page.
+
+/// One row of a `vector_inventory` record, read out of `form_structured` only.
+///
+/// The prose of a row's `form` field is written for a reader and takes no part
+/// in any check: every field below is a number or a fixed keyword of the
+/// schema in `form_structured_schema`, which is what `mechanical_check` of the
+/// record requires.
+struct InventoryRow {
+    vector_id: u32,
+    word: u32,
+    /// `form_structured.class`: `consumed` or `refused` (`form_structured_schema
+    /// .class.values`).
+    class: String,
+    /// `form_structured.family`; `None` for a refused row.
+    family: Option<String>,
+    /// `form_structured.mnemonic` (checked pointer arithmetic only).
+    mnemonic: Option<String>,
+    /// `form_structured.source_count` (checked pointer arithmetic only).
+    source_count: Option<u32>,
+    /// `form_structured.fields`: the content of the operand fields of the word.
+    fields: Option<Vec<(String, u32)>>,
+    /// `form_structured.operand_effect`: the reading each field gets.
+    operand_effect: Option<Vec<(String, String)>>,
+    /// `form_structured.field` (system register group): value, role, effect.
+    field: Option<(u32, String, String)>,
+    /// `form_structured.register` (system register group).
+    register: Option<String>,
+    /// `form_structured.dispatch_row`: the `(mask, value)` pair the word must
+    /// select, `None` for a refused row.
+    dispatch_row: Option<(u32, u32)>,
+    /// `form_structured.dispatch_outcome`.
+    dispatch_outcome: String,
+}
+
+impl InventoryRow {
+    /// `class: consumed` — the word matches a row of `dispatch_table` and the
+    /// page must execute it.
+    fn consumed(&self) -> bool {
+        self.class == "consumed"
+    }
+
+    /// `class: refused` — the word matches no row and keeps the fatal path.
+    fn refused(&self) -> bool {
+        self.class == "refused"
+    }
+}
+
+/// The `counts` claim of one `vector_inventory` record, by key.
+struct InventoryCounts(Vec<(String, u64)>);
+
+impl InventoryCounts {
+    fn get(&self, key: &str) -> u64 {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| *v)
+            .unwrap_or_else(|| panic!("vector_inventory.counts.{key} is missing"))
+    }
+}
+
+/// Every structured row of the `vector_inventory` record of one file, plus the
+/// record's `counts` claim.
+fn spec_inventory(file: &str) -> (Vec<InventoryRow>, InventoryCounts) {
+    let all = spec_records(file);
+    let record = all
+        .iter()
+        .find(|r| record_kind(r) == "vector_inventory")
+        .unwrap_or_else(|| panic!("{file}: the vector_inventory record is missing"));
+
+    let mut rows = Vec::new();
+    for row in record
+        .get("rows")
+        .and_then(Json::as_arr)
+        .expect("vector_inventory.rows")
+    {
+        let vector_id = row
+            .get("vector_id")
+            .and_then(Json::as_u64)
+            .expect("row vector_id") as u32;
+        let word = row.get("word").and_then(Json::as_hex).expect("row word");
+        let structured = row
+            .get("form_structured")
+            .expect("a row without form_structured: the mechanical check cannot read it");
+
+        let class = structured
+            .get("class")
+            .and_then(Json::as_str)
+            .expect("form_structured.class")
+            .to_string();
+        assert!(
+            class == "consumed" || class == "refused",
+            "{file} vector {vector_id}: class {class:?} is not one of the schema's values"
+        );
+
+        let family = structured.get("family").and_then(Json::as_str).map(str::to_string);
+        let mnemonic = structured
+            .get("mnemonic")
+            .and_then(Json::as_str)
+            .map(str::to_string);
+        let source_count = structured
+            .get("source_count")
+            .and_then(Json::as_u64)
+            .map(|v| v as u32);
+        let register = structured
+            .get("register")
+            .and_then(Json::as_str)
+            .map(str::to_string);
+
+        let fields = structured.get("fields").and_then(Json::as_obj).map(|o| {
+            o.iter()
+                .map(|(k, v)| (k.clone(), v.as_u64().expect("operand field") as u32))
+                .collect::<Vec<_>>()
+        });
+        let operand_effect = structured
+            .get("operand_effect")
+            .and_then(Json::as_obj)
+            .map(|o| {
+                o.iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            v.as_str().expect("operand effect").to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+        let field = structured.get("field").and_then(Json::as_obj).map(|o| {
+            let value = o
+                .iter()
+                .find(|(k, _)| k == "value")
+                .and_then(|(_, v)| v.as_u64())
+                .expect("field.value") as u32;
+            let role = o
+                .iter()
+                .find(|(k, _)| k == "role")
+                .and_then(|(_, v)| v.as_str())
+                .expect("field.role")
+                .to_string();
+            let effect = o
+                .iter()
+                .find(|(k, _)| k == "effect")
+                .and_then(|(_, v)| v.as_str())
+                .expect("field.effect")
+                .to_string();
+            (value, role, effect)
+        });
+
+        let dispatch_row = structured.get("dispatch_row").and_then(Json::as_obj).map(|o| {
+            let mask = o
+                .iter()
+                .find(|(k, _)| k == "mask")
+                .and_then(|(_, v)| v.as_hex())
+                .expect("dispatch_row.mask");
+            let value = o
+                .iter()
+                .find(|(k, _)| k == "value")
+                .and_then(|(_, v)| v.as_hex())
+                .expect("dispatch_row.value");
+            (mask, value)
+        });
+        let dispatch_outcome = structured
+            .get("dispatch_outcome")
+            .and_then(Json::as_str)
+            .expect("form_structured.dispatch_outcome")
+            .to_string();
+
+        rows.push(InventoryRow {
+            vector_id,
+            word,
+            class,
+            family,
+            mnemonic,
+            source_count,
+            fields,
+            operand_effect,
+            field,
+            register,
+            dispatch_row,
+            dispatch_outcome,
+        });
+    }
+    assert!(!rows.is_empty(), "{file}: the inventory has no rows");
+
+    let mut counts = Vec::new();
+    for (k, v) in record
+        .get("counts")
+        .and_then(Json::as_obj)
+        .expect("vector_inventory.counts")
+    {
+        counts.push((k.clone(), v.as_u64().expect("count value")));
+    }
+    (rows, InventoryCounts(counts))
+}
+
+/// The words of every `negative_vector` record in `path`: the ones a page must
+/// keep on the fatal path.
+fn spec_negative_words(path: &Path) -> Vec<u32> {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if !line.contains("\"kind\": \"negative_vector\"") {
+            continue;
+        }
+        if let Some(w) = spec_str(line, "word").and_then(hex_prefix) {
+            out.push(w as u32);
+        }
+    }
+    out
+}
+
+/// The instruction word each `observation_vector` of
+/// `arm64_mmu_exceptions.jsonl` executes, read out of its `path` field
+/// ("… the word 0x9a0a212d …").
+fn spec_observation_words() -> Vec<u32> {
+    let path = specs_dir().join("arm64_mmu_exceptions.jsonl");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if !line.contains("\"kind\": \"observation_vector\"") {
+            continue;
+        }
+        let text = spec_str(line, "path").expect("observation_vector without a path");
+        let at = text
+            .find("word 0x")
+            .unwrap_or_else(|| panic!("observation_vector path names no word: {text}"))
+            + "word 0x".len();
+        let digits = &text[at..at + 8];
+        out.push(u32::from_str_radix(digits, 16).expect("observation word is not hexadecimal"));
+    }
+    out
+}
+
+/// Decode a 64-bit `STR (immediate, unsigned offset)` with base `x21` into
+/// `(Rt, offset)`. Anything else is `None`.
+fn str_x21(w: u32) -> Option<(u32, u64)> {
+    if w & 0xffc0_0000 == 0xf900_0000 && (w >> 5) & 0x1f == 21 {
+        return Some((w & 0x1f, (((w >> 10) & 0xfff) as u64) * 8));
+    }
+    None
+}
+
+/// Build-time check of the generated page and of the tables it exercises.
+///
+/// Four things are compared here, all of them mechanically:
+///
+/// 1. every word of a specification's `vector_inventory` is present in the page
+///    exactly once, and the page holds no word of the family that the inventory
+///    does not list — same count, same set;
+/// 2. the words the inventories mark `negative` (and every `negative_vector`
+///    record) appear once and match no dispatch row, i.e. they stay fatal;
+/// 3. the three words of the `0x800` block are the ones `observation_vector` 1..3
+///    of `arm64_mmu_exceptions.jsonl` name, and each stage brackets its word with
+///    32 observation stores on either side;
+/// 4. the dispatch rows are pairwise disjoint, which is what makes "first match"
+///    the same thing as "exactly one match" (`acceptance_criteria`).
 fn verify_undefined_test(page: &[u8]) {
     assert_eq!(page.len(), 4096, "the EL0 test page must be one page");
     let words: Vec<u32> = page
@@ -1895,157 +3496,315 @@ fn verify_undefined_test(page: &[u8]) {
     let seen = |w: u32| words.iter().filter(|&&x| x == w).count();
     let rows = dispatch_rows();
     let matches = |w: u32| rows.iter().filter(|&&(m, v)| w & m == v).count();
-
-    // The ten `FEAT_CPA` test vectors: the encodings come from `insn_encoding`,
-    // and each one must be present once and match exactly one row. The runtime
-    // run compares the destination register of each against `expected`.
-    let cpa_words = [
-        0x9a02_2020, // 1: addpt x0, x1, x2
-        0x9a05_2c83, // 2: addpt x3, x4, x5, lsl #3
-        0xda08_24e6, // 3: subpt x6, x7, x8, lsl #1
-        0x9a0b_215f, // 4: addpt sp, x10, x11
-        0x9a0d_23ec, // 5: addpt x12, sp, x13
-        0x9a10_21ee, // 6: addpt x14, x15, x16
-        0x9a1f_2020, // 7: addpt x0, x1, xzr
-        0x9a02_2420, // 8: addpt x0, x1, x2, lsl #1
-        0x9b62_0c20, // 9: maddpt x0, x1, x2, x3
-        0x9b62_8c20, // 10: msubpt x0, x1, x2, x3
-    ];
-    for w in cpa_words {
-        assert_eq!(seen(w), 1, "CPA word {w:#010x} must appear once");
-        let n = matches(w);
-        assert_eq!(n, 1, "CPA word {w:#010x} matched {n} rows");
-    }
-    // No word of the group may be wider than its own record: the two source
-    // masks must leave the baseline neighbours of `encoding_disjointness` alone.
-    for baseline in [
-        0x9a08_014d, // adc x13, x10, x8
-        0xda08_014d, // sbc x13, x10, x8
-        0x9a88_014d, // csel x13, x10, x8, eq
-        0x9b02_0c20, // madd x0, x1, x2, x3
-        0x9b02_8c20, // msub x0, x1, x2, x3
-        0x8b02_0020, // add x0, x1, x2
-    ] {
-        let n = matches(baseline);
-        assert_eq!(n, 0, "baseline {baseline:#010x} matched {n} rows");
-    }
-
-    // The system-register group: the xzr read form, two more reads and one write.
-    for w in [
-        0xd53e_f1a8, // mrs x8, S3_6_C15_C1_5
-        0xd53b_406b, // mrs x11, TINDEX_EL0
-        0xd53e_f1bf, // mrs xzr, S3_6_C15_C1_5
-        0xd53c_fac8, // mrs x8, S3_4_C15_C10_6
-        0xd51e_f1a9, // msr S3_6_C15_C1_5, x9
-        0xd53e_f1bd, // mrs x29, S3_6_C15_C1_5 (Rt=29 -> the saved FP)
-        0xd53c_fade, // mrs x30, S3_4_C15_C10_6 (Rt=30 -> the saved LR)
-    ] {
-        assert_eq!(seen(w), 1, "sysreg word {w:#010x} must appear once");
-        let n = matches(w);
-        assert_eq!(n, 1, "sysreg word {w:#010x} matched {n} rows");
-    }
-    // A hint-space word is executed by the core and must match no row.
-    assert_eq!(seen(0xd503_233f), 1, "PACIASP");
-    assert_eq!(matches(0xd503_233f), 0);
-
-    // The negative controls: each block holds the word the file records at
-    // `base + 0x0c` (after `adr`, `movz` and `str`), and none of them matches a
-    // row. `udf #0` is the zero word, so presence cannot be counted: the page is
-    // zero-filled.
-    for (base, label, w) in [
-        (UD_ENTRY_UNDEFINED, "udf #0", 0x0000_0000u32),
-        (UD_ENTRY_BIT21, "ADDPT with bit 21 set", 0x9a20_2000),
-        (UD_ENTRY_SUBOP, "bits [15:13] = 0b011", 0x9a00_6000),
-        (UD_ENTRY_ISAR3, "mrs x0, ID_AA64ISAR3_EL1", 0xd538_0660),
-        (UD_ENTRY_TCHANGE, "tchangef x0, #2", 0xd590_0040),
-    ] {
-        assert_eq!(words[(base + 0x0c) / 4], w, "negative control {label}");
-        assert_eq!(matches(w), 0, "negative control {label} matched a row");
-    }
-
-    // The `0x800` block keeps `x9`..`x12` alive across three exceptions. Its two
-    // emulated words must each appear once and match exactly one row, and each
-    // must be followed by the five stores that record the stage (`x9`..`x12`
-    // plus the value the stage produced) — the stores are what turn the block
-    // into a test of the entry/exit path rather than of the arithmetic.
-    for w in [0x9a0a_212d, 0xd53e_f1a9] {
-        assert_eq!(seen(w), 1, "0x800 word {w:#010x} must appear once");
-        let n = matches(w);
-        assert_eq!(n, 1, "0x800 word {w:#010x} matched {n} rows");
-    }
-    // The four constants and the two derived values the runtime compares
-    // against: distinct from each other and from the sum, so a register restored
-    // from the wrong frame slot can never read as a correct observation.
-    let constants = [UD_SAVED_X9, UD_SAVED_X10, UD_SAVED_X11, UD_SAVED_X12];
-    for i in 0..constants.len() {
-        for j in (i + 1)..constants.len() {
-            assert_ne!(constants[i], constants[j], "0x800 constants must differ");
-        }
-        assert_ne!(constants[i], UD_SAVED_SUM, "a constant equals the addpt sum");
-    }
-    assert_eq!(UD_SAVED_SUM, 0x1e00_0000_0000_0019, "the addpt sum");
-    let block = {
-        // The page is zero-filled past the block, and the block itself ends in
-        // `brk #0` (never the zero word), so trailing zeros delimit it.
-        let mut end = words.len();
-        while end > UD_ENTRY_SAVED / 4 && words[end - 1] == 0 {
-            end -= 1;
-        }
-        &words[UD_ENTRY_SAVED / 4..end]
+    // The block layout the page is built with.
+    let cpa_block = 0x000..0x200;
+    let sysreg_block = 0x200..0x300;
+    let fatal_blocks = 0x300..0x800;
+    let reg_block = 0x800..0x1000;
+    let byte_of = |w: u32| -> usize {
+        let i = words.iter().position(|&x| x == w).unwrap_or(0);
+        i * 4
     };
-    let at = |w: u32| -> usize {
-        block
-            .iter()
-            .position(|&x| x == w)
-            .unwrap_or_else(|| panic!("0x800 block lost the word {w:#010x}"))
-    };
-    let stage = |word: u32, base: u16, regs: [u32; 5]| {
-        let start = at(word);
-        for (i, reg) in regs.iter().enumerate() {
+
+    // The words `observation_vector` 1..3 of `arm64_mmu_exceptions.jsonl` name:
+    // the `svc` of the call path and the two emulated words.
+    let obs_words = spec_observation_words();
+    assert_eq!(
+        obs_words.len(),
+        3,
+        "arm64_mmu_exceptions.jsonl must carry three observation vectors"
+    );
+    assert_eq!(
+        obs_words, UD_REG_WORDS,
+        "the three stages of the 0x800 block are not the words observation_vector 1..3 names"
+    );
+
+    // ---- 1. the FEAT_CPA inventory ----
+    let (cpa_inv, cpa_counts) = spec_inventory("arm64_cpa_emulation.jsonl");
+    assert_eq!(
+        cpa_inv.len() as u64,
+        cpa_counts.get("total"),
+        "arm64_cpa_emulation.jsonl: counts.total disagrees with the row count"
+    );
+    assert_eq!(
+        cpa_counts.get("test_vector") + cpa_counts.get("negative_vector"),
+        cpa_counts.get("total"),
+        "arm64_cpa_emulation.jsonl: counts.test_vector + counts.negative_vector != counts.total"
+    );
+    let cpa_test: Vec<u32> = cpa_inv.iter().filter(|r| r.consumed()).map(|r| r.word).collect();
+    let cpa_negative: Vec<u32> = cpa_inv.iter().filter(|r| r.refused()).map(|r| r.word).collect();
+    assert_eq!(cpa_test.len(), 15, "the inventory must list fifteen test words");
+    assert_eq!(cpa_negative.len(), 2, "the inventory must list two negative words");
+    for w in &cpa_test {
+        assert_eq!(seen(*w), 1, "CPA vector {w:#010x} must appear exactly once");
+        let n = matches(*w);
+        assert_eq!(n, 1, "CPA vector {w:#010x} matched {n} rows");
+        // Twelve of the fifteen are in the arithmetic block; the three that name
+        // `0b11111` in a source field are in the register block, which is where
+        // the operand table observes them.
+        let in_arith = cpa_block.contains(&byte_of(*w));
+        let in_reg = reg_block.contains(&byte_of(*w));
+        assert!(
+            in_arith ^ in_reg,
+            "CPA vector {w:#010x} is outside both blocks that execute vectors"
+        );
+        assert_eq!(
+            in_reg,
+            UD_OPERAND_SRC_WORDS.contains(w),
+            "CPA vector {w:#010x} is in the wrong block"
+        );
+    }
+    for w in &cpa_negative {
+        assert_eq!(seen(*w), 1, "negative CPA word {w:#010x} must appear once");
+        let n = matches(*w);
+        assert_eq!(n, 0, "negative CPA word {w:#010x} matched {n} rows");
+        assert!(
+            !cpa_block.contains(&byte_of(*w)) && !sysreg_block.contains(&byte_of(*w)),
+            "the FEAT_CPA block executes the negative word {w:#010x}"
+        );
+    }
+    // The arithmetic block holds exactly the twelve vectors that are not the
+    // `0b11111` source words, and nothing else that a row would claim.
+    let mut cpa_in_block: Vec<u32> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if cpa_block.contains(&(i * 4)) && matches(*w) == 1 {
+            cpa_in_block.push(*w);
+        }
+    }
+    let mut want: Vec<u32> = cpa_test
+        .iter()
+        .copied()
+        .filter(|w| !UD_OPERAND_SRC_WORDS.contains(w))
+        .collect();
+    cpa_in_block.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(
+        cpa_in_block, want,
+        "the FEAT_CPA block and vector_inventory disagree"
+    );
+    assert_eq!(want.len(), 12, "twelve arithmetic vectors in the block");
+
+    // ---- 2. the system-register inventory ----
+    let (und_inv, und_counts) = spec_inventory("arm64_undefined_insn_emulation.jsonl");
+    assert_eq!(
+        und_inv.len() as u64,
+        und_counts.get("inventory_rows_for_executed_words"),
+        "arm64_undefined_insn_emulation.jsonl: counts disagree with the row count"
+    );
+    assert_eq!(
+        und_inv.iter().filter(|r| r.consumed()).count() as u64,
+        und_counts.get("test_vector"),
+        "arm64_undefined_insn_emulation.jsonl: counts.test_vector disagrees with the consumed rows"
+    );
+    assert_eq!(
+        und_inv.iter().filter(|r| r.refused()).count() as u64,
+        und_counts.get("negative_vectors_shown_in_the_inventory"),
+        "arm64_undefined_insn_emulation.jsonl: the refused rows disagree with the counts"
+    );
+    assert_eq!(
+        und_inv.len(),
+        8,
+        "the undefined-instruction inventory lists eight executed words"
+    );
+    let mut und_access = Vec::new();
+    for row in &und_inv {
+        let w = row.word;
+        assert_eq!(
+            seen(w), 1,
+            "undefined-instruction vector {} ({w:#010x}) must appear once",
+            row.vector_id
+        );
+        assert!(
+            sysreg_block.contains(&byte_of(w)),
+            "vector {} ({w:#010x}) is not in the system-register block",
+            row.vector_id
+        );
+        if row.refused() {
+            // The hint-space word the table must not claim.
+            assert_eq!(matches(w), 0, "hint-space word {w:#010x} matched a row");
+        } else {
             assert_eq!(
-                block[start + 1 + i],
-                str_x(*reg, 21, base + (i as u16) * 8),
-                "0x800 stage {word:#010x} does not record register {reg}"
+                matches(w), 1,
+                "sysreg vector {} ({w:#010x}) did not match exactly one row",
+                row.vector_id
             );
+            und_access.push(w);
+        }
+    }
+    assert_eq!(und_access.len(), 7, "seven access words, one hint word");
+    // The three words that name `0b11111` in a source field of a three-source
+    // form: `operand_0b11111_table` rows 5 to 7 put them in the register block.
+    for w in UD_OPERAND_SRC_WORDS {
+        assert_eq!(seen(w), 1, "0b11111 source word {w:#010x} must appear once");
+        assert!(
+            reg_block.contains(&byte_of(w)),
+            "0b11111 source word {w:#010x} is not in the register block"
+        );
+        assert!(!cpa_block.contains(&byte_of(w)));
+    }
+    // The whole-page reverse direction of the inventories: the words that match
+    // a dispatch row are exactly the fifteen FEAT_CPA vectors, the seven
+    // system-register access words and the two emulated words of the register
+    // block (`observation_vector` 2 and 3). Nothing else may be consumed.
+    let mut consumed: Vec<u32> = Vec::new();
+    for w in words.iter() {
+        if matches(*w) == 1 {
+            consumed.push(*w);
+        }
+    }
+    let mut want: Vec<u32> = cpa_test.clone();
+    want.extend(und_access.iter().copied());
+    want.extend([obs_words[1], obs_words[2]]);
+    consumed.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(
+        consumed, want,
+        "the page and the two vector_inventories disagree"
+    );
+
+    let mut sysreg_in_page: Vec<u32> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if sysreg_block.contains(&(i * 4)) && matches(*w) == 1 {
+            sysreg_in_page.push(*w);
+        }
+    }
+    let mut want = und_access.clone();
+    sysreg_in_page.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(
+        sysreg_in_page, want,
+        "the system-register block and vector_inventory disagree"
+    );
+
+    // ---- 3. the words that must stay fatal ----
+    let mut negatives = spec_negative_words(&specs_dir().join("arm64_cpa_emulation.jsonl"));
+    negatives.extend(spec_negative_words(&specs_dir().join(
+        "arm64_undefined_insn_emulation.jsonl",
+    )));
+    for w in &negatives {
+        assert_eq!(seen(*w), 1, "negative vector {w:#010x} must appear once");
+        assert_eq!(matches(*w), 0, "negative vector {w:#010x} matched a row");
+    }
+    // The fatal-control blocks hold their word after `adr`, `movz` and `str`.
+    assert_eq!(negatives.len(), 5, "three CPA and two undefined negatives");
+    for (base, w) in [
+        (UD_ENTRY_BIT21, 0x9a20_2000u32),
+        (UD_ENTRY_SUBOP, 0x9a00_6000),
+        (UD_ENTRY_ISAR3, 0xd538_0660),
+        (UD_ENTRY_TCHANGE, 0xd590_0040),
+    ] {
+        assert_eq!(words[(base + 0x0c) / 4], w, "fatal control at {base:#x}");
+        assert!(fatal_blocks.contains(&(base + 0x0c)));
+        assert!(negatives.contains(&w));
+    }
+
+    // ---- 4. the register-observation block ----
+    // The observation set of one stage: the index range of its 32 stores, and
+    // the word that sits between the two sets.
+    let set_range = |base: u16| -> Option<(usize, usize)> {
+        let mut first = None;
+        let mut last = None;
+        for (i, w) in words.iter().enumerate() {
+            if let Some((_, off)) = str_x21(*w) {
+                if off >= base as u64 && off < base as u64 + 0x100 {
+                    first.get_or_insert(i);
+                    last = Some(i);
+                }
+            }
+        }
+        match (first, last) {
+            (Some(f), Some(l)) => Some((f, l)),
+            _ => None,
         }
     };
-    // `addpt x13, x9, x10`: Rm = 10, Rn = 9, Rd = 13, imm3 = 0.
-    assert_eq!(0x9a0a_212d & 0xffe0_e000, CPA_RULES[0].1, "the ADDPT word");
-    stage(0x9a0a_212d, UD_SAVED_ADDPT, [9, 10, 11, 12, 13]);
-    // `mrs x9, S3_6_C15_C1_5`: a read whose destination is x9 itself.
-    stage(0xd53e_f1a9, UD_SAVED_SYSREG, [9, 10, 11, 12, 0]);
-    // Stage (d): each of the three `MADDPT` words puts `0b11111` in exactly one
-    // source position (Rn, Rm, Ra), and each must be followed by the store of
-    // `x13` that records its result.
+    for (i, w) in UD_REG_WORDS.iter().enumerate() {
+        let (_b0, b1) = set_range(UD_REG_BEFORE[i])
+            .unwrap_or_else(|| panic!("0x800 stage {i} stores nothing before its word"));
+        let (a0, _a1) = set_range(UD_REG_AFTER[i])
+            .unwrap_or_else(|| panic!("0x800 stage {i} stores nothing after its word"));
+        // 32 stores per set — x0..x28, fp, lr and sp (the `movz`/`movk` that put
+        // x9's own value back sit between two of them, so the words are counted
+        // instead of the index span).
+        let count = |base: u16| -> usize {
+            words
+                .iter()
+                .filter_map(|w| str_x21(*w))
+                .filter(|(_, off)| *off >= base as u64 && *off < base as u64 + 0x100)
+                .count()
+        };
+        assert_eq!(count(UD_REG_BEFORE[i]), 32, "stage {i} before-set is not 32 stores");
+        assert_eq!(count(UD_REG_AFTER[i]), 32, "stage {i} after-set is not 32 stores");
+        // Exactly one word separates them: the stage's instruction.
+        assert_eq!(
+            a0,
+            b1 + 2,
+            "stage {i}: before ends at {b1}, after starts at {a0}"
+        );
+        // The stage word follows the last store of the before-set; the after-set
+        // then opens with the x9 slot, whose value the carrier would otherwise
+        // overwrite.
+        assert_eq!(words[b1 + 1], *w, "stage {i} word after the before-set");
+        assert_eq!(
+            words[b1 + 2],
+            str_x(9, 21, UD_REG_AFTER[i] + 9 * 8),
+            "stage {i} after-set does not start with the x9 slot"
+        );
+        if i == 0 {
+            // `svc #0x80` is on the page many times, so presence is not counted;
+            // that the word sits between the two sets is checked above.
+            assert!(reg_block.contains(&(b1 * 4)));
+        } else {
+            assert_eq!(seen(*w), 1, "0x800 stage {i} word {w:#010x} must appear once");
+            assert!(
+                reg_block.contains(&byte_of(*w)),
+                "0x800 stage {i} word {w:#010x} is outside the register block"
+            );
+            // The two emulated words match exactly one row; `svc #0x80` matches
+            // none.
+            assert_eq!(matches(*w), 1, "0x800 stage {i} word {w:#010x} matched no row");
+        }
+    }
+    // The formula the vectors give for the "before" set: 31 registers plus sp.
+    for slot in 0..32 {
+        let v = ud_reg_before_value(slot);
+        assert_ne!(v, 0, "slot {slot} must carry a distinguishable value");
+    }
+    assert_eq!(ud_reg_before_value(29), UD_SAVED_BASE | 29);
+    assert_eq!(ud_reg_before_value(30), UD_SAVED_BASE | 30);
+
+    // ---- 5. the operands the three `0b11111` source words name ----
     let maddpt_words = [0x9b6a_2fedu32, 0x9b7f_2d4du32, 0x9b6b_7d4du32];
     for (i, (word, shift)) in maddpt_words.iter().zip([5u32, 16, 10]).enumerate() {
         assert_eq!(seen(*word), 1, "0x800 word {word:#010x} must appear once");
         let n = matches(*word);
         assert_eq!(n, 1, "0x800 word {word:#010x} matched {n} rows");
         assert_eq!((word >> shift) & 0x1f, 31, "{word:#010x} must name 0b11111");
-        let store = at(*word) + 1;
+        let store = words
+            .iter()
+            .position(|&x| x == *word)
+            .expect("the word is on the page")
+            + 1;
         assert_eq!(
-            block[store],
+            words[store],
             str_x(13, 21, UD_SAVED_MADDPT + (i as u16) * 8),
             "the store after {word:#010x}"
         );
     }
-    // The results the run side expects: `X11 + XZR * X10`, `X11 + X10 * XZR`
-    // and `XZR + X10 * X11` with the 3 and 5 the block loads into x10/x11.
     assert_eq!(UD_SAVED_MADDPT_VALUES, [5, 5, 15]);
 
-    // The block must still end in `exit(0)`: `movz x0, #0`, `movz x16, #1`,
-    // `svc #0x80`, `brk #0`.
-    let tail = &block[block.len() - 4..];
+    // ---- 6. the block ends in exit(0) and a failing branch into exit(1) ----
+    let mut end = words.len();
+    while end > 0 && words[end - 1] == 0 {
+        end -= 1;
+    }
+    let tail = &words[end - 4..end];
     assert_eq!(
         tail,
-        [movz_x(0, 0), movz_x(16, 1), svc(0x80), brk(0)],
-        "the 0x800 block does not end in exit(0)"
+        [movz_x(0, 1), movz_x(16, 1), svc(0x80), brk(0)],
+        "the page does not end in exit(1)"
     );
 
-    // Pairwise disjointness of every row: a word can match both only if they
-    // agree on every bit their masks share, so a differing shared bit is exactly
-    // what keeps two rows apart.
+    // ---- 7. pairwise disjointness of every row ----
     for i in 0..rows.len() {
         for j in (i + 1)..rows.len() {
             let (mi, vi) = rows[i];
@@ -2057,6 +3816,505 @@ fn verify_undefined_test(page: &[u8]) {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The ordered dispatch table and the two structured inventories
+// ---------------------------------------------------------------------------
+//
+// `arm64_undefined_insn_emulation.jsonl` states the table the `EC` 0 handler runs
+// (`dispatch_table`), the rule that the mask and the value of every row are
+// copies of one definition (`mask_value_definition`), and — together with
+// `arm64_cpa_emulation.jsonl` — a `vector_inventory` whose rows carry a
+// `form_structured` field next to the prose one. `mechanical_check` of both
+// inventories says how a check must compare them: `(word AND mask) = value` for
+// a consumed row, no match at all for a refused row, and `form_structured` only.
+// Everything below reads numbers and fixed keywords; no check here looks at a
+// sentence.
+
+/// One row of `arm64_undefined_insn_emulation.jsonl`'s `dispatch_table`.
+struct DispatchRow {
+    order: u32,
+    /// The row's `class`, as the record spells it.
+    class_name: String,
+    /// `row_fields.form`: `two_source` or `three_source` on the rows of the
+    /// checked pointer arithmetic group, absent elsewhere.
+    form: Option<String>,
+    /// `row_fields.match`: every `(mask, value)` pair of the row.
+    pairs: Vec<(u32, u32)>,
+    /// `mask_value_source`: the record the pairs are copies of.
+    source: String,
+}
+
+impl DispatchRow {
+    fn name(&self) -> &'static str {
+        match self.form.as_deref() {
+            Some("two_source") => "two_source",
+            Some("three_source") => "three_source",
+            _ => "single-form",
+        }
+    }
+}
+
+/// The rows of `dispatch_table`, in `order`.
+fn spec_dispatch_table() -> Vec<DispatchRow> {
+    let all = spec_records("arm64_undefined_insn_emulation.jsonl");
+    let table = all
+        .iter()
+        .find(|r| record_kind(r) == "dispatch_table")
+        .expect("dispatch_table");
+    let mut rows = Vec::new();
+    for row in table.get("rows").and_then(Json::as_arr).expect("rows") {
+        let order = row.get("order").and_then(Json::as_u64).expect("order") as u32;
+        let class_name = row
+            .get("class")
+            .and_then(Json::as_str)
+            .expect("class")
+            .to_string();
+        let form = row.get("form").and_then(Json::as_str).map(str::to_string);
+        let source = row
+            .get("mask_value_source")
+            .and_then(Json::as_str)
+            .expect("mask_value_source: every row must name its definition record")
+            .to_string();
+        assert!(
+            !source.is_empty(),
+            "dispatch row {order} carries a mask without naming its record"
+        );
+        let mut pairs = Vec::new();
+        for m in row.get("match").and_then(Json::as_arr).expect("match") {
+            let mask = m.get("mask").and_then(Json::as_hex).expect("mask");
+            let value = m.get("value").and_then(Json::as_hex).expect("value");
+            pairs.push((mask, value));
+        }
+        assert!(!pairs.is_empty(), "dispatch row {order} matches nothing");
+        rows.push(DispatchRow {
+            order,
+            class_name,
+            form,
+            pairs,
+            source,
+        });
+    }
+    rows.sort_by_key(|r| r.order);
+    assert_eq!(
+        rows.iter().map(|r| r.order).collect::<Vec<_>>(),
+        (1..=rows.len() as u32).collect::<Vec<_>>(),
+        "dispatch_table: the order values are not 1..n"
+    );
+    rows
+}
+
+/// The `(name, mask, value)` definitions of one family, out of the record that
+/// `mask_value_source` names.
+fn spec_definitions(family: &str) -> Vec<(String, u32, u32)> {
+    let mut out = Vec::new();
+    match family {
+        "checked pointer arithmetic" => {
+            for r in spec_records("arm64_cpa_emulation.jsonl") {
+                if record_kind(&r) != "insn_encoding" {
+                    continue;
+                }
+                out.push((
+                    r.get("mnemonic").and_then(Json::as_str).expect("mnemonic").to_string(),
+                    r.get("mask").and_then(Json::as_hex).expect("mask"),
+                    r.get("value").and_then(Json::as_hex).expect("value"),
+                ));
+            }
+        }
+        "link register authentication" => {
+            for r in spec_records("arm64_pauth_lr_emulation.jsonl") {
+                if record_kind(&r) != "insn_encoding" {
+                    continue;
+                }
+                out.push((
+                    r.get("mnemonic").and_then(Json::as_str).expect("mnemonic").to_string(),
+                    r.get("mask").and_then(Json::as_hex).expect("mask"),
+                    r.get("value").and_then(Json::as_hex).expect("value"),
+                ));
+            }
+        }
+        "system register access" => {
+            for r in spec_records("arm64_undefined_insn_emulation.jsonl") {
+                if record_kind(&r) != "sysreg_access" {
+                    continue;
+                }
+                let name = r
+                    .get("register")
+                    .and_then(Json::as_str)
+                    .expect("register")
+                    .to_string();
+                for form in ["read", "write"] {
+                    let d = r.get(form).expect("read/write form");
+                    out.push((
+                        format!("{name} ({form})"),
+                        d.get("mask").and_then(Json::as_hex).expect("mask"),
+                        d.get("value").and_then(Json::as_hex).expect("value"),
+                    ));
+                }
+            }
+        }
+        other => panic!("dispatch_table: unknown family {other:?}"),
+    }
+    assert!(!out.is_empty(), "family {family} has no definition record");
+    out
+}
+
+/// Build-time comparison of the dispatch table, its definition records and the
+/// two structured inventories.
+///
+/// Five things are compared, and each of them is a statement the specification
+/// makes about itself:
+///
+/// 1. `mask_value_definition`: the pair of every row equals the pair of the
+///    definition record the row names, so the table holds copies and not a
+///    second opinion. The rows of the three-source forms are compared the same
+///    way, which is what fixes their definition to one place
+///    (`arm64_cpa_emulation.jsonl`, `insn_encoding` MADDPT and MSUBPT).
+/// 2. the copy this build verifies the page against ([`dispatch_rows`]) is the
+///    specification's table, row for row.
+/// 3. `mechanical_check` of both inventories: `(word AND mask) = value` for a
+///    consumed row and no match at all for a refused one.
+/// 4. the operand fields are derived from the word arithmetically
+///    (`rd = word AND 0b11111`, …) and compared with the numbers the row
+///    carries, and the `operand_effect` keyword of each field is the one the
+///    operand rule of the value assigns to it.
+/// 5. the masks of the rows are pairwise disjoint, which is what makes "first
+///    match" equal to "exactly one match".
+fn verify_structured_dispatch() {
+    let table = spec_dispatch_table();
+    assert_eq!(table.len(), 7, "dispatch_table: expected seven rows");
+
+    // ---- 1. every row is a copy of its definition record ----
+    let mut seen_pairs: Vec<(u32, u32)> = Vec::new();
+    for row in &table {
+        // `mask_value_definition.who_owns_what`: each family is owned by one
+        // record, and the row must name it.
+        let (family, owner, defs) = if row.class_name.contains("checked pointer arithmetic") {
+            (
+                "checked pointer arithmetic",
+                "arm64_cpa_emulation.jsonl",
+                spec_definitions("checked pointer arithmetic"),
+            )
+        } else if row.class_name.contains("link register authentication") {
+            (
+                "link register authentication",
+                "arm64_pauth_lr_emulation.jsonl",
+                spec_definitions("link register authentication"),
+            )
+        } else if row.class_name.contains("system register") {
+            // "this file, sysreg_access records".
+            ("system register access", "sysreg_access", spec_definitions("system register access"))
+        } else {
+            panic!("dispatch_table row {}: unknown class {:?}", row.order, row.class_name)
+        };
+        assert!(
+            row.source.contains(owner),
+            "row {} (order {}) names {:?}, which is not the {family} record ({owner})",
+            row.name(),
+            row.order,
+            row.source
+        );
+        for &(mask, value) in &row.pairs {
+            let found = defs
+                .iter()
+                .any(|(_, m, v)| *m == mask && *v == value);
+            assert!(
+                found,
+                "dispatch_table row {} (order {}) holds {mask:#010x}/{value:#010x}, \
+                 which no {family} definition record carries",
+                row.name(),
+                row.order
+            );
+        }
+        // A row of the checked pointer arithmetic group holds one pair, and the
+        // form it states is the operand shape of exactly that mnemonic.
+        if family == "checked pointer arithmetic" {
+            assert_eq!(row.pairs.len(), 1, "row {} must hold one pair", row.order);
+            let (_, value) = row.pairs[0];
+            let mnemonic = defs
+                .iter()
+                .find(|(_, _, v)| *v == value)
+                .map(|(n, _, _)| n.clone())
+                .expect("the mnemonic of a pointer arithmetic row");
+            let want_sources = if mnemonic.starts_with('M') { 3 } else { 2 };
+            let form = row.form.clone().unwrap_or_else(|| {
+                panic!("row {mnemonic} must state its operand form")
+            });
+            assert_eq!(
+                form,
+                if want_sources == 3 { "three_source" } else { "two_source" },
+                "row {mnemonic}: form {form:?} disagrees with the source count"
+            );
+        }
+        seen_pairs.extend(row.pairs.iter().copied());
+    }
+
+    // ---- 2. the copy the page is verified against is the specification's ----
+    let mut spec_pairs = seen_pairs.clone();
+    let mut build_pairs = dispatch_rows();
+    spec_pairs.sort_unstable();
+    build_pairs.sort_unstable();
+    assert_eq!(
+        build_pairs, spec_pairs,
+        "the dispatch rows of this build are not the rows of dispatch_table"
+    );
+
+    // ---- 5. pairwise disjointness of every pair ----
+    for i in 0..seen_pairs.len() {
+        for j in (i + 1)..seen_pairs.len() {
+            let (mi, vi) = seen_pairs[i];
+            let (mj, vj) = seen_pairs[j];
+            assert_ne!(
+                mi & mj & (vi ^ vj),
+                0,
+                "{vi:#010x} and {vj:#010x} overlap: a word could match two rows"
+            );
+        }
+    }
+
+    // ---- 3 and 4. the two inventories, read through `form_structured` ----
+    let (cpa_rows, _) = spec_inventory("arm64_cpa_emulation.jsonl");
+    for row in &cpa_rows {
+        // A refused row of this file: the family is still `FEAT_CPA`, but the
+        // word selects no row and keeps the fatal behaviour.
+        if row.refused() {
+            assert!(row.dispatch_row.is_none(), "vector {}: a refused row names no dispatch row", row.vector_id);
+            assert_eq!(row.dispatch_outcome, "fatal", "vector {}", row.vector_id);
+            assert!(
+                row.fields.is_none() && row.operand_effect.is_none() && row.mnemonic.is_none(),
+                "vector {}: a refused row describes no operand",
+                row.vector_id
+            );
+            for &(mask, value) in &seen_pairs {
+                assert_ne!(
+                    row.word & mask,
+                    value,
+                    "refused vector {} ({:#010x}) matches {value:#010x}",
+                    row.vector_id,
+                    row.word
+                );
+            }
+            continue;
+        }
+        let pair = row
+            .dispatch_row
+            .unwrap_or_else(|| panic!("vector {}: a consumed row needs a dispatch_row", row.vector_id));
+        assert_eq!(row.dispatch_outcome, "emulate", "vector {}", row.vector_id);
+        assert_eq!(
+            row.word & pair.0,
+            pair.1,
+            "vector {} ({:#010x}): (word AND mask) != value",
+            row.vector_id,
+            row.word
+        );
+        assert!(
+            seen_pairs.contains(&pair),
+            "vector {} selects {:#010x}/{:#010x}, which is not a dispatch_table row",
+            row.vector_id,
+            pair.0,
+            pair.1
+        );
+
+        // The operand fields, derived from the word.
+        let word = row.word;
+        let fields = row.fields.as_ref().expect("checked pointer arithmetic fields");
+        let derived = |name: &str| -> Option<u32> {
+            match name {
+                "rd" => Some(word & 0x1f),
+                "rn" => Some((word >> 5) & 0x1f),
+                "rm" => Some((word >> 16) & 0x1f),
+                "ra" => Some((word >> 10) & 0x1f),
+                "imm3" => Some((word >> 10) & 0x7),
+                _ => None,
+            }
+        };
+        let source_count = row.source_count.expect("source_count");
+        let effects = row.operand_effect.as_ref().expect("operand_effect");
+        for (name, value) in fields {
+            let want = derived(name)
+                .unwrap_or_else(|| panic!("vector {}: unknown operand field {name}", row.vector_id));
+            assert_eq!(
+                *value, want,
+                "vector {} ({word:#010x}): {name} is {value}, the word says {want}",
+                row.vector_id
+            );
+            // `imm3` is a shift amount, not a register field, so the schema
+            // gives it no `operand_effect`; every register field has one.
+            if name == "imm3" {
+                assert!(!effects.iter().any(|(f, _)| f == "imm3"));
+                continue;
+            }
+            // The reading the operand rule assigns to that value, per form.
+            let effect = effects
+                .iter()
+                .find(|(f, _)| f == name)
+                .map(|(_, e)| e.as_str())
+                .unwrap_or_else(|| panic!("vector {} has no effect for {name}", row.vector_id));
+            let want_effect = match (source_count, name.as_str(), *value) {
+                (2, "rd" | "rn", 31) => "stack_pointer",
+                (2, _, 31) => "zero_register",
+                (3, "rd", 31) => "discard",
+                (3, _, 31) => "zero_register",
+                _ => "general_register",
+            };
+            assert_eq!(
+                effect, want_effect,
+                "vector {} ({word:#010x}): {name} = {value} must read as {want_effect}, \
+                 the row says {effect}",
+                row.vector_id
+            );
+        }
+        // The three-source forms free five fields and no `imm3`.
+        if source_count == 3 {
+            assert!(fields.iter().any(|(n, _)| n == "ra"));
+            assert!(!fields.iter().any(|(n, _)| n == "imm3"));
+        } else {
+            assert!(!fields.iter().any(|(n, _)| n == "ra"));
+            assert!(fields.iter().any(|(n, _)| n == "imm3"));
+        }
+        // The mnemonic the row states is the definition the pair belongs to.
+        let mnemonic = row.mnemonic.as_ref().expect("mnemonic");
+        let value = pair.1;
+        let want = spec_definitions("checked pointer arithmetic")
+            .into_iter()
+            .find(|(_, _, v)| *v == value)
+            .map(|(n, _, _)| n)
+            .expect("the mnemonic of the pair");
+        assert_eq!(
+            *mnemonic, want,
+            "vector {}: the pair {value:#010x} is {want}, the row says {mnemonic}",
+            row.vector_id
+        );
+    }
+
+    let (und_rows, _) = spec_inventory("arm64_undefined_insn_emulation.jsonl");
+    for row in &und_rows {
+        if row.refused() {
+            assert!(
+                row.dispatch_row.is_none(),
+                "vector {}: a refused row can name no dispatch row",
+                row.vector_id
+            );
+            assert_eq!(
+                row.dispatch_outcome, "fatal",
+                "vector {}: a refused word keeps the fatal path",
+                row.vector_id
+            );
+            for &(mask, value) in &seen_pairs {
+                assert_ne!(
+                    row.word & mask,
+                    value,
+                    "refused vector {} ({:#010x}) matches {value:#010x}",
+                    row.vector_id,
+                    row.word
+                );
+            }
+            continue;
+        }
+        let pair = row
+            .dispatch_row
+            .unwrap_or_else(|| panic!("vector {}: a consumed row needs a dispatch_row", row.vector_id));
+        assert_eq!(row.dispatch_outcome, "emulate_and_resume", "vector {}", row.vector_id);
+        assert_eq!(
+            row.word & pair.0,
+            pair.1,
+            "vector {} ({:#010x}): (word AND mask) != value",
+            row.vector_id,
+            row.word
+        );
+        assert!(
+            seen_pairs.contains(&pair),
+            "vector {} selects {:#010x}/{:#010x}, which is not a dispatch_table row",
+            row.vector_id,
+            pair.0,
+            pair.1
+        );
+        // `field.how_to_read`: `word AND 0b11111` in both forms.
+        let (value, role, effect) = row
+            .field
+            .as_ref()
+            .expect("the field of a system register row");
+        let value = *value;
+        assert_eq!(
+            value,
+            row.word & 0x1f,
+            "vector {} ({:#010x}): the field is {value}, the word says {}",
+            row.vector_id,
+            row.word,
+            row.word & 0x1f
+        );
+        let write = row
+            .family
+            .as_deref()
+            .expect("a consumed row states its family")
+            == "system_register_write";
+        assert_eq!(role, if write { "source" } else { "destination" });
+        let want_effect = if write {
+            "ignored"
+        } else {
+            match value {
+                31 => "discard",
+                29 => "saved_frame_pointer",
+                30 => "saved_link_register",
+                _ => "general_register",
+            }
+        };
+        assert_eq!(
+            effect.as_str(), want_effect,
+            "vector {}: field {value} must read as {want_effect}",
+            row.vector_id
+        );
+        // The register the row names is a `sysreg_access` record.
+        let register = row.register.as_ref().expect("register");
+        assert!(
+            spec_definitions("system register access")
+                .iter()
+                .any(|(n, _, _)| n.starts_with(register.as_str())),
+            "vector {}: {register} is not a sysreg_access record",
+            row.vector_id
+        );
+    }
+
+    // The three `0b11111` source words the page executes are exactly the
+    // three-source rows whose `Rn`, `Rm` or `Ra` field is `0b11111`.
+    let mut want_src: Vec<u32> = cpa_rows
+        .iter()
+        .filter(|r| r.source_count == Some(3))
+        .filter(|r| {
+            r.fields.as_ref().is_some_and(|f| {
+                f.iter()
+                    .any(|(n, v)| matches!(n.as_str(), "rn" | "rm" | "ra") && *v == 31)
+            })
+        })
+        .map(|r| r.word)
+        .collect();
+    want_src.sort_unstable();
+    let mut have_src = UD_OPERAND_SRC_WORDS.to_vec();
+    have_src.sort_unstable();
+    assert_eq!(
+        have_src, want_src,
+        "the source-field words of the page are not the inventory's"
+    );
+
+    // The `Rd = 0b11111` words of the three-source forms are the ones the page
+    // observes as discards.
+    let mut want_discard: Vec<u32> = cpa_rows
+        .iter()
+        .filter(|r| r.source_count == Some(3))
+        .filter(|r| r.fields.as_ref().is_some_and(|f| f.iter().any(|(n, v)| n == "rd" && *v == 31)))
+        .map(|r| r.word)
+        .collect();
+    want_discard.sort_unstable();
+    assert_eq!(
+        want_discard,
+        {
+            let mut v = vec![0x9b62_0c3fu32, 0x9b62_8c3f];
+            v.sort_unstable();
+            v
+        },
+        "the discard words of the three-source forms are not the inventory's"
+    );
 }
 
 /// `__LINKEDIT` chained-fixups blob with `seg_count` segments and no chains.
@@ -2474,6 +4732,20 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:test_prog={}", path.display());
 
+    // Every file this script reads is one of the `*.jsonl` records under
+    // `specs/`. They are all declared, not only the two that also carry generated
+    // constants: a check that only runs when an unrelated file changes would hide
+    // a spec edit, which is exactly the regression the checks exist to catch.
+    let specs = specs_dir();
+    if let Ok(entries) = fs::read_dir(&specs) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+    }
+
     // ---- Milestone 2B: AArch64 ELF64 relocatable modules ----
     for (file, image) in [
         ("kmod_demo.ko", demo_module()),
@@ -2487,6 +4759,15 @@ fn main() {
 
     // ---- Milestone 3B: commpage constants straight from the specification ----
     let commpage = generate_commpage_spec(&out_dir);
+
+    // ---- svc routing: the trap table's two index sets and its vectors ----
+    let traps = generate_mach_trap_spec(&out_dir);
+    println!(
+        "cargo:mach_trap_spec={} populated, {} unpopulated, {} vector(s)",
+        traps.populated.len(),
+        traps.unpopulated.len(),
+        traps.vectors.len()
+    );
 
     // ---- Milestone 3A: universal containers (main executable + dylinker) ----
     let main_thin = build_main_executable();
@@ -2543,6 +4824,16 @@ fn main() {
     let path = out_dir.join("pauth_lr_test.bin");
     fs::write(&path, &pauth_lr).expect("write pauth_lr_test.bin");
     println!("cargo:pauth_lr_test={}", path.display());
+
+    // ---- svc routing: the page the x16 decision rules run ----
+    let svc_page = svc_test_program();
+    verify_svc_test(&svc_page);
+    let path = out_dir.join("svc_test.bin");
+    fs::write(&path, &svc_page).expect("write svc_test.bin");
+    println!("cargo:svc_test={}", path.display());
+
+    // ---- the dispatch table and the two structured inventories ----
+    verify_structured_dispatch();
 
     // ---- EC 0 dispatch: the page the FEAT_CPA / sysreg rules run ----
     let undefined = undefined_test_program();

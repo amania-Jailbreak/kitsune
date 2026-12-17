@@ -46,6 +46,7 @@ pub mod payload;
 pub mod payload_run;
 pub mod stack;
 pub mod stubs;
+pub mod svc_run;
 pub mod undefined_run;
 
 use crate::abi::constants::*;

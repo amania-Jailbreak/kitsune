@@ -14,6 +14,7 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
+use super::commpage::{self, Window};
 use super::desc::{Attributes, Ap, MemAttr, PAGE_SIZE, SH_INNER_SHAREABLE};
 use super::paging::{
     alloc_pages, free_pages, map_user_page_at, translate, update_user_page_attrs,
@@ -38,6 +39,71 @@ pub mod kern_return {
     pub const INVALID_ARGUMENT: u32 = 4;
     pub const FAILURE: u32 = 5;
     pub const RESOURCE_SHORTAGE: u32 = 6;
+}
+
+/// Why one virtual-memory operation failed.
+///
+/// The two interfaces that call into this module report a failure in their own
+/// convention, so the reason is carried instead of a bare errno: `errno` is what
+/// the BSD layer returns (`11_errno_convention.jsonl`) and
+/// [`VmError::kern_return`] is what the Mach layer returns
+/// (`mach_ipc_vm.jsonl/kern_return_t`). A refusal of a request that names the
+/// reserved commpage window keeps its own class, because the specification fixes
+/// a different status for each class of request
+/// (`commpage_ro_rules/second_page_contract.fixed_address_request_rule`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VmError {
+    /// The errno value the BSD layer reports.
+    pub errno: i32,
+    /// `Some` when the request was refused because it names the reserved window.
+    pub refusal: Option<commpage::Refusal>,
+}
+
+impl VmError {
+    /// A failure that is not a refusal of the window rule.
+    #[inline]
+    pub const fn new(errno: i32) -> Self {
+        Self {
+            errno,
+            refusal: None,
+        }
+    }
+
+    /// A refused request, with the status its class carries.
+    #[inline]
+    pub const fn refused(r: commpage::Refusal) -> Self {
+        Self {
+            errno: r.errno(),
+            refusal: Some(r),
+        }
+    }
+
+    /// The `kern_return_t` value of this failure.
+    ///
+    /// A refusal reports the value the specification fixes for its class;
+    /// every other failure is converted from its errno.
+    #[inline]
+    pub fn kern_return(self) -> u32 {
+        match self.refusal {
+            Some(r) => r.kern_return(),
+            None => errno_to_kern_return(self.errno),
+        }
+    }
+}
+
+impl core::fmt::Display for VmError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.refusal {
+            Some(r) => write!(
+                f,
+                "{} ({} refused inside the reserved commpage window, status {})",
+                self.errno,
+                r.name(),
+                r.kern_return()
+            ),
+            None => write!(f, "{}", self.errno),
+        }
+    }
 }
 
 #[inline]
@@ -83,26 +149,46 @@ pub unsafe fn map_anon(
     fixed: bool,
     kind: VmaKind,
     tag: &str,
-) -> Result<u64, i32> {
+) -> Result<u64, VmError> {
     if len == 0 {
-        return Err(crate::abi::errno::EINVAL);
+        return Err(VmError::new(crate::abi::errno::EINVAL));
     }
     if prot & !PROT_ALL != 0 {
-        return Err(crate::abi::errno::EINVAL);
+        return Err(VmError::new(crate::abi::errno::EINVAL));
     }
     let len = ceil_page(len);
     let pages = (len / PAGE_SIZE as u64) as usize;
     if pages == 0 {
-        return Err(crate::abi::errno::EINVAL);
+        return Err(VmError::new(crate::abi::errno::EINVAL));
     }
 
     // ---- pick the base address ----
     let base = if fixed {
         if hint == 0 || hint % PAGE_SIZE as u64 != 0 {
-            return Err(crate::abi::errno::EINVAL);
+            return Err(VmError::new(crate::abi::errno::EINVAL));
         }
         if hint < USER_BASE || hint + len > USER_END {
-            return Err(crate::abi::errno::ENOMEM);
+            return Err(VmError::new(crate::abi::errno::ENOMEM));
+        }
+        // A request that names the reserved window is refused at the point of
+        // the request, before any mapping work
+        // (`commpage_ro_rules/second_page_contract.fixed_address_request_rule`,
+        // class 3: status `NO_SPACE`, error 12). Replacing the mapping at the
+        // same address is one of the covered requests, so this test comes
+        // before the `MAP_FIXED` replacement below.
+        if let Window::Refused(r) = commpage::fixed_map(hint, hint + len) {
+            return Err(VmError::refused(r));
+        }
+        // The outer reserved region around the window is the kernel's own; a
+        // fixed request that lands on one of its recorded ranges is refused
+        // with the argument error, which is outside the window rule.
+        let reserved = vma::iter().any(|v| {
+            matches!(v.kind, VmaKind::Comm | VmaKind::Guard)
+                && hint < v.end
+                && v.start < hint + len
+        });
+        if reserved {
+            return Err(VmError::new(crate::abi::errno::EINVAL));
         }
         // MAP_FIXED replaces whatever was there.
         if !vma::is_free(hint, hint + len) {
@@ -119,22 +205,29 @@ pub unsafe fn map_anon(
         } else {
             match vma::find_free(vma::USER_ANON_BASE, len) {
                 Some(a) => a,
-                None => return Err(crate::abi::errno::ENOMEM),
+                None => return Err(VmError::new(crate::abi::errno::ENOMEM)),
             }
         }
     } else {
         match vma::find_free(vma::USER_ANON_BASE, len) {
             Some(a) => a,
-            None => return Err(crate::abi::errno::ENOMEM),
+            None => return Err(VmError::new(crate::abi::errno::ENOMEM)),
         }
     };
+
+    // `guard_region.automatic_allocation`: an allocation that lets the system
+    // choose the address must never return one inside the window, whether the
+    // caller asked for a fixed address or not.
+    if commpage::names_window(base, base + len) {
+        return Err(VmError::new(crate::abi::errno::ENOMEM));
+    }
 
     // ---- reserve frames and install descriptors ----
     // The allocator returns one physically contiguous run, so a single
     // `alloc_pages`/`free_pages` pair covers the whole mapping.
     let first = match alloc_pages(pages) {
         Some(pa) => pa,
-        None => return Err(crate::abi::errno::ENOMEM),
+        None => return Err(VmError::new(crate::abi::errno::ENOMEM)),
     };
     let attrs = attrs_from_prot(prot);
     for i in 0..pages {
@@ -146,7 +239,7 @@ pub unsafe fn map_anon(
                 unmap_user_page_and_free(base + (j * PAGE_SIZE) as u64);
             }
             free_pages(first, pages);
-            return Err(crate::abi::errno::ENOMEM);
+            return Err(VmError::new(crate::abi::errno::ENOMEM));
         }
     }
 
@@ -155,23 +248,31 @@ pub unsafe fn map_anon(
             unmap_user_page_and_free(base + (i * PAGE_SIZE) as u64);
         }
         free_pages(first, pages);
-        return Err(crate::abi::errno::ENOMEM);
+        return Err(VmError::new(crate::abi::errno::ENOMEM));
     }
     Ok(base)
 }
 
 /// Unmap `[addr, addr+len)`: drop descriptors, release frames, trim the VMAs.
-pub unsafe fn unmap(addr: u64, len: u64) -> Result<(), i32> {
+pub unsafe fn unmap(addr: u64, len: u64) -> Result<(), VmError> {
     if len == 0 {
-        return Err(crate::abi::errno::EINVAL);
+        return Err(VmError::new(crate::abi::errno::EINVAL));
     }
     if addr % PAGE_SIZE as u64 != 0 {
-        return Err(crate::abi::errno::EINVAL);
+        return Err(VmError::new(crate::abi::errno::EINVAL));
     }
     if addr < USER_BASE || addr >= USER_END {
-        return Err(crate::abi::errno::EINVAL);
+        return Err(VmError::new(crate::abi::errno::EINVAL));
     }
     let end = core::cmp::min(ceil_page(addr + len), USER_END);
+    // A release that contains any byte of the window is refused in full, before
+    // a single descriptor is dropped: accepting it would remove a published page
+    // and the read at its fixed address would fault afterwards
+    // (`fixed_address_request_rule.insufficient`). Status `INVALID_ADDRESS` /
+    // error 22.
+    if let Window::Refused(r) = commpage::release(addr, end) {
+        return Err(VmError::refused(r));
+    }
     let mut released = 0usize;
     let mut va = addr;
     while va < end {
@@ -184,7 +285,7 @@ pub unsafe fn unmap(addr: u64, len: u64) -> Result<(), i32> {
     // the request covers them entirely.
     vma::remove_range(addr, end);
     if released == 0 {
-        return Err(crate::abi::errno::EINVAL);
+        return Err(VmError::new(crate::abi::errno::EINVAL));
     }
     Ok(())
 }
@@ -194,20 +295,32 @@ pub unsafe fn unmap(addr: u64, len: u64) -> Result<(), i32> {
 /// Every page in the range must already be mapped and the new protection must
 /// stay within the region's `max_prot`, mirroring `mach_vm_protect`'s rule that
 /// a request "cannot exceed max_prot".
-pub unsafe fn protect(addr: u64, len: u64, prot: i32) -> Result<(), i32> {
+pub unsafe fn protect(addr: u64, len: u64, prot: i32) -> Result<(), VmError> {
     if len == 0 {
-        return Err(crate::abi::errno::EINVAL);
+        return Err(VmError::new(crate::abi::errno::EINVAL));
     }
     if addr % PAGE_SIZE as u64 != 0 {
-        return Err(crate::abi::errno::EINVAL);
+        return Err(VmError::new(crate::abi::errno::EINVAL));
     }
     if prot & !PROT_ALL != 0 {
-        return Err(crate::abi::errno::EINVAL);
+        return Err(VmError::new(crate::abi::errno::EINVAL));
     }
     if addr < USER_BASE || addr >= USER_END {
-        return Err(crate::abi::errno::ENOMEM);
+        return Err(VmError::new(crate::abi::errno::ENOMEM));
     }
     let end = core::cmp::min(ceil_page(addr + len), USER_END);
+
+    // The published pages are read-only and execute-never, and nothing may take
+    // that away: a protection change that names the window and asks for anything
+    // but read is refused with `PROTECTION_FAILURE` / error 13, and one that asks
+    // for read alone succeeds and changes nothing
+    // (`fixed_address_request_rule.covered_requests` and `allowed_requests`).
+    // The decision is taken here, before a descriptor or a VMA is touched.
+    match commpage::protection(addr, end, prot) {
+        Window::Refused(r) => return Err(VmError::refused(r)),
+        Window::Noop => return Ok(()),
+        Window::Unnamed => {}
+    }
 
     // Check coverage and max_prot first so a failure leaves nothing half-done.
     let mut va = addr;
@@ -215,13 +328,13 @@ pub unsafe fn protect(addr: u64, len: u64, prot: i32) -> Result<(), i32> {
         match vma::find(va) {
             Some(v) => {
                 if prot & !v.max_prot != 0 {
-                    return Err(crate::abi::errno::EACCES);
+                    return Err(VmError::new(crate::abi::errno::EACCES));
                 }
             }
-            None => return Err(crate::abi::errno::ENOMEM),
+            None => return Err(VmError::new(crate::abi::errno::ENOMEM)),
         }
         if translate(va).is_none() {
-            return Err(crate::abi::errno::ENOMEM);
+            return Err(VmError::new(crate::abi::errno::ENOMEM));
         }
         va += PAGE_SIZE as u64;
     }
@@ -230,7 +343,7 @@ pub unsafe fn protect(addr: u64, len: u64, prot: i32) -> Result<(), i32> {
     let mut va = addr;
     while va < end {
         if !update_user_page_attrs(va, attrs) {
-            return Err(crate::abi::errno::ENOMEM);
+            return Err(VmError::new(crate::abi::errno::ENOMEM));
         }
         va += PAGE_SIZE as u64;
     }
@@ -250,7 +363,15 @@ pub unsafe fn read_user(addr: u64, out: &mut [u8]) -> Option<usize> {
 }
 
 /// Write a kernel slice into user memory through the page tables.
+///
+/// A kernel write into the reserved commpage window is refused: the published
+/// bytes are written once during boot and no kernel path changes them afterwards
+/// (`commpage_ro_rules/two_page_content_contract.write_model`), and this is the
+/// only path through which the kernel can write a user page after the copy.
 pub unsafe fn write_user(addr: u64, data: &[u8]) -> Option<usize> {
+    if commpage::names_window(addr, addr + data.len() as u64) {
+        return None;
+    }
     let mut done = 0usize;
     while done < data.len() {
         let pa = translate(addr + done as u64)?;
@@ -261,7 +382,13 @@ pub unsafe fn write_user(addr: u64, data: &[u8]) -> Option<usize> {
 }
 
 /// Write a `u64` into user memory through the page tables.
+///
+/// Refused for the reserved commpage window, for the reason given on
+/// [`write_user`].
 pub unsafe fn write_user_u64(addr: u64, v: u64) -> Option<()> {
+    if commpage::names_window(addr, addr + 8) {
+        return None;
+    }
     let pa = translate(addr)?;
     core::ptr::write_volatile(pa as *mut u64, v);
     Some(())

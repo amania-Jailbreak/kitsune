@@ -529,7 +529,14 @@ pub unsafe fn run() -> bool {
     // ---- 8. verdict ----
     let reached_kernel = calls.bsd_calls > 0 && calls.mach_calls > 0;
     ok &= reached_kernel;
-    ok &= calls.bsd_missing >= 1 && calls.mach_missing >= 1;
+    // An unimplemented *BSD* number reports ENOSYS and the caller continues, so
+    // the linker's deliberate `syscall 999` still produces a missing entry.
+    // A Mach slot without a handler no longer does: `svc_dispatch_order` sends
+    // it to the `EXC_SYSCALL` path, which produces no value in x0 and does not
+    // resume, so a program cannot continue past one. Every trap the linker
+    // issues here is one this kernel implements, and the slot cases are covered
+    // by `exec::svc_run` against EL0.
+    ok &= calls.bsd_missing >= 1 && calls.mach_missing == 0;
     ok &= status == 0;
     crate::println!(
         "[exec] 3a checks: slices/headers={}, stack={}, deferral={}, traced calls={}, exit={}",

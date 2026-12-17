@@ -21,13 +21,14 @@
 //!   read arrives as `EC 0x18` (`MSR_TRAP`) on this core rather than as `EC 0`,
 //!   so the table never sees it; it is fatal either way, which is what the case
 //!   checks.
-//! * `0x800` — the register-preservation case: `x9`..`x12` are loaded with four
-//!   distinct constants and then observed after each of three exceptions — an
+//! * `0x800` — the register-preservation case (`arm64_mmu_exceptions.jsonl`,
+//!   `register_preservation_rule` with `observation_vector` 1..3). The whole
+//!   register file — `x0`..`x28`, `fp`, `lr` and `sp`, 32 slots — is stored
+//!   immediately *before* and immediately *after* each of three exceptions: an
 //!   `svc #0x80` round trip (`getpid`, number in `x16`), an emulated `ADDPT`,
-//!   and an emulated system-register read. Nothing here is about the emulation
-//!   rules themselves; it is the entry/exit path of `arch/vectors.S` that is
-//!   under test, so a stub or an epilogue that used one of those registers as
-//!   scratch shows up as a wrong observation slot. A fourth stage runs the three
+//!   and an emulated system-register read. The comparison is slot against slot,
+//!   and only the output the class itself defines (the call's `x0`, the
+//!   destination of the consumed word) may differ. A fourth stage runs the three
 //!   `MADDPT` words that name `0b11111` in `Rn`, `Rm` and `Ra`: none of those
 //!   positions is the stack pointer, so all three read zero
 //!   (`sp_operand_rules`), and a kernel that read `SP` there would store a value
@@ -83,25 +84,39 @@ const OBS_BASE: u64 = PAGE_SIZE as u64;
 /// Slot a negative-control block writes its marker into.
 const OBS_REACHED: u64 = 0x90;
 
-/// Observation slots of the three stages of the `0x800` block (must match
-/// `build.rs`): each stage stores `x9`..`x12` there, then the value it produced.
-const OBS_SAVED_SVC: u64 = 0xa0;
-const OBS_SAVED_ADDPT: u64 = 0xc8;
-const OBS_SAVED_SYSREG: u64 = 0xf0;
+/// Slots of `test_vector` 13 and 14 — the two `Rd = 0b11111` words of the
+/// three-source forms (must match `build.rs`).
+const OBS_CPA13_X0: u64 = 0x150;
+const OBS_CPA13_X13: u64 = 0x158;
+const OBS_CPA13_SP: u64 = 0x160;
+const OBS_CPA14_X0: u64 = 0x168;
+const OBS_CPA14_SP: u64 = 0x170;
+/// The values those two vectors observe before the word: a discarded result
+/// leaves both registers exactly as they were.
+const CPA_DISCARD_X0: u64 = 0x0000_0000_0000_1234;
+const CPA_DISCARD_X13: u64 = 0x0000_0000_0000_5678;
 /// Slots of the three `MADDPT` words that name `0b11111` in one source position
 /// (must match `build.rs`).
 const OBS_SAVED_MADDPT: u64 = 0x120;
+/// The observation set of one stage of the `0x800` block: 32 slots of eight
+/// bytes, in frame order (`fp` at 29, `lr` at 30, `sp` at 31).
+const REG_BEFORE: [u64; 3] = [0x200, 0x400, 0x600];
+const REG_AFTER: [u64; 3] = [0x300, 0x500, 0x700];
+/// The one slot each stage may change: x0, x13 and x9 (`observation_vector` 1,
+/// 2 and 3).
+const REG_OUTPUT: [usize; 3] = [0, 13, 9];
+/// `observation_vector 1..3`'s "before" formula, `x(n) = base | n`.
+const SAVED_BASE: u64 = 0x0f00_0000_0000_0000;
+/// The stack pointer the vectors name.
+const SAVED_SP: u64 = 0x0000_0001_6fe0_0000;
+/// The value `addpt x13, x9, x10` must leave in x13: the untagged sum of the
+/// two formula values, which is `observation_vector` 2's designated output.
+const SAVED_SUM: u64 = (SAVED_BASE | 9) + (SAVED_BASE | 10);
 
-/// The four distinct constants the `0x800` block loads into `x9`..`x12`
-/// (must match `build.rs`).
-const SAVED_X9: u64 = 0x0f00_0000_0000_0009;
-const SAVED_X10: u64 = 0x0f00_0000_0000_0010;
-const SAVED_X11: u64 = 0x0f00_0000_0000_0011;
-const SAVED_X12: u64 = 0x0f00_0000_0000_0012;
-/// `addpt x13, x9, x10` at `cpta_policy` 0: the untagged sum.
-const SAVED_SUM: u64 = SAVED_X9 + SAVED_X10;
 /// The value an emulated system-register read writes: zero.
 const SAVED_READ: u64 = 0;
+/// `observation_vector 1`'s `x16_override`: the syscall number the call reads.
+const SAVED_X16_OVERRIDE: u64 = 20;
 /// What the three `MADDPT` words of the block must produce: `X11 + XZR * X10`,
 /// `X11 + X10 * XZR` and `XZR + X10 * X11` for the 3 and 5 the block loads
 /// (must match `build.rs`). None of the three source positions of a three-source
@@ -127,9 +142,10 @@ struct Check {
     what: &'static str,
 }
 
-/// The ten `FEAT_CPA` vectors plus the two stack-pointer invariants and the end
-/// marker, with the values `arm64_cpa_emulation.jsonl` records.
-const CPA_CHECKS: [Check; 12] = [
+/// The ten first `FEAT_CPA` vectors, the two `Rd = 0b11111` vectors, the two
+/// stack-pointer invariants and the end marker, with the values
+/// `arm64_cpa_emulation.jsonl` records.
+const CPA_CHECKS: [Check; 17] = [
     Check {
         slot: 0x00,
         want: 0x1200,
@@ -186,6 +202,31 @@ const CPA_CHECKS: [Check; 12] = [
         what: "10 msubpt x0, x1, x2, x3",
     },
     Check {
+        slot: OBS_CPA13_X0,
+        want: CPA_DISCARD_X0,
+        what: "13 maddpt xzr, x1, x2, x3 (Rd=31): x0 keeps its value",
+    },
+    Check {
+        slot: OBS_CPA13_X13,
+        want: CPA_DISCARD_X13,
+        what: "13 maddpt xzr, x1, x2, x3 (Rd=31): x13 keeps its value",
+    },
+    Check {
+        slot: OBS_CPA13_SP,
+        want: 0x1_6fe0_0000,
+        what: "13 maddpt xzr, x1, x2, x3 (Rd=31): sp unchanged",
+    },
+    Check {
+        slot: OBS_CPA14_X0,
+        want: CPA_DISCARD_X0,
+        what: "14 msubpt xzr, x1, x2, x3 (Rd=31): x0 keeps its value",
+    },
+    Check {
+        slot: OBS_CPA14_SP,
+        want: 0x1_6fe0_0000,
+        what: "14 msubpt xzr, x1, x2, x3 (Rd=31): sp unchanged",
+    },
+    Check {
         slot: 0x58,
         want: CPA_END,
         what: "block end marker, PSTATE.NZCV unchanged",
@@ -236,102 +277,115 @@ const SYSREG_CHECKS: [Check; 8] = [
     },
 ];
 
-/// The register-preservation observations of the `0x800` block: after each of
-/// the three exceptions `x9`..`x12` must still hold their constants, and the
-/// value the stage itself produced must be in the register it went to.
-fn saved_checks(getpid: u64) -> [Check; 18] {
-    [
-    Check {
-        slot: OBS_SAVED_SVC + 0x00,
-        want: SAVED_X9,
-        what: "x9 kept across svc #0x80 (getpid)",
-    },
-    Check {
-        slot: OBS_SAVED_SVC + 0x08,
-        want: SAVED_X10,
-        what: "x10 kept across svc #0x80",
-    },
-    Check {
-        slot: OBS_SAVED_SVC + 0x10,
-        want: SAVED_X11,
-        what: "x11 kept across svc #0x80",
-    },
-    Check {
-        slot: OBS_SAVED_SVC + 0x18,
-        want: SAVED_X12,
-        what: "x12 kept across svc #0x80",
-    },
-    Check {
-        slot: OBS_SAVED_SVC + 0x20,
-        want: getpid,
-        what: "x0 carries the getpid result",
-    },
-    Check {
-        slot: OBS_SAVED_ADDPT + 0x00,
-        want: SAVED_X9,
-        what: "x9 kept across an emulated addpt",
-    },
-    Check {
-        slot: OBS_SAVED_ADDPT + 0x08,
-        want: SAVED_X10,
-        what: "x10 kept across an emulated addpt",
-    },
-    Check {
-        slot: OBS_SAVED_ADDPT + 0x10,
-        want: SAVED_X11,
-        what: "x11 kept across an emulated addpt",
-    },
-    Check {
-        slot: OBS_SAVED_ADDPT + 0x18,
-        want: SAVED_X12,
-        what: "x12 kept across an emulated addpt",
-    },
-    Check {
-        slot: OBS_SAVED_ADDPT + 0x20,
-        want: SAVED_SUM,
-        what: "addpt x13, x9, x10 wrote the sum to x13",
-    },
-    Check {
-        slot: OBS_SAVED_SYSREG + 0x00,
-        want: SAVED_READ,
-        what: "mrs x9, S3_6_C15_C1_5 wrote zero to x9",
-    },
-    Check {
-        slot: OBS_SAVED_SYSREG + 0x08,
-        want: SAVED_X10,
-        what: "x10 kept across the emulated read",
-    },
-    Check {
-        slot: OBS_SAVED_SYSREG + 0x10,
-        want: SAVED_X11,
-        what: "x11 kept across the emulated read",
-    },
-    Check {
-        slot: OBS_SAVED_SYSREG + 0x18,
-        want: SAVED_X12,
-        what: "x12 kept across the emulated read",
-    },
-    Check {
-        slot: OBS_SAVED_SYSREG + 0x20,
-        want: getpid,
-        what: "x0 untouched by the emulated read",
-    },
-    Check {
-        slot: OBS_SAVED_MADDPT + 0x00,
-        want: SAVED_MADDPT_VALUES[0],
-        what: "maddpt x13, xzr, x10, x11 (Rn=31 reads zero)",
-    },
-    Check {
-        slot: OBS_SAVED_MADDPT + 0x08,
-        want: SAVED_MADDPT_VALUES[1],
-        what: "maddpt x13, x10, xzr, x11 (Rm=31 reads zero)",
-    },
-    Check {
-        slot: OBS_SAVED_MADDPT + 0x10,
-        want: SAVED_MADDPT_VALUES[2],
-        what: "maddpt x13, x10, x11, xzr (Ra=31 reads zero)",
-    },
-    ]
+/// The name of one field of the saved-state frame, for the report.
+fn frame_field(slot: usize) -> &'static str {
+    const NAMES: [&str; 29] = [
+        "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+        "x14", "x15", "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26",
+        "x27", "x28",
+    ];
+    match slot {
+        n if n < 29 => NAMES[n],
+        29 => "fp",
+        30 => "lr",
+        _ => "sp",
+    }
+}
+
+/// Compare the 32 stored fields of one stage against each other and against the
+/// rule `register_preservation_rule` states: every one of `x0`..`x28`, `fp`, `lr`
+/// and `sp` comes back with the value it held, except the output the exception
+/// class defines for that path.
+///
+/// `output` is the one slot allowed to change; `want_output` is the value it must
+/// hold afterwards. `spec_before` additionally checks the first stage's *before*
+/// set against `observation_vector 1..3`'s formula.
+unsafe fn check_preserved(
+    code: u64,
+    stage: usize,
+    label: &str,
+    output_want: Option<u64>,
+    check_formula: bool,
+    ok: &mut bool,
+) {
+    let mut mismatches = 0usize;
+    let mut change_ok = false;
+    let mut formula_ok = true;
+    for slot in 0..32usize {
+        let before = observation(code, REG_BEFORE[stage] + (slot as u64) * 8).unwrap_or(u64::MAX);
+        let after = observation(code, REG_AFTER[stage] + (slot as u64) * 8).unwrap_or(u64::MAX);
+        if check_formula {
+            // Two slots do not carry the formula: `observation_vector` 1 gives
+            // `x16` its own override (the syscall number the call reads) and the
+            // page uses `x21` as the observation base, so both are ordinary
+            // distinct values of the file.
+            let want = match slot {
+                31 => SAVED_SP,
+                16 => SAVED_X16_OVERRIDE,
+                21 => u64::MAX, // the observation base is checked as "not the formula"
+                n => SAVED_BASE | n as u64,
+            };
+            if want == u64::MAX {
+                if before == SAVED_BASE | 21 {
+                    formula_ok = false;
+                    crate::println!("[exec]   FAIL {} x21 holds the formula value", label);
+                }
+                continue;
+            }
+            if before != want {
+                formula_ok = false;
+                crate::println!(
+                    "[exec]   FAIL {} before {} = {:#x}, vector says {:#x}",
+                    label,
+                    frame_field(slot),
+                    before,
+                    want
+                );
+            }
+        }
+        if slot == REG_OUTPUT[stage] {
+            // The designated output: it must hold what the class produces.
+            change_ok = match output_want {
+                Some(w) => after == w,
+                None => after != before,
+            };
+            if !change_ok {
+                crate::println!(
+                    "[exec]   FAIL {} output {} = {:#x} (want {})",
+                    label,
+                    frame_field(slot),
+                    after,
+                    "a produced value"
+                );
+            }
+            continue;
+        }
+        if before != after {
+            mismatches += 1;
+            crate::println!(
+                "[exec]   FAIL {} {} changed across the exception: {:#x} -> {:#x}",
+                label,
+                frame_field(slot),
+                before,
+                after
+            );
+            if mismatches >= 4 {
+                break;
+            }
+        }
+    }
+    let pass = mismatches == 0 && change_ok && formula_ok;
+    let out_slot = REG_OUTPUT[stage];
+    let out_val = unsafe { observation(code, REG_AFTER[stage] + (out_slot as u64) * 8) }
+        .unwrap_or(u64::MAX);
+    crate::println!(
+        "[exec]   {} {}: 31 other fields identical, {} = {:#x}",
+        if pass { "ok  " } else { "FAIL" },
+        label,
+        frame_field(out_slot),
+        out_val
+    );
+    *ok &= pass;
 }
 
 /// What one EL0 run produced.
@@ -485,9 +539,9 @@ pub unsafe fn run() -> bool {
     // ---- case 1: the four FEAT_CPA encodings, ten test vectors ----
     crate::println!();
     if cpa_absent {
-        crate::println!("[exec] case 1: the ten FEAT_CPA test vectors");
+        crate::println!("[exec] case 1: the fifteen FEAT_CPA test vectors");
         let r = execute(code + ENTRY_CPA, layout.sp);
-        let case_ok = r.status == 0 && r.faults == 0 && r.consumed == 10;
+        let case_ok = r.status == 0 && r.faults == 0 && r.consumed == 12;
         crate::println!(
             "> ec0: exit={} EL0 faults={} words consumed={} {}",
             r.status,
@@ -496,11 +550,48 @@ pub unsafe fn run() -> bool {
             if case_ok {
                 "ok"
             } else {
-                "MISMATCH: expected exit 0, no fault, 10 words"
+                "MISMATCH: expected exit 0, no fault, 12 words"
             }
         );
         check_block(code, &CPA_CHECKS, &mut ok);
         ok &= case_ok;
+
+        // The wording of the trace record follows the destination the handler
+        // reports, not the raw `Rd` field: `Rd = 0b11111` is the stack pointer
+        // only in the two-source forms, and a three-source word discards its
+        // result without writing any register
+        // (`operand_0b11111_table` rows 1 and 4). Checked on the handler itself
+        // so that a regression which made the trace print `sp = ...` for a
+        // discarded result fails a run instead of only changing a line of the
+        // transcript.
+        use crate::exception::cpa::{self, Dest};
+        let mut dest_ok = true;
+        for (word, want, what) in [
+            (0x9b62_0c3fu32, Dest::Discard, "maddpt xzr, x1, x2, x3"),
+            (0x9b62_8c3f, Dest::Discard, "msubpt xzr, x1, x2, x3"),
+            (0x9b6a_2fed, Dest::Reg(13), "maddpt x13, xzr, x10, x11"),
+            (0x9a0b_215f, Dest::StackPointer, "addpt sp, x10, x11"),
+            (0x9a02_2020, Dest::Reg(0), "addpt x0, x1, x2"),
+        ] {
+            let mut frame = crate::arch::saved_state::ArmSavedState64::zeroed();
+            let pass = match cpa::apply(word, &mut frame) {
+                Some(applied) => applied.dest == want,
+                None => false,
+            };
+            crate::println!(
+                "[exec]   {} destination of {} -> {:?} (want {:?}){}",
+                if pass { "ok  " } else { "FAIL" },
+                what,
+                match cpa::apply(word, &mut crate::arch::saved_state::ArmSavedState64::zeroed()) {
+                    Some(a) => a.dest,
+                    None => Dest::Discard,
+                },
+                want,
+                if pass { "" } else { ": the trace would report the wrong kind of write" }
+            );
+            dest_ok &= pass;
+        }
+        ok &= dest_ok;
     } else {
         crate::println!(
             "[exec] case 1: SKIP (the core implements FEAT_CPA and executes the four words itself)"
@@ -534,7 +625,7 @@ pub unsafe fn run() -> bool {
     // come after the exception the register was set before.
     crate::println!();
     crate::println!(
-        "[exec] case 3: x9..x12 across an svc round trip, an emulated ADDPT, an emulated read and the 0b11111 sources"
+        "[exec] case 3: all 32 frame fields before and after an svc, an emulated ADDPT and an emulated read"
     );
     {
         // `getpid` takes no arguments, so the answer is a constant of whichever
@@ -543,9 +634,10 @@ pub unsafe fn run() -> bool {
         let want_getpid = crate::syscall::dispatch_bsd(BSD_GETPID, &[0u64; 8]).value;
         crate::println!("> ec0: bsd #{} (getpid) answers {:#x}", BSD_GETPID, want_getpid);
         let r = execute(code + ENTRY_SAVED, layout.sp);
-        // One word for the system-register read, plus the four pointer words
-        // when this core leaves them to the kernel.
-        let want_consumed = 1 + 4 * u32::from(cpa_absent);
+        // One word for the system-register read, one for the pointer word, plus
+        // the three `0b11111` source words when this core leaves the pointer
+        // group to the kernel.
+        let want_consumed = 2 + 3 * u32::from(cpa_absent);
         let case_ok = r.status == 0 && r.faults == 0 && r.consumed == want_consumed;
         crate::println!(
             "> ec0: exit={} EL0 faults={} words consumed={} {}",
@@ -558,8 +650,41 @@ pub unsafe fn run() -> bool {
                 "MISMATCH: expected exit 0, no fault, the expected number of words"
             }
         );
-        check_block(code, &saved_checks(want_getpid), &mut ok);
         ok &= case_ok;
+        // `observation_vector` 1: the call. Its output is x0 and the carry flag;
+        // the number in x16 must survive the call.
+        check_preserved(
+            code,
+            0,
+            "vector 1 (svc #0x80, getpid)",
+            Some(want_getpid),
+            true,
+            &mut ok,
+        );
+        // `observation_vector` 2: the consumed pointer word, output x13.
+        check_preserved(
+            code,
+            1,
+            "vector 2 (addpt x13, x9, x10)",
+            Some(SAVED_SUM),
+            false,
+            &mut ok,
+        );
+        // `observation_vector` 3: the consumed read, output x9 = 0.
+        check_preserved(code, 2, "vector 3 (mrs x9, S3_6_C15_C1_5)", Some(SAVED_READ), false, &mut ok);
+        // Stage (d): the three `0b11111` source words of the three-source forms.
+        for (i, want) in SAVED_MADDPT_VALUES.iter().enumerate() {
+            let got = observation(code, OBS_SAVED_MADDPT + (i as u64) * 8).unwrap_or(u64::MAX);
+            let pass = got == *want;
+            crate::println!(
+                "[exec]   {} source field 0b11111 #{} reads zero -> {:#x}{}",
+                if pass { "ok  " } else { "FAIL" },
+                i + 1,
+                got,
+                if pass { "" } else { " (SP read instead?)" }
+            );
+            ok &= pass;
+        }
     }
 
     // ---- cases 4-8: the words that must stay undefined ----

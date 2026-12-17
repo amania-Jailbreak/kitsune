@@ -1,31 +1,39 @@
 //! Syscall and Mach-trap dispatcher.
 //!
-//! ABI rules (from `10_syscall_abi.jsonl`, `spec_syscall_abi.md`,
-//! `mach_traps.jsonl`):
+//! The route is decided by the trap number carried in **x16**, never by the
+//! `svc` immediate (`mach_traps.jsonl`,
+//! `mach_trap_dispatch/svc_number_routing` and
+//! `mach_trap_dispatch/svc_dispatch_order`). The low 32 bits of `x16` are read
+//! as a signed 32-bit integer and the five ordered rules are applied top to
+//! bottom:
 //!
-//!   * selector register : x16
-//!   * x16 >= 0          : BSD/Unix syscall path, x16 is not the number —
-//!                         the BSD syscall *number* is also carried in x16 per
-//!                         the spec ("indirect if x16==0"; the generic wrapper
-//!                         puts the syscall number in x16). We treat the value
-//!                         in x16 as the BSD syscall number when >= 0.
-//!   * x16 < 0           : Mach trap. index = abs(x16); dispatch through the
-//!                         Mach trap table (max 128).
-//!   * arguments         : x0..x7
-//!   * instruction       : svc #0x80
-//!   * result            : x0
-//!   * failure           : kernel sets carry (C) on failure; x0 = errno.
-//!                         Success leaves C clear and x0 = result.
+//!   1. `0x80000000` (32-bit pattern) — platform syscall entry; no normal
+//!      return.
+//!   2. `-3` — `x0` = absolute time; the trap table is not consulted.
+//!   3. `-4` — `x0` = continuous time; the trap table is not consulted.
+//!   4. any other negative value — Mach trap, `index = -trap_number`, dispatched
+//!      through the 128-entry table.
+//!   5. zero or positive — BSD syscall path. The number is the low 16 bits of
+//!      `x16` when the whole 64-bit `x16` is non-zero, otherwise the low 16 bits
+//!      of `x0`; the argument base register is `x0` in the first case and `x1`
+//!      in the second.
 //!
-//! Note: the specs explicitly state that the *table contents* (syscall ->
-//! handler mapping) live in the kernel, not in the dyld cache. We provide the
-//! table skeleton (names/arity/noreturn from `dispatch`) and a registry of
-//! handler hooks that the rest of the kernel fills in. Unimplemented entries
-//! return ENOSYS.
+//! Mach return convention (`mach_trap_return/trap_return_convention`): the trap
+//! value goes to `x0` unchanged and the condition flags keep the value they had
+//! — the BSD carry-flag error path does not exist on this route. An index that
+//! is above the table or whose slot is unpopulated raises `EXC_SYSCALL` with the
+//! index as the exception code and does **not** return a value in `x0`
+//! (`svc_dispatch_order.boundary_cases`).
+//!
+//! The two index sets (`arm64_trap_descriptor`'s `populated_indices` and
+//! `unpopulated_indices`) are generated into [`spec`] by `build.rs`, so the
+//! classification below is the specification's and not a second list. A trap the
+//! kernel has no handler for is treated as an unpopulated slot: the caller gets
+//! the `EXC_SYSCALL` path, never a silent `ENOSYS`.
 //!
 //! Licence: MIT OR Apache-2.0.
 
-use crate::abi::dispatch::{self, BSD_SYSCALLS, MACH_TRAPS, MACH_TRAP_MAX};
+use crate::abi::dispatch::{self, BSD_SYSCALLS, MACH_TRAPS};
 use crate::abi::errno;
 use crate::arch::saved_state::{self, ArmSavedState64};
 
@@ -33,8 +41,15 @@ pub mod bsd;
 pub mod dyld_init;
 pub mod mach;
 pub mod mach_vm;
+pub mod ports;
 pub mod trace;
 pub mod vfs;
+
+/// The trap table's index sets and routing vectors, generated from
+/// `specs/mach_traps.jsonl` by `build.rs`.
+pub mod spec {
+    include!(concat!(env!("OUT_DIR"), "/mach_trap_spec.rs"));
+}
 
 /// Outcome of one syscall: either a value (carry clear) or an errno (carry set).
 #[repr(C)]
@@ -124,47 +139,102 @@ fn lookup_mach(index: u32) -> Option<MachHandler> {
     }
 }
 
-/// Which table the `svc` selector chose.
+/// Which table the trap number in `x16` selected.
 ///
-/// `mach_traps.jsonl` (`mach_trap_dispatch.svc_number_routing`) fixes the rule:
-/// the `svc` immediate decides the path — negative selects the Mach trap table
-/// with `index = -number`, zero or positive selects the BSD table whose number
-/// lives in `x16` regardless of the immediate. The immediates `-3`/`-4`
-/// (`pre_table_negative_traps`) are answered before the table is consulted.
+/// `mach_traps.jsonl` (`mach_trap_dispatch/svc_dispatch_order`) fixes the order;
+/// the variants here mirror its five `ordered_rules`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Selector {
-    /// BSD syscall number (from `x16`).
-    Bsd(u32),
-    /// Mach trap index (from the negated immediate).
-    Mach(u32),
-    /// `svc #-3`: absolute time in `x0`.
+pub enum Route {
+    /// Rule 1: platform syscall entry (`0x80000000` in the low 32 bits).
+    PlatformEntry,
+    /// Rule 2: `x0` = absolute time; the table is not consulted.
     AbsoluteTime,
-    /// `svc #-4`: continuous time in `x0`.
+    /// Rule 3: `x0` = continuous time; the table is not consulted.
     ContinuousTime,
+    /// Rule 4: Mach trap; `index` may still be unusable — see [`slot_class`].
+    Mach { index: u32 },
+    /// Rule 5: BSD syscall. `arg_base` is the frame index of the first
+    /// argument (1 when the number came from `x0`, 0 otherwise).
+    Bsd { number: u32, arg_base: usize },
 }
 
-/// `ESR_EL1.EC` for an `SVC` taken from AArch64 (`arm64_mmu_exceptions.jsonl`).
-const EC_SVC64: u64 = 0x15;
+/// Where one Mach trap index sits in the 128-entry table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// `index > INDEX_MAX`: outside the table entirely.
+    OutOfRange,
+    /// Inside the table, but the specification lists the slot as unpopulated.
+    Unpopulated,
+    /// Inside the table and listed in `populated_indices`.
+    Populated,
+}
 
-/// Decode the selector from `ESR_EL1` and the caller's `x16`.
-///
-/// A frame that did not come from an `svc` (the synthetic self-test frames of
-/// the earlier milestones) falls back to the sign of `x16`.
-pub fn selector_from_esr(esr: u64, x16: u64) -> Selector {
-    if (esr >> 26) & 0x3f == EC_SVC64 {
-        let imm = (esr & 0xffff) as u16 as i16;
-        return match imm {
-            -3 => Selector::AbsoluteTime,
-            -4 => Selector::ContinuousTime,
-            n if n < 0 => Selector::Mach(n.unsigned_abs() as u32),
-            _ => Selector::Bsd(x16 as u32),
-        };
+/// Classify a Mach trap index against the two index sets of
+/// `mach_trap_descriptor/trap_table_entry_semantics`.
+pub fn slot_class(index: u32) -> Slot {
+    if index > spec::INDEX_MAX {
+        return Slot::OutOfRange;
     }
-    let v = x16 as i64;
-    if v >= 0 {
-        Selector::Bsd(v as u32)
+    if spec::POPULATED_INDICES.contains(&index) {
+        Slot::Populated
     } else {
-        Selector::Mach(v.unsigned_abs() as u32)
+        Slot::Unpopulated
+    }
+}
+
+/// `svc_dispatch_order.ordered_rules`, evaluated top to bottom on the low 32
+/// bits of `x16`.
+///
+/// `x0` is only consulted for rule 5, where a whole 64-bit `x16` of zero moves
+/// the syscall number into `x0` and the argument base to `x1`.
+pub fn route(x16: u64, x0: u64) -> Route {
+    let trap = x16 as u32 as i32;
+    if trap == i32::MIN {
+        // Rule 1: the negative-value rule would otherwise read this as index
+        // 2147483648, so the platform entry number is tested first.
+        return Route::PlatformEntry;
+    }
+    match trap {
+        -3 => Route::AbsoluteTime,
+        -4 => Route::ContinuousTime,
+        n if n < 0 => Route::Mach {
+            index: (-(n as i64)) as u32,
+        },
+        _ => {
+            if x16 == 0 {
+                Route::Bsd {
+                    number: (x0 & 0xffff) as u32,
+                    arg_base: 1,
+                }
+            } else {
+                Route::Bsd {
+                    number: (x16 & 0xffff) as u32,
+                    arg_base: 0,
+                }
+            }
+        }
+    }
+}
+
+/// The path one `x16` takes, in the vocabulary of
+/// `svc_dispatch_order.test_vectors` — i.e. with an unusable index already
+/// turned into the `EXC_SYSCALL` outcome.
+pub fn outcome(x16: u64, x0: u64) -> spec::RouteOutcome {
+    match route(x16, x0) {
+        Route::PlatformEntry => spec::RouteOutcome::Platform,
+        Route::AbsoluteTime => spec::RouteOutcome::AbsoluteTime,
+        Route::ContinuousTime => spec::RouteOutcome::ContinuousTime,
+        Route::Mach { index } => match slot_class(index) {
+            Slot::Populated => spec::RouteOutcome::Mach(index),
+            Slot::Unpopulated | Slot::OutOfRange => spec::RouteOutcome::ExcSyscall(index),
+        },
+        Route::Bsd { number, arg_base } => {
+            if arg_base == 1 {
+                spec::RouteOutcome::BsdFromX0
+            } else {
+                spec::RouteOutcome::BsdFromX16(number)
+            }
+        }
     }
 }
 
@@ -178,49 +248,147 @@ pub fn has_mach(index: u32) -> bool {
     lookup_mach(index).is_some()
 }
 
-/// Dispatch one call selected by [`selector_from_esr`] and write the result
-/// back into `frame`.
+/// Dispatch one call selected by [`route`] and write the result back into
+/// `frame`.
 ///
-/// Arguments are `x0..x7`; the BSD result goes to `x0` with carry set on error
-/// (`10_syscall_abi.jsonl`, `11_errno_convention.jsonl`). A Mach trap with no
-/// registered slot answers `KERN_INVALID_ARGUMENT`, per the routing record's
-/// `invalid_index` rule.
-pub fn dispatch_from_frame(frame: &mut ArmSavedState64, sel: Selector) {
+/// Arguments are the frame's `x0..x7` (shifted by one on the BSD path when the
+/// number came from `x0`); the BSD result goes to `x0` with carry set on error
+/// (`10_syscall_abi.jsonl`, `11_errno_convention.jsonl`), a Mach trap leaves
+/// carry alone and writes only `x0`.
+pub fn dispatch_from_frame(frame: &mut ArmSavedState64, route: Route) {
     let elr = frame.pc;
-    let args: [u64; 8] = [
-        frame.x[0], frame.x[1], frame.x[2], frame.x[3],
-        frame.x[4], frame.x[5], frame.x[6], frame.x[7],
-    ];
 
-    match sel {
-        Selector::Bsd(number) => {
+    match route {
+        Route::Bsd { number, arg_base } => {
+            let mut args = [0u64; 8];
+            for (i, slot) in args.iter_mut().enumerate() {
+                *slot = frame.x[(arg_base + i).min(28)];
+            }
             let handled = has_bsd(number);
             let res = dispatch_bsd(number, &args);
             trace::record_bsd(number, &args, elr, res.value, res.error, handled);
             apply_result(frame, res);
         }
-        Selector::Mach(index) => {
-            let handled = has_mach(index);
-            let value = match dispatch_mach(index, &args) {
-                Some(v) => v,
-                None => crate::mm::vm::kern_return::INVALID_ARGUMENT as u64,
-            };
-            trace::record_mach(index, &args, elr, value, handled);
-            // Mach traps carry the status in x0 and never set carry.
-            frame.set_x0(value);
+        Route::Mach { index } => {
+            let args: [u64; 8] = [
+                frame.x[0],
+                frame.x[1],
+                frame.x[2],
+                frame.x[3],
+                frame.x[4],
+                frame.x[5],
+                frame.x[6],
+                frame.x[7],
+            ];
+            match slot_class(index) {
+                Slot::Populated => match dispatch_mach(index, &args) {
+                    Some(value) => {
+                        trace::record_mach(index, &args, elr, value, true);
+                        // `trap_return_convention`: the value goes to x0 and
+                        // nothing else - in particular no condition flag.
+                        frame.set_x0(value);
+                    }
+                    None => raise_exc_syscall(
+                        frame,
+                        index,
+                        "populated slot that this kernel does not implement",
+                    ),
+                },
+                Slot::Unpopulated => raise_exc_syscall(
+                    frame,
+                    index,
+                    "slot listed in the specification's unpopulated_indices",
+                ),
+                Slot::OutOfRange => raise_exc_syscall(
+                    frame,
+                    index,
+                    "index above the 128-entry table (trap_number < -127)",
+                ),
+            }
         }
-        Selector::AbsoluteTime | Selector::ContinuousTime => {
-            // The kernel has no boot-time offset yet, so both report the counter.
+        Route::AbsoluteTime | Route::ContinuousTime => {
+            // The kernel has no boot-time offset yet, so both report the
+            // counter; `_COMM_PAGE_TIMEBASE_OFFSET` is published as 0 for the
+            // same reason.
             frame.set_x0(crate::arch::cpu::cntpct_el0());
         }
+        Route::PlatformEntry => raise_platform_entry(frame),
     }
     // A bounded payload trace ends the user context once a ceiling is crossed:
     // the vector code unwinds to the launcher instead of eret'ing back.
     if let Some(status) = trace::take_stop_reason() {
-        unsafe { crate::arch::request_user_exit(status) };
+        unsafe { crate::arch::request_user_exit(status) }
     }
     // NOTE: for AArch64 SVC, ELR_EL1 already holds the address of the
     // instruction *after* the SVC, so we must NOT advance pc here.
+}
+
+/// When set, an `EXC_SYSCALL` reached by a synthetic probe is reported in one
+/// line instead of a full dump.
+///
+/// The probe of [`immediate_invariance_selftest`] expects the event, so the dump
+/// would read like a fault in the transcript and would also count one.
+static mut SILENT_EXC: bool = false;
+
+#[inline]
+fn silent_exc() -> bool {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SILENT_EXC)) }
+}
+
+#[inline]
+fn set_silent_exc(on: bool) {
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(SILENT_EXC), on) }
+}
+
+/// `EXC_SYSCALL` for a trap number whose index is unusable
+/// (`svc_dispatch_order.boundary_cases`).
+///
+/// The rule has three parts: no value is produced in `x0`, a Mach exception of
+/// type `EXC_SYSCALL` is raised with the index as its code, and the thread does
+/// not resume after the `svc`. This kernel has no Mach exception port and no
+/// delivery mechanism, so the event is reported here and handed to the existing
+/// fatal EL0 path: the part of the rule that stays observable is that the
+/// context does not continue.
+fn raise_exc_syscall(frame: &mut ArmSavedState64, index: u32, why: &str) {
+    if silent_exc() {
+        // A probe of the invariance check: the event is the expected one, so it
+        // is reported once and no fault is counted.
+        println!(
+            "[svc] EXC_SYSCALL: index {} (exception code {}) - expected by the immediate probe",
+            index, index
+        );
+        unsafe { crate::arch::request_user_exit(crate::exception::USER_FAULT_STATUS) }
+        return;
+    }
+    crate::println!(
+        "[svc] EXC_SYSCALL: index {} (exception code {}) - {}",
+        index,
+        index,
+        why
+    );
+    crate::println!(
+        "[svc]   x0 is not written and EL0 does not resume at {:#x}; Mach exception delivery is not implemented, so the event takes the fatal EL0 path",
+        frame.pc
+    );
+    trace::user_fault(frame, "EXC_SYSCALL");
+    unsafe { crate::arch::request_user_exit(crate::exception::USER_FAULT_STATUS) }
+}
+
+/// Rule 1: the platform syscall entry has no handler in this kernel, and its
+/// contract says the thread does not continue past the `svc` on the normal
+/// return path. Without a platform handler there is nothing to return to, so
+/// the event is reported and the context ends.
+fn raise_platform_entry(frame: &mut ArmSavedState64) {
+    crate::println!(
+        "[svc] platform syscall entry (x16 low 32 bits = {:#010x}) has no handler in this kernel",
+        frame.x16() as u32
+    );
+    crate::println!(
+        "[svc]   the specification requires that it does not return normally; the context ends at {:#x}",
+        frame.pc
+    );
+    trace::user_fault(frame, "PLATFORM_ENTRY");
+    unsafe { crate::arch::request_user_exit(crate::exception::USER_FAULT_STATUS) }
 }
 
 fn apply_result(frame: &mut ArmSavedState64, res: SyscallResult) {
@@ -244,12 +412,13 @@ pub fn dispatch_bsd(number: u32, args: &[u64; 8]) -> SyscallResult {
     SyscallResult::err(errno::ENOSYS)
 }
 
-/// Dispatch a Mach trap by index (`abs` of the negative selector).
+/// Dispatch a Mach trap by index (`-trap_number`).
 ///
-/// `None` means the slot is empty, which the caller turns into
-/// `KERN_INVALID_ARGUMENT` after logging the call.
+/// `None` means this kernel has no handler for the slot. The caller does not
+/// turn that into a status value: `svc_dispatch_order.boundary_cases` requires
+/// the `EXC_SYSCALL` path instead, so no value is produced in `x0`.
 pub fn dispatch_mach(index: u32, args: &[u64; 8]) -> Option<u64> {
-    if index > MACH_TRAP_MAX {
+    if index > spec::INDEX_MAX {
         return None;
     }
     lookup_mach(index).map(|h| h(args))
@@ -274,7 +443,7 @@ pub fn vm_dispatch_selftest() {
     mmap_frame.x[3] = 0x1002; // MAP_ANON | MAP_PRIVATE
     mmap_frame.x[4] = u64::MAX; // fd = -1
     mmap_frame.x[5] = 0;
-    dispatch_from_frame(&mut mmap_frame, Selector::Bsd(197));
+    dispatch_from_frame(&mut mmap_frame, Route::Bsd { number: 197, arg_base: 0 });
     let base = mmap_frame.x[0];
     let mapped_ok = (mmap_frame.cpsr & (saved_state::PSR_C as u32)) == 0 && base != 0;
     println!("[syscall] -> x0={:#x} carry={}", base, !mapped_ok);
@@ -285,7 +454,7 @@ pub fn vm_dispatch_selftest() {
     prot_frame.x[0] = base;
     prot_frame.x[1] = 8192;
     prot_frame.x[2] = 1; // PROT_READ
-    dispatch_from_frame(&mut prot_frame, Selector::Bsd(74));
+    dispatch_from_frame(&mut prot_frame, Route::Bsd { number: 74, arg_base: 0 });
     let prot_ok = (prot_frame.cpsr & (saved_state::PSR_C as u32)) == 0;
     println!("[syscall] -> x0={} carry={}", prot_frame.x[0], !prot_ok);
 
@@ -295,7 +464,7 @@ pub fn vm_dispatch_selftest() {
     munmap_frame.x[16] = 73;
     munmap_frame.x[0] = base;
     munmap_frame.x[1] = 8192;
-    dispatch_from_frame(&mut munmap_frame, Selector::Bsd(73));
+    dispatch_from_frame(&mut munmap_frame, Route::Bsd { number: 73, arg_base: 0 });
     let after = crate::mm::paging::frames_in_use();
     let unmap_ok = (munmap_frame.cpsr & (saved_state::PSR_C as u32)) == 0 && after + 2 == before;
     println!(
@@ -311,7 +480,7 @@ pub fn vm_dispatch_selftest() {
     again_frame.x[16] = 73;
     again_frame.x[0] = base;
     again_frame.x[1] = 8192;
-    dispatch_from_frame(&mut again_frame, Selector::Bsd(73));
+    dispatch_from_frame(&mut again_frame, Route::Bsd { number: 73, arg_base: 0 });
     let err_ok = (again_frame.cpsr & (saved_state::PSR_C as u32)) != 0
         && again_frame.x[0] as i32 == errno::EINVAL;
     println!(
@@ -361,7 +530,7 @@ pub fn dispatch_selftest() {
     let mut bsd_frame = ArmSavedState64::zeroed();
     bsd_frame.x[16] = 20; // getpid
     bsd_frame.pc = 0x1_0000_0000;
-    dispatch_from_frame(&mut bsd_frame, Selector::Bsd(20));
+    dispatch_from_frame(&mut bsd_frame, Route::Bsd { number: 20, arg_base: 0 });
     println!(
         "> syscall: synthetic BSD getpid -> x0={} carry={}",
         bsd_frame.x[0],
@@ -371,7 +540,7 @@ pub fn dispatch_selftest() {
     // --- BSD path failure: x16 = 999 (unimplemented) ---
     let mut err_frame = ArmSavedState64::zeroed();
     err_frame.x[16] = 999;
-    dispatch_from_frame(&mut err_frame, Selector::Bsd(999));
+    dispatch_from_frame(&mut err_frame, Route::Bsd { number: 999, arg_base: 0 });
     println!(
         "> syscall: synthetic BSD #999 -> x0={} (ENOSYS={}) carry={}",
         err_frame.x[0],
@@ -385,7 +554,7 @@ pub fn dispatch_selftest() {
     efault_frame.x[0] = 1; // fd = stdout
     efault_frame.x[1] = 0xdead_0000; // not a user-mapped address
     efault_frame.x[2] = 8; // nbyte
-    dispatch_from_frame(&mut efault_frame, Selector::Bsd(4));
+    dispatch_from_frame(&mut efault_frame, Route::Bsd { number: 4, arg_base: 0 });
     println!(
         "> syscall: synthetic write(bad ptr) -> x0={} (EFAULT={}) carry={}",
         efault_frame.x[0],
@@ -396,9 +565,229 @@ pub fn dispatch_selftest() {
     // --- Mach path: x16 = -28 (task_self_trap) ---
     let mut mach_frame = ArmSavedState64::zeroed();
     mach_frame.x[16] = (-28i64) as u64;
-    dispatch_from_frame(&mut mach_frame, Selector::Mach(28));
+    dispatch_from_frame(&mut mach_frame, Route::Mach { index: 28 });
     println!(
         "> syscall: synthetic Mach task_self_trap -> x0={:#x}",
         mach_frame.x[0]
     );
+}
+
+/// The one entry the vector code takes for an `svc` executed by EL0.
+///
+/// `svc_immediate` is the immediate field of the executed word, taken from
+/// `ESR_EL1[15:0]`. It is a parameter only so that a check can drive this entry
+/// with the same `x16` and different immediates; no rule, boundary case or table
+/// entry reads it
+/// (`mach_trap_dispatch/svc_dispatch_order.immediate_invariance`).
+pub fn dispatch_svc(frame: &mut ArmSavedState64, svc_immediate: u16) {
+    // The immediate is not an operand of the call: AArch64 `svc` records it in
+    // the syndrome and carries everything the entry needs in the registers.
+    let _ = svc_immediate;
+    let route = route(frame.x16(), frame.x0());
+    dispatch_from_frame(frame, route);
+}
+
+/// Everything one call may reveal about the path it took: the route (with the
+/// index or the syscall number it computed), the value written into `x0`, and
+/// whether the context resumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CallObservation {
+    path: spec::RouteOutcome,
+    x0: u64,
+    resumed: bool,
+}
+
+/// Run one call through [`dispatch_svc`] with a synthetic frame and record what
+/// it produced.
+fn observe_call(x16: u64, x0: u64, immediate: u16) -> CallObservation {
+    let path = outcome(x16, x0);
+    let mut frame = ArmSavedState64::zeroed();
+    frame.x[16] = x16;
+    frame.x[0] = x0;
+    frame.pc = 0x1_0000_0000;
+    crate::arch::clear_exit_request();
+    set_silent_exc(true);
+    dispatch_svc(&mut frame, immediate);
+    set_silent_exc(false);
+    let resumed = !crate::arch::exit_requested();
+    crate::arch::clear_exit_request();
+    CallObservation {
+        path,
+        x0: frame.x[0],
+        resumed,
+    }
+}
+
+/// `svc_dispatch_order.immediate_invariance`: the same `x16` under the several
+/// `svc` immediates of `vector_pairs` must take the same path, compute the same
+/// index or number, write the same value into `x0` and end the same way.
+///
+/// The pairs are generated from the record, so a rewritten sentence cannot change
+/// what is compared, and every observation is compared through the entry the
+/// vector code itself uses ([`dispatch_svc`]) rather than through the router
+/// alone: a path that read the immediate would show up here even though it does
+/// not show up in [`routing_selftest`].
+///
+/// The `EXC_SYSCALL` report of the third pair is expected and is printed by
+/// [`raise_exc_syscall`]; the observations compared below are the ones the record
+/// lists.
+///
+/// Returns `true` when every immediate of every pair produced one observation.
+pub fn immediate_invariance_selftest() -> bool {
+    println!("---------------------------------------------");
+    println!(
+        "[syscall] svc immediate invariance: {} pair(s) of x16 from immediate_invariance",
+        spec::IMMEDIATE_VECTORS.len()
+    );
+    println!(
+        "[syscall]   the two EXC_SYSCALL reports below are the second and third probe of a pair, not a fault"
+    );
+    let mut ok = true;
+    for (i, vector) in spec::IMMEDIATE_VECTORS.iter().enumerate() {
+        let mut reference: Option<CallObservation> = None;
+        let mut pair_ok = true;
+        for &immediate in vector.immediates {
+            let got = observe_call(vector.x16, 0x1234, immediate);
+            match reference {
+                None => {
+                    reference = Some(got);
+                    // The path must be the one the record's `path` field names.
+                    if got.path != vector.want {
+                        pair_ok = false;
+                        println!(
+                            "[syscall]   FAIL pair {} x16={:#018x} immediate {:#06x}: path {:?}, the record says {:?}",
+                            i + 1,
+                            vector.x16,
+                            immediate,
+                            got.path,
+                            vector.want
+                        );
+                    }
+                }
+                Some(want) => {
+                    if got != want {
+                        pair_ok = false;
+                        println!(
+                            "[syscall]   FAIL pair {} immediate {:#06x}: {:?} != {:?} (the immediate changed the call)",
+                            i + 1,
+                            immediate,
+                            got,
+                            want
+                        );
+                    }
+                }
+            }
+            println!(
+                "[syscall]   {} pair {} x16={:#018x} immediate {:#06x} -> {:?}, x0={:#x}, resumes={}",
+                if pair_ok { "ok  " } else { "FAIL" },
+                i + 1,
+                vector.x16,
+                immediate,
+                got.path,
+                got.x0,
+                got.resumed
+            );
+        }
+        ok &= pair_ok;
+    }
+    println!(
+        "[syscall] svc immediate invariance: {}",
+        if ok { "PASS" } else { "FAIL" }
+    );
+    ok
+}
+
+/// Check the router against `svc_dispatch_order.test_vectors` and the slot
+/// classification against the table's two index sets.
+///
+/// Every vector the record lists is evaluated with [`outcome`], so the decision
+/// order (platform entry first, then the two pre-table numbers, then the
+/// negative rule, then BSD), the 32-bit truncation and the zero boundary are all
+/// compared with the specification rather than with a second table written next
+/// to the implementation. The vector list itself is generated from
+/// `specs/mach_traps.jsonl` by `build.rs`.
+///
+/// Returns `true` when every vector and every invariant held.
+pub fn routing_selftest() -> bool {
+    println!("---------------------------------------------");
+    println!(
+        "[syscall] svc routing: x16 decides the path ({} vector(s) from svc_dispatch_order)",
+        spec::TEST_VECTORS.len()
+    );
+    let mut ok = true;
+    for v in spec::TEST_VECTORS.iter() {
+        // `x0` is irrelevant to every vector except the one that moves the
+        // syscall number there; a non-zero value proves the router reads it
+        // only on that path.
+        let got = outcome(v.x16, 0x1234);
+        let pass = got == v.want;
+        println!(
+            "[syscall]   {} x16={:#018x} -> {:?} (want {:?})",
+            if pass { "ok  " } else { "FAIL" },
+            v.x16,
+            got,
+            v.want
+        );
+        ok &= pass;
+    }
+
+    // The two index sets must cover 0..=INDEX_MAX exactly once, and no index
+    // may be reachable as a Mach trap without being in the populated set.
+    let mut seen = [0u8; spec::SLOT_COUNT as usize];
+    let mut coverage = true;
+    for i in spec::POPULATED_INDICES
+        .iter()
+        .chain(spec::UNPOPULATED_INDICES.iter())
+    {
+        if *i >= spec::SLOT_COUNT {
+            coverage = false;
+        } else {
+            seen[*i as usize] += 1;
+        }
+    }
+    coverage &= seen.iter().all(|&n| n == 1) && slot_class(0) == Slot::Unpopulated;
+    println!(
+        "[syscall]   {} index sets: {} populated + {} unpopulated partition 0..={}",
+        if coverage { "ok  " } else { "FAIL" },
+        spec::POPULATED_INDICES.len(),
+        spec::UNPOPULATED_INDICES.len(),
+        spec::INDEX_MAX
+    );
+    ok &= coverage;
+
+    // Every handler this kernel registered must sit in a populated slot: a
+    // handler behind an unpopulated index could never be reached.
+    let mut registered = 0usize;
+    let mut all_populated = true;
+    for index in 0..=spec::INDEX_MAX {
+        if lookup_mach(index).is_some() {
+            registered += 1;
+            if slot_class(index) != Slot::Populated {
+                all_populated = false;
+                println!(
+                    "[syscall]   FAIL handler registered for index {} outside populated_indices",
+                    index
+                );
+            }
+        }
+    }
+    println!(
+        "[syscall]   {} {} Mach handler(s) registered, all in populated_indices: {}",
+        if all_populated { "ok  " } else { "FAIL" },
+        registered,
+        all_populated
+    );
+    ok &= all_populated;
+    ok &= has_mach(26) && has_mach(28);
+
+    // The svc immediate takes no part in any of the rules above: the same `x16`
+    // under a different immediate must produce the same observation
+    // (`immediate_invariance`).
+    ok &= immediate_invariance_selftest();
+
+    println!(
+        "[syscall] svc routing: {}",
+        if ok { "PASS" } else { "FAIL" }
+    );
+    ok
 }

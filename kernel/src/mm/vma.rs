@@ -208,7 +208,31 @@ pub fn is_free(start: u64, end: u64) -> bool {
 
 /// Find the lowest page-aligned gap of at least `len` bytes, at or above
 /// `min_addr`. Returns the base address of the gap.
+///
+/// A gap that names any byte of the reserved commpage window is never returned
+/// (`commpage_ro_rules/second_page_contract.guard_region.automatic_allocation`),
+/// whatever the VMA table happens to hold: the window is skipped explicitly
+/// instead of relying on its own regions being recorded.
 pub fn find_free(min_addr: u64, len: u64) -> Option<u64> {
+    let size = ceil_page(len);
+    let mut from = min_addr;
+    loop {
+        let a = find_free_from(from, len)?;
+        if !super::commpage::names_window(a, a + size) {
+            return Some(a);
+        }
+        // The gap reaches into the window: continue above it. One iteration is
+        // enough, because a gap that starts at or above `WINDOW_END` cannot
+        // overlap the window.
+        if a >= super::commpage::WINDOW_END {
+            return None;
+        }
+        from = super::commpage::WINDOW_END;
+    }
+}
+
+/// [`find_free`] without the window exclusion, on an aligned `len`.
+fn find_free_from(min_addr: u64, len: u64) -> Option<u64> {
     let len = ceil_page(len);
     if len == 0 {
         return None;
