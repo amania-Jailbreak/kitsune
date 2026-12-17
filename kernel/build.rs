@@ -534,6 +534,10 @@ const DYLINKER_PATH: &str = "/usr/lib/dyld";
 /// `python`-free string constants used by the dylinker test program.
 const DYL_MSG: &[u8] = b"kitsune: dylinker started (embedded MH_DYLINKER)\n";
 const DYL_NAME: &[u8] = b"kern.ostype";
+/// The per-thread value the linker installs through the platform entry and reads
+/// back, to prove the entry is served inside a payload run
+/// (`mach_trap_dispatch/platform_entry`).
+const DYL_TP_VALUE: u64 = 0x0000_0001_6fe0_0f00;
 
 // Dylinker image layout (vmaddr 0 based, like a real linker image).
 const DYL_TEXT_VMADDR: u64 = 0x0;
@@ -1244,6 +1248,433 @@ struct ImmediateVector {
     want: RouteOutcome,
 }
 
+// ---------------------------------------------------------------------------
+// `mach_trap_dispatch/platform_entry`: the entry ordered rule 1 selects
+// ---------------------------------------------------------------------------
+//
+// The record details what happens *after* the marker matched: the operation
+// code in `x3`, the per-thread value, the return, and sixteen `test_vectors`
+// with their steps. They are emitted as a generated table so the boot self-test
+// evaluates the record's own steps rather than a transcribed copy, and so the
+// marker, the two operation codes and the retired set are the record's values
+// and not constants written next to the implementation.
+
+/// The operation one step of a `test_vectors` row performs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlatformWant {
+    /// Code 3: the thread's value goes to `x0`.
+    Read,
+    /// Code 2: `x0` is installed and keeps its value.
+    Install,
+    /// Code 2 whose value the address-space adjustment replaces with 0.
+    InstallAdjusted,
+    /// A retired or unassigned code: nothing changes.
+    NoOp,
+    /// Not this entry: the value is a Mach index that raises `EXC_SYSCALL`.
+    ExcSyscall(u32),
+}
+
+/// One step of one `test_vectors` row.
+struct PlatformStepSpec {
+    x16: u64,
+    x3: u64,
+    x0_in: u64,
+    immediate: u16,
+    want: PlatformWant,
+    /// The value the record names for `x0`, or `None` when the call does not
+    /// return and `x0` is therefore not defined.
+    x0_out: Option<u64>,
+    /// `precondition`'s `NZCV` bits, when the row names them.
+    nzcv: Option<u32>,
+}
+
+/// One `test_vectors` row.
+struct PlatformVectorSpec {
+    id: String,
+    /// The row needs two threads of one task (`per_thread_scope`).
+    multi_thread: bool,
+    steps: Vec<PlatformStepSpec>,
+}
+
+/// Everything the kernel needs from `mach_trap_dispatch/platform_entry`.
+struct PlatformSpec {
+    /// `selector.entry_marker.as_signed_32`.
+    marker: i32,
+    /// `selector.entry_marker.value`, the 32-bit pattern in a 64-bit `x16`.
+    marker_x16: u64,
+    /// `operation_codes` key whose `operation` reads the value.
+    op_read: u32,
+    /// `operation_codes` key whose `operation` installs the value.
+    op_install: u32,
+    /// `operation_codes` keys marked retired.
+    op_retired: Vec<u32>,
+    /// `selector.operation_selector.register` as a register number.
+    code_register: u32,
+    /// `boundary_cases` "trap number formed from 64 bits": each `x16` the
+    /// sentence names, with whether it reaches this entry.
+    shapes: Vec<(u64, bool)>,
+    vectors: Vec<PlatformVectorSpec>,
+}
+
+/// Every `0x…` token of a sentence, in the order the sentence names them.
+fn hex_tokens(text: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'0' && bytes[i + 1] == b'x' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && (bytes[i] as char).is_ascii_hexdigit() {
+                i += 1;
+            }
+            out.push(hex_prefix(&text[start..i]).expect("hex token"));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `precondition`'s `NZCV = 0b…` as the four flag bits of a saved `cpsr`
+/// (`N` is bit 31, then `Z`, `C`, `V`).
+fn nzcv_bits(text: &str) -> Option<u32> {
+    let at = text.find("NZCV = 0b")? + "NZCV = 0b".len();
+    let digits: Vec<char> = text[at..].chars().take(4).collect();
+    assert_eq!(digits.len(), 4, "NZCV at {at:?} is not four bits");
+    let mut v = 0u32;
+    for (i, c) in digits.iter().enumerate() {
+        match c {
+            '1' => v |= 1 << (31 - i),
+            '0' => {}
+            other => panic!("NZCV digit {other:?}"),
+        }
+    }
+    Some(v)
+}
+
+/// The operation a `test_vectors` step names in its `outcome` string.
+///
+/// The vocabulary is the record's own; each phrase starts with the operation it
+/// describes, so a rewriting of the surrounding prose cannot change what a step
+/// is compared against.
+fn platform_want_of(outcome: &str) -> PlatformWant {
+    if outcome.starts_with("read operation") {
+        PlatformWant::Read
+    } else if outcome.starts_with("install operation, adjusted") {
+        PlatformWant::InstallAdjusted
+    } else if outcome.starts_with("install operation") {
+        PlatformWant::Install
+    } else if outcome.starts_with("no operation") {
+        PlatformWant::NoOp
+    } else if outcome.starts_with("not this entry: order 4 with index ") {
+        PlatformWant::ExcSyscall(trailing_number(outcome))
+    } else {
+        panic!("platform_entry: unknown step outcome {outcome:?}")
+    }
+}
+
+/// Read `mach_trap_dispatch/platform_entry`.
+fn read_platform_spec(all: &[Json]) -> PlatformSpec {
+    let rec = record_named(all, "mach_trap_dispatch", "platform_entry");
+
+    // ---- the marker ------------------------------------------------------
+    let marker_x16 = rec
+        .dig(&["selector", "entry_marker", "value"])
+        .and_then(Json::as_str)
+        .and_then(hex_prefix)
+        .expect("platform_entry.selector.entry_marker.value");
+    let marker_signed = match rec.dig(&["selector", "entry_marker", "as_signed_32"]) {
+        Some(Json::Num(n)) if n.fract() == 0.0 => *n as i64,
+        other => panic!("platform_entry.selector.entry_marker.as_signed_32: {other:?}"),
+    };
+    assert_eq!(
+        marker_x16 as u32 as i32 as i64,
+        marker_signed,
+        "platform_entry: as_signed_32 is not the signed reading of the 32-bit marker"
+    );
+    assert_eq!(
+        rec.dig(&["selector", "entry_marker", "register"])
+            .and_then(Json::as_str),
+        Some("x16"),
+        "platform_entry: the marker is not carried in x16"
+    );
+    assert_eq!(
+        rec.dig(&["selector", "entry_marker", "width"])
+            .and_then(Json::as_str),
+        Some("low 32 bits"),
+        "platform_entry: the marker is not a 32-bit field"
+    );
+    // `interaction_with_other_rules`: rule 1 must stay before the generic
+    // negative rule, which is the only rule that can hide it.
+    let precede = rec
+        .dig(&["interaction_with_other_rules", "must_precede_order_4"])
+        .and_then(Json::as_str)
+        .expect("platform_entry.interaction_with_other_rules.must_precede_order_4");
+    assert!(
+        precede.starts_with("yes"),
+        "platform_entry: rule 1 no longer has to precede rule 4"
+    );
+    // Rule 1 of `svc_dispatch_order` must point at this record and name the same
+    // value, so the two records cannot drift apart.
+    let order = record_named(all, "mach_trap_dispatch", "svc_dispatch_order");
+    let rule1 = order
+        .get("ordered_rules")
+        .and_then(Json::as_arr)
+        .and_then(|r| r.first())
+        .expect("svc_dispatch_order.ordered_rules[0]");
+    assert_eq!(
+        rule1.get("detail_record").and_then(Json::as_str),
+        Some("mach_trap_dispatch/platform_entry"),
+        "svc_dispatch_order: rule 1 does not name platform_entry as its detail record"
+    );
+    let condition = rule1.get("condition").and_then(Json::as_str).expect("rule 1 condition");
+    assert!(
+        condition.contains(&marker_signed.to_string()),
+        "svc_dispatch_order: rule 1 does not name {marker_signed}"
+    );
+
+    // ---- the operation codes --------------------------------------------
+    let codes = rec
+        .get("operation_codes")
+        .and_then(Json::as_obj)
+        .expect("platform_entry.operation_codes");
+    let mut op_read: Option<u32> = None;
+    let mut op_install: Option<u32> = None;
+    let mut op_retired = Vec::new();
+    for (key, value) in codes {
+        // `value_source` is a sentence about the field, not a code.
+        let Some(operation) = value.get("operation").and_then(Json::as_str) else {
+            assert_eq!(
+                key, "value_source",
+                "operation_codes[{key}] is not a code and is not the field note"
+            );
+            continue;
+        };
+        if key == "other" {
+            // Every unassigned code is a no-op and is not an error.
+            assert!(
+                operation.contains("no operation"),
+                "platform_entry: the unassigned code is no longer a no-op"
+            );
+            assert_eq!(
+                value.get("rule").and_then(Json::as_str).map(|r| r.contains("not an error")),
+                Some(true),
+                "platform_entry: an unassigned code is no longer specified as not-an-error"
+            );
+            continue;
+        }
+        let code: u32 = key
+            .parse()
+            .unwrap_or_else(|_| panic!("operation_codes key {key:?} is not a number"));
+        if operation.starts_with("read") {
+            assert!(op_read.is_none(), "two operation codes read the value");
+            op_read = Some(code);
+        } else if operation.starts_with("install") {
+            assert!(op_install.is_none(), "two operation codes install the value");
+            op_install = Some(code);
+        } else if operation.starts_with("retired") {
+            op_retired.push(code);
+        } else {
+            panic!("operation_codes[{key}]: unknown operation {operation:?}");
+        }
+    }
+    op_retired.sort_unstable();
+    let op_read = op_read.expect("platform_entry: no read operation code");
+    let op_install = op_install.expect("platform_entry: no install operation code");
+    let code_register = {
+        let reg = rec
+            .dig(&["selector", "operation_selector", "register"])
+            .and_then(Json::as_str)
+            .expect("platform_entry.selector.operation_selector.register");
+        let digits: String = reg.chars().filter(|c| c.is_ascii_digit()).collect();
+        digits
+            .parse::<u32>()
+            .unwrap_or_else(|_| panic!("operation selector register {reg:?}"))
+    };
+    assert_eq!(
+        rec.dig(&["selector", "operation_selector", "width"])
+            .and_then(Json::as_str),
+        Some("low 32 bits"),
+        "platform_entry: the operation code is not a 32-bit field"
+    );
+
+    // ---- the shapes of "trap number formed from 64 bits" -----------------
+    let mut shapes = Vec::new();
+    for case in rec
+        .get("boundary_cases")
+        .and_then(Json::as_arr)
+        .expect("platform_entry.boundary_cases")
+    {
+        if case.get("case").and_then(Json::as_str) != Some("trap number formed from 64 bits") {
+            continue;
+        }
+        let effect = case.get("effect").and_then(Json::as_str).expect("case effect");
+        let (reaches, does_not) = effect.split_once(" while ").unwrap_or((effect, ""));
+        for x16 in hex_tokens(reaches) {
+            assert_eq!(
+                x16 as u32 as i32,
+                marker_signed as i32,
+                "the sentence puts {x16:#018x} on the reaching side, but its low 32 bits are not the marker"
+            );
+            shapes.push((x16, true));
+        }
+        for x16 in hex_tokens(does_not) {
+            assert_ne!(
+                x16 as u32 as i32,
+                marker_signed as i32,
+                "the sentence puts {x16:#018x} on the other side, but its low 32 bits are the marker"
+            );
+            shapes.push((x16, false));
+        }
+    }
+    assert!(
+        !shapes.is_empty(),
+        "platform_entry.boundary_cases no longer names the 64-bit shapes"
+    );
+
+    // ---- the test vectors -----------------------------------------------
+    let mut vectors = Vec::new();
+    for vector in rec
+        .get("test_vectors")
+        .and_then(Json::as_arr)
+        .expect("platform_entry.test_vectors")
+    {
+        let id = vector
+            .get("id")
+            .and_then(Json::as_str)
+            .expect("vector id")
+            .to_string();
+        // `precondition` is where a row names the flag state it starts from.
+        let nzcv = vector
+            .get("precondition")
+            .and_then(Json::as_str)
+            .and_then(nzcv_bits);
+        let mut steps = Vec::new();
+        let mut multi_thread = false;
+        for step in vector
+            .get("steps")
+            .and_then(Json::as_arr)
+            .expect("vector steps")
+        {
+            if step.get("thread").is_some() {
+                multi_thread = true;
+            }
+            let x16 = step.get("x16").and_then(Json::as_hex_str64).expect("step x16");
+            let x3 = step.get("x3").and_then(Json::as_hex_str64).expect("step x3");
+            let x0_in = step.get("x0_in").and_then(Json::as_hex_str64).expect("step x0_in");
+            let immediate = step
+                .get("svc_immediate")
+                .and_then(Json::as_hex)
+                .expect("step svc_immediate") as u16;
+            let outcome = step.get("outcome").and_then(Json::as_str).expect("step outcome");
+            let want = platform_want_of(outcome);
+            let x0_out = step
+                .get("x0_out")
+                .and_then(Json::as_str)
+                .and_then(hex_prefix);
+            let resume = step.get("resume").and_then(Json::as_str).expect("step resume");
+            match want {
+                PlatformWant::ExcSyscall(_) => {
+                    assert_eq!(
+                        resume, "none",
+                        "platform_entry: {id:?} says the EXC_SYSCALL step resumes"
+                    );
+                    assert!(
+                        x0_out.is_none(),
+                        "platform_entry: {id:?} names an x0 for a call that does not return"
+                    );
+                }
+                _ => {
+                    assert_eq!(
+                        resume, "svc word + 4",
+                        "platform_entry: {id:?} does not resume at svc + 4"
+                    );
+                    assert!(
+                        x0_out.is_some(),
+                        "platform_entry: {id:?} names no value for x0"
+                    );
+                }
+            }
+            steps.push(PlatformStepSpec {
+                x16,
+                x3,
+                x0_in,
+                immediate,
+                want,
+                x0_out,
+                nzcv,
+            });
+        }
+        assert!(!steps.is_empty(), "platform_entry: vector {id:?} has no steps");
+        vectors.push(PlatformVectorSpec {
+            id,
+            multi_thread,
+            steps,
+        });
+    }
+    assert!(
+        !vectors.is_empty(),
+        "platform_entry: the test vector list is missing"
+    );
+
+    // The rows a boundary case points at must be rows the record carries, so a
+    // case cannot claim coverage that is not there.
+    for case in rec
+        .get("boundary_cases")
+        .and_then(Json::as_arr)
+        .expect("platform_entry.boundary_cases")
+    {
+        for name in case
+            .get("vectors")
+            .and_then(Json::as_arr)
+            .unwrap_or(&[])
+        {
+            let name = name.as_str().expect("vector name");
+            assert!(
+                vectors.iter().any(|v| v.id == name),
+                "platform_entry: a boundary case names the vector {name:?}, which does not exist"
+            );
+        }
+    }
+
+    // The three behaviours the entry is checked for must be in the record: a
+    // caller with nothing special, a value next to the marker that is not this
+    // entry, and a marker with a non-zero upper half.
+    assert!(
+        !rec
+            .dig(&["caller_eligibility", "check_performed"])
+            .and_then(Json::as_str)
+            .expect("caller_eligibility.check_performed")
+            .starts_with("a credential"),
+        "platform_entry: the entry gained a caller check"
+    );
+    assert!(
+        vectors.iter().any(|v| v
+            .steps
+            .iter()
+            .any(|s| s.want == PlatformWant::ExcSyscall(0x7fff_ffff)
+                && s.x16 as u32 == marker_x16 as u32 + 1)),
+        "platform_entry: no vector covers the value next to the marker"
+    );
+    assert!(
+        vectors.iter().any(|v| v.steps.iter().any(|s| (s.x16 >> 32) != 0
+            && s.x16 as u32 as i32 == marker_signed as i32)),
+        "platform_entry: no vector covers a marker with a non-zero upper half"
+    );
+
+    PlatformSpec {
+        marker: marker_signed as i32,
+        marker_x16,
+        op_read,
+        op_install,
+        op_retired,
+        code_register,
+        shapes,
+        vectors,
+    }
+}
+
 /// Everything the kernel needs from `mach_traps.jsonl`.
 struct MachTrapSpec {
     populated: Vec<u32>,
@@ -1256,6 +1687,8 @@ struct MachTrapSpec {
     port_returning: Vec<u32>,
     /// `mach_trap_descriptor.slot_count` (128) as recorded by the index note.
     slot_count: u32,
+    /// `mach_trap_dispatch/platform_entry`: what ordered rule 1 selects.
+    platform: PlatformSpec,
 }
 
 fn read_mach_trap_spec() -> MachTrapSpec {
@@ -1391,6 +1824,8 @@ fn read_mach_trap_spec() -> MachTrapSpec {
         !vectors.is_empty(),
         "svc_dispatch_order: the test vector list is missing"
     );
+    let platform = read_platform_spec(&all);
+
     MachTrapSpec {
         populated,
         unpopulated,
@@ -1398,6 +1833,7 @@ fn read_mach_trap_spec() -> MachTrapSpec {
         immediate_vectors,
         port_returning,
         slot_count,
+        platform,
     }
 }
 
@@ -1441,7 +1877,9 @@ fn generate_mach_trap_spec(out_dir: &Path) -> MachTrapSpec {
     out.push_str("    /// The path the specification says it must take.\n    pub want: RouteOutcome,\n}\n\n");
     out.push_str("/// The path one `x16` selects (`svc_dispatch_order.ordered_rules`).\n");
     out.push_str("#[derive(Clone, Copy, PartialEq, Eq, Debug)]\npub enum RouteOutcome {\n");
-    out.push_str("    /// Rule 1: platform syscall entry; no normal return.\n    Platform,\n");
+    out.push_str(
+        "    /// Rule 1: platform syscall entry; the operation code is in `x3` and\n    /// the call returns to `svc + 4`.\n    Platform,\n",
+    );
     out.push_str("    /// Rule 2: `x0` = absolute time; the table is not consulted.\n    AbsoluteTime,\n");
     out.push_str("    /// Rule 3: `x0` = continuous time; the table is not consulted.\n    ContinuousTime,\n");
     out.push_str("    /// Rule 4: Mach trap table, `index = -trap_number`.\n    Mach(u32),\n");
@@ -1519,6 +1957,162 @@ fn generate_mach_trap_spec(out_dir: &Path) -> MachTrapSpec {
             "    ImmediateVector {{ x16: {:#018x}, immediates: &PAIR_{i}_IMMS, want: {} }},\n",
             v.x16,
             emit_outcome(&v.want)
+        ));
+    }
+    out.push_str("];\n\n");
+
+    // ---- `mach_trap_dispatch/platform_entry` ----
+    //
+    // The marker, the two operation codes and the retired set come from the
+    // record, so a change there changes the kernel's rule 1 with it.
+    let platform = &spec.platform;
+    out.push_str(&format!(
+        "/// `platform_entry.selector.entry_marker.as_signed_32`: the low 32 bits\n\
+         /// of `x16` read as a signed 32-bit integer, which is the value ordered\n\
+         /// rule 1 tests before the generic negative rule.\n\
+         pub const PLATFORM_MARKER: i32 = {};\n\n\
+         /// `platform_entry.selector.entry_marker.value` as a 64-bit `x16`.\n\
+         pub const PLATFORM_MARKER_X16: u64 = {:#018x};\n\n",
+        platform.marker, platform.marker_x16
+    ));
+    out.push_str(&format!(
+        "/// `platform_entry.operation_codes`: the code, in the low 32 bits of\n\
+         /// `x{}`, that reads the thread's value into `x0`.\n\
+         pub const PLATFORM_OP_READ: u32 = {};\n\n\
+         /// `platform_entry.operation_codes`: the code that installs the value\n\
+         /// in `x0`.\n\
+         pub const PLATFORM_OP_INSTALL: u32 = {};\n\n",
+        platform.code_register, platform.op_read, platform.op_install
+    ));
+    out.push_str(&format!(
+        "/// `platform_entry.operation_codes`: the retired codes, which are no-ops.\n\
+         pub const PLATFORM_OP_RETIRED: [u32; {}] = [{}];\n\n",
+        platform.op_retired.len(),
+        platform
+            .op_retired
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    out.push_str(&format!(
+        "/// `platform_entry.selector.operation_selector`: the register that carries\n\
+         /// the operation code.\n\
+         pub const PLATFORM_CODE_REGISTER: u32 = {};\n\n",
+        platform.code_register
+    ));
+    out.push_str(
+        "/// The operation one step of `platform_entry.test_vectors` performs.\n\
+         #[derive(Clone, Copy, PartialEq, Eq)]\n\
+         pub enum PlatformOp {\n\
+         \x20   /// Code 3: the thread's value was written into `x0`.\n\
+         \x20   Read,\n\
+         \x20   /// Code 2: the value in `x0` was installed and `x0` kept it.\n\
+         \x20   Install,\n\
+         \x20   /// Code 2 whose value the address-space adjustment stored as 0.\n\
+         \x20   InstallAdjusted,\n\
+         \x20   /// A retired or unassigned code: nothing was written at all.\n\
+         \x20   NoOp,\n\
+         \x20   /// Not this entry: a Mach index that raises `EXC_SYSCALL`.\n\
+         \x20   ExcSyscall(u32),\n\
+         }\n\n\
+         impl PlatformOp {\n\
+         \x20   /// The name the self-test prints for one step.\n\
+         \x20   pub fn name(self) -> &'static str {\n\
+         \x20       match self {\n\
+         \x20           PlatformOp::Read => \"read\",\n\
+         \x20           PlatformOp::Install => \"install\",\n\
+         \x20           PlatformOp::InstallAdjusted => \"install, adjusted\",\n\
+         \x20           PlatformOp::NoOp => \"no operation\",\n\
+         \x20           PlatformOp::ExcSyscall(_) => \"EXC_SYSCALL\",\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n\n\
+         /// One step of `platform_entry.test_vectors`.\n\
+         pub struct PlatformStep {\n\
+         \x20   /// The calling-convention register the step starts from.\n\
+         \x20   pub x16: u64,\n\
+         \x20   /// The operation code register.\n\
+         \x20   pub x3: u64,\n\
+         \x20   /// `x0` as the caller passes it.\n\
+         \x20   pub x0_in: u64,\n\
+         \x20   /// The `svc` immediate the row pairs with this step.\n\
+         \x20   pub immediate: u16,\n\
+         \x20   /// The operation the record says it performs.\n\
+         \x20   pub want: PlatformOp,\n\
+         \x20   /// The value the record names for `x0`, `None` when the call does not\n\
+         \x20   /// return and `x0` is not defined.\n\
+         \x20   pub x0_out: Option<u64>,\n\
+         \x20   /// The flag state the row's `precondition` names, if any.\n\
+         \x20   pub nzcv: Option<u32>,\n\
+         }\n\n\
+         /// One row of `platform_entry.test_vectors`.\n\
+         pub struct PlatformVector {\n\
+         \x20   /// The row's own `id`.\n\
+         \x20   pub id: &'static str,\n\
+         \x20   /// Its steps, in the order the record lists them.\n\
+         \x20   pub steps: &'static [PlatformStep],\n\
+         \x20   /// The row needs two threads of one task and is not evaluated here.\n\
+         \x20   pub multi_thread: bool,\n\
+         }\n\n",
+    );
+    let emit_op = |o: &PlatformWant| -> String {
+        match o {
+            PlatformWant::Read => "PlatformOp::Read".to_string(),
+            PlatformWant::Install => "PlatformOp::Install".to_string(),
+            PlatformWant::InstallAdjusted => "PlatformOp::InstallAdjusted".to_string(),
+            PlatformWant::NoOp => "PlatformOp::NoOp".to_string(),
+            PlatformWant::ExcSyscall(n) => format!("PlatformOp::ExcSyscall({n})"),
+        }
+    };
+    for (i, v) in platform.vectors.iter().enumerate() {
+        out.push_str(&format!(
+            "/// `platform_entry.test_vectors[{}]` = `{}`.\nconst PLATFORM_STEPS_{i}: [PlatformStep; {}] = [\n",
+            i,
+            v.id,
+            v.steps.len()
+        ));
+        for step in &v.steps {
+            out.push_str(&format!(
+                "    PlatformStep {{ x16: {:#018x}, x3: {:#018x}, x0_in: {:#018x}, immediate: {:#06x}, want: {}, x0_out: {}, nzcv: {} }},\n",
+                step.x16,
+                step.x3,
+                step.x0_in,
+                step.immediate,
+                emit_op(&step.want),
+                match step.x0_out {
+                    Some(v) => format!("Some({v:#018x})"),
+                    None => "None".to_string(),
+                },
+                match step.nzcv {
+                    Some(v) => format!("Some({v:#010x})"),
+                    None => "None".to_string(),
+                }
+            ));
+        }
+        out.push_str("];\n\n");
+    }
+    out.push_str(&format!(
+        "/// `platform_entry.test_vectors`, in the order the record lists them.\n\
+         pub const PLATFORM_VECTORS: [PlatformVector; {}] = [\n",
+        platform.vectors.len()
+    ));
+    for (i, v) in platform.vectors.iter().enumerate() {
+        out.push_str(&format!(
+            "    PlatformVector {{ id: {:?}, steps: &PLATFORM_STEPS_{i}, multi_thread: {} }},\n",
+            v.id, v.multi_thread
+        ));
+    }
+    out.push_str("];\n\n");
+    out.push_str(&format!(
+        "/// `platform_entry.boundary_cases` \"trap number formed from 64 bits\":\n\
+         /// each `x16` the sentence names and whether it reaches this entry.\n\
+         pub const PLATFORM_MARKER_SHAPES: [(u64, bool); {}] = [\n",
+        platform.shapes.len()
+    ));
+    for (x16, reaches) in &platform.shapes {
+        out.push_str(&format!(
+            "    ({x16:#018x}, {reaches}),\n"
         ));
     }
     out.push_str("];\n\n");
@@ -1721,6 +2315,7 @@ const COND_CS: u32 = 2;
 const COND_CC: u32 = 3;
 const COND_LO: u32 = 3;
 const COND_MI: u32 = 4;
+const COND_PL: u32 = 5;
 const COND_VS: u32 = 6;
 
 fn movz_x(rd: u32, imm: u16) -> u32 {
@@ -1746,6 +2341,10 @@ fn cmp_x_imm(rn: u32, imm: u16) -> u32 {
 }
 fn cmp_w_reg(rn: u32, rm: u32) -> u32 {
     0x6b00_001f | (rm << 16) | (rn << 5)
+}
+/// `mrs xt, tpidrro_el0`: the read-only thread pointer of the current thread.
+fn mrs_tpidrro_el0(rt: u32) -> u32 {
+    0xd53b_d060 | rt
 }
 fn ldr_x(rt: u32, rn: u32, off: u16) -> u32 {
     0xf940_0000 | (((off / 8) as u32) << 10) | (rn << 5) | rt
@@ -2056,6 +2655,28 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
     // without consulting the trap table (index 3 and index 4 are unpopulated).
     a.emit(movn_x(X16, 2)).emit(svc(0x80)).cbz(X0, "fail");
     a.emit(movn_x(X16, 3)).emit(svc(0x80)).cbz(X0, "fail");
+    // ---- rule 1: the platform entry, installed and read back ----
+    //
+    // A linker publishes its own thread pointer through the platform entry
+    // before it has done anything else, and reads it back to know where it is.
+    // The entry is served and returns to the word after the `svc` on every path
+    // (`mach_trap_dispatch/platform_entry`), so both calls appear in the trace
+    // and the linker continues; an implementation that ended the context here
+    // would stop at the first of them.
+    a.mov_imm(X16, PF_MARKER_X16)
+        .emit(movz_x(X3, 2)) // install
+        .mov_imm(X0, DYL_TP_VALUE)
+        .emit(svc(0x80))
+        .mov_imm(X9, DYL_TP_VALUE)
+        .emit(cmp_x_reg(X0, X9))
+        .bcond(COND_NE, "fail")
+        .mov_imm(X16, PF_MARKER_X16)
+        .emit(movz_x(X3, 3)) // read
+        .emit(movz_x(X0, 0))
+        .emit(svc(0x80))
+        .mov_imm(X9, DYL_TP_VALUE)
+        .emit(cmp_x_reg(X0, X9))
+        .bcond(COND_NE, "fail");
     // ---- open(linking path) through the embedded file table ----
     a.adr(X0, path_off as u64)
         .emit(movz_x(X1, 0))
@@ -2881,22 +3502,26 @@ fn undefined_test_program() -> Vec<u8> {
 // svc routing — the EL0 page `mach_trap_dispatch/svc_dispatch_order` needs
 // ---------------------------------------------------------------------------
 //
-// One page of EL0 code with five entry points. Every `svc` in it carries the
+// One page of EL0 code with four entry points. Every `svc` in it carries the
 // fixed immediate `0x80`, so a reader that took the trap number from the
 // immediate would route every one of these calls into syscall 128:
 //
 // ```asm
-// 0x000  positive path: the four usable routes, each observed
+// 0x000  positive path: the four usable routes and rule 1, each observed
 // 0x400  trap -30   -> EXC_SYSCALL 30   (index 30 is unpopulated)
 // 0x500  trap -200  -> EXC_SYSCALL 200  (above the 128-entry table)
 // 0x600  trap -60   -> EXC_SYSCALL 60   (populated slot this kernel lacks)
-// 0x700  x16 = 0x80000000 -> platform syscall entry, no normal return
 // ```
 //
-// The four fatal blocks each store 7 first and 0xdead afterwards: a route that
+// The three fatal blocks each store 7 first and 0xdead afterwards: a route that
 // wrongly returns puts 0xdead in the slot, and a route that ends the context
 // leaves the 7, which is what "does not resume after the instruction" means for
 // an observer outside the kernel.
+//
+// The platform syscall entry that ordered rule 1 selects is a *served* call and
+// returns, so it is not one of the fatal blocks: the positive path issues one
+// and observes its result. Its operations, its per-thread value and its
+// `TPIDRRO_EL0` agreement are the subject of `platform_test_program` below.
 
 /// Observation page: one page after the code page (same convention as the
 /// `EC` 0 page).
@@ -2909,8 +3534,6 @@ const SVC_ENTRY_UNPOPULATED: u16 = 0x400;
 const SVC_ENTRY_RANGE: u16 = 0x500;
 /// Entry point of the populated-but-unimplemented case (`x16 = -60`).
 const SVC_ENTRY_UNIMPL: u16 = 0x600;
-/// Entry point of the platform-entry case (`x16 = 0x80000000`).
-const SVC_ENTRY_PLATFORM: u16 = 0x700;
 /// Entry point of the block that forces the five port-returning traps to fail
 /// by exhausting the namespace (`svc_run::ENTRY_PORT_FAIL` must match).
 const SVC_ENTRY_PORT_FAIL: u16 = 0x800;
@@ -2925,6 +3548,9 @@ const SVC_OBS_CONT_TIME: u16 = 0x28;
 const SVC_OBS_BSD_FROM_X0: u16 = 0x30;
 const SVC_OBS_BSD_26: u16 = 0x38;
 const SVC_OBS_BSD_HIGH_X16: u16 = 0x40;
+/// Rule 1 served from EL0: the read operation of a thread that installed no
+/// value answers 0.
+const SVC_OBS_PLATFORM_READ: u16 = 0x48;
 /// Slot a fatal block writes its marker into before its trap number.
 const SVC_OBS_REACHED: u16 = 0x90;
 /// Slots of the port-trap failure block: the value each of the five
@@ -3019,6 +3645,16 @@ fn svc_test_program() -> Vec<u8> {
     a.mov_imm(X16, 0x8000_0000_0000_0000)
         .emit(svc(0x80))
         .emit(str_x(X0, X21, SVC_OBS_BSD_HIGH_X16))
+        .bcond(COND_CC, "fail");
+    // (10) x16 low 32 bits = 0x80000000: ordered rule 1, the platform entry.
+    // It is served and returns, so the store after the `svc` runs; the read of a
+    // thread that has installed nothing answers 0 in x0 and the flags are
+    // untouched (`platform_entry`, `test_vectors.flags_preserved`).
+    a.mov_imm(X16, 0x0000_0000_8000_0000)
+        .emit(movz_x(3, 3)) // x3 = 3: the read operation
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, SVC_OBS_PLATFORM_READ))
+        .cbnz(X0, "fail")
         .bcond(COND_CC, "fail")
         .emit(movz_x(X0, 0))
         .emit(movz_x(X16, 1))
@@ -3109,11 +3745,6 @@ fn svc_test_program() -> Vec<u8> {
         // it, so it is treated as unregistered rather than answered with a
         // status value.
         (SVC_ENTRY_UNIMPL, vec![movn_x(X16, 59), svc(0x80)]),
-        // x16 low 32 bits = 0x80000000: the platform entry number.
-        (
-            SVC_ENTRY_PLATFORM,
-            vec![movz_x(X16, 0), movk_x(X16, 0x8000, 16), svc(0x80)],
-        ),
     ] {
         let block = fatal_block(base as u64, &words);
         assert!(block.len() <= 0x100);
@@ -3124,14 +3755,13 @@ fn svc_test_program() -> Vec<u8> {
 }
 
 /// The trap index each fatal block carries in `x16`, for the run side.
-const SVC_FATAL_CASES: [(u16, u16, u32, &str); 4] = [
+const SVC_FATAL_CASES: [(u16, u16, u32, &str); 3] = [
     // (entry point, `movn` immediate, index the exception code carries, label).
     // `movn x16, imm` produces `~imm`, so a trap number of `-index` is built
     // with `index - 1`.
     (SVC_ENTRY_UNPOPULATED, 29, 30, "unpopulated slot (index 30)"),
     (SVC_ENTRY_RANGE, 199, 200, "above the table (index 200)"),
     (SVC_ENTRY_UNIMPL, 59, 60, "populated but not implemented (index 60)"),
-    (SVC_ENTRY_PLATFORM, 0, 0x8000_0000, "platform syscall entry"),
 ];
 
 /// Build-time check of the svc page: every `svc` in it carries the fixed
@@ -3163,16 +3793,10 @@ fn verify_svc_test(page: &[u8]) {
     let at = |entry: u16, off: u16| -> u32 { words[(entry + off) as usize / 4] };
     // Each fatal block: `adr`, `movz`, `str`, then the two words that set x16
     // and trap (three for the platform number, which needs a `movz` + `movk`).
-    for (entry, x16_movn, index, _why) in SVC_FATAL_CASES {
+    for (entry, x16_movn, _index, _why) in SVC_FATAL_CASES {
         let first = at(entry, 0x0c);
-        if index == 0x8000_0000 {
-            assert_eq!(first, movz_x(16, 0), "platform block does not clear x16");
-            assert_eq!(at(entry, 0x10), movk_x(16, 0x8000, 16));
-            assert_eq!(at(entry, 0x14), svc(0x80));
-        } else {
-            assert_eq!(first, movn_x(16, x16_movn), "block {entry:#x} sets x16 wrong");
-            assert_eq!(at(entry, 0x10), svc(0x80));
-        }
+        assert_eq!(first, movn_x(16, x16_movn), "block {entry:#x} sets x16 wrong");
+        assert_eq!(at(entry, 0x10), svc(0x80));
         // The marker stores bracket the trap number, so a call that returns
         // overwrites 7 with 0xdead.
         assert_eq!(at(entry, 0x04), movz_x(9, SVC_REACHED_MARKER as u16));
@@ -3189,6 +3813,464 @@ fn verify_svc_test(page: &[u8]) {
             .windows(2)
             .any(|w| w == [movz_x(16, SVC_BSD_NUMBER_26), svc(0x80)]),
         "the positive block never issues BSD number 26 through x16"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// platform syscall entry — the EL0 page `mach_trap_dispatch/platform_entry`
+// needs
+// ---------------------------------------------------------------------------
+//
+// One page of EL0 code with two entry points, plus the page it observes:
+//
+// ```asm
+// 0x000  the returning cases, each observed in the page next to the code
+// 0x400  x16 low 32 bits = 0x80000001 -> EXC_SYSCALL 2147483647, no return
+// ```
+//
+// The block at 0x000 runs in an ordinary EL0 context: it carries no credential,
+// no signature and no attribute the kernel could act on, so every result it
+// observes is what a third-party process observes as well
+// (`caller_eligibility.check_performed`: none). It proves, in one exception
+// round trip per call:
+//
+// * the operation codes: 3 reads into `x0`, 2 installs the 64 bits of `x0` and
+//   leaves `x0` alone, 0/1/5 and a code carried only in the upper half of `x3`
+//   change nothing at all;
+// * the per-thread value: `MRS Xt, TPIDRRO_EL0` at EL0 reports what the install
+//   stored and what the read reports, including `0` for a thread that has
+//   installed nothing and `0` after an install that the address-space
+//   adjustment replaced;
+// * the marker: the upper 32 bits of `x16` take no part in the decision, so
+//   `0x0000000180000000`, `0xFFFFFFFF80000000` and `0x7FFFFFFF80000000` reach
+//   the same entry;
+// * the return: every call resumes at the word after the `svc`, which is what
+//   makes the store that follows each one execute;
+// * `flags_preserved`: with `NZCV = 0b1010` in place before the word, all four
+//   bits are still `1010` after a read and after an install;
+// * every register the entry may not write, including `fp` and `lr`, still holds
+//   the value it held before the block.
+//
+// The block at 0x400 is the value next to the marker: `0x80000001` is negative
+// but is not `-2147483648`, so ordered rule 4 forms trap index 2147483647, which
+// is outside the 128-entry table, and the call does not return
+// (`boundary_cases[1]`, vector `next_value_after_the_marker`).
+
+/// Observation page of the platform-entry block: one page after the code.
+const PF_OBS: u64 = 0x1000;
+/// Entry point of the returning cases.
+const PF_ENTRY_MAIN: u16 = 0x000;
+/// Entry point of the `x16 = 0x80000001` case.
+const PF_ENTRY_NEXT: u16 = 0x400;
+/// The marker in the low 32 bits of `x16` (`selector.entry_marker.value`).
+const PF_MARKER_X16: u64 = 0x0000_0000_8000_0000;
+
+/// Observation slots (must match `platform_run`).
+const PF_OBS_READ_EMPTY: u16 = 0x00;
+const PF_OBS_PTR_EMPTY: u16 = 0x08;
+const PF_OBS_INSTALL_X0: u16 = 0x10;
+const PF_OBS_PTR_INSTALLED: u16 = 0x18;
+const PF_OBS_READ_INSTALLED: u16 = 0x20;
+const PF_OBS_NOOP0_X0: u16 = 0x28;
+const PF_OBS_NOOP1_X0: u16 = 0x30;
+const PF_OBS_NOOP5_X0: u16 = 0x38;
+const PF_OBS_CODE_HI_X0: u16 = 0x40;
+const PF_OBS_CODE_LO_X0: u16 = 0x48;
+const PF_OBS_HIGH_A_X0: u16 = 0x50;
+const PF_OBS_HIGH_B_X0: u16 = 0x58;
+const PF_OBS_HIGH_C_X0: u16 = 0x60;
+const PF_OBS_BIG_X0: u16 = 0x68;
+const PF_OBS_BIG_READ: u16 = 0x70;
+const PF_OBS_BIG_PTR: u16 = 0x78;
+const PF_OBS_FLAGS: u16 = 0x80;
+const PF_OBS_SENTINELS: u16 = 0x88;
+const PF_OBS_REACHED: u16 = 0x90;
+const PF_OBS_DONE: u16 = 0x98;
+
+/// Sentinel each register the entry may not write starts from.
+const PF_SENTINEL_1: u16 = 0x11;
+const PF_SENTINEL_2: u16 = 0x22;
+const PF_SENTINEL_4: u16 = 0x44;
+const PF_SENTINEL_5: u16 = 0x55;
+const PF_SENTINEL_6: u16 = 0x66;
+const PF_SENTINEL_7: u16 = 0x77;
+const PF_SENTINEL_8: u16 = 0x88;
+const PF_SENTINEL_FP: u16 = 0x99;
+const PF_SENTINEL_LR: u16 = 0xaa;
+
+/// The value the first install stores, and the one `x0` carries into it.
+const PF_INSTALL_1: u64 = 0x0000_0001_6fe0_0f00;
+/// The value the install issued through the sign-extended marker stores.
+const PF_INSTALL_2: u64 = 0x0000_0001_6fe0_0f10;
+/// The value the install of the flag check stores.
+const PF_INSTALL_3: u64 = 0x0000_0001_6fe0_0f20;
+/// Junk `x0` values: each is distinct, so "x0 was not written" is visible.
+const PF_JUNK_1: u64 = 0x1111_1111_1111_1111;
+const PF_JUNK_2: u64 = 0x2222_2222_2222_2222;
+const PF_JUNK_3: u64 = 0x3333_3333_3333_3333;
+const PF_JUNK_4: u64 = 0x4444_4444_4444_4444;
+const PF_JUNK_5: u64 = 0x5555_5555_5555_5555;
+const PF_JUNK_6: u64 = 0x6666_6666_6666_6666;
+/// A `x3` whose low 32 bits are 3 and whose upper half is junk: the code is the
+/// low half (`operation_codes.value_source`), so this is a read.
+const PF_CODE_JUNKED: u64 = 0x1234_5678_0000_0003;
+/// A `x3` that carries 3 only in its upper half: the low 32 bits are 0, so this
+/// is a no-op and the read operation is not performed.
+const PF_CODE_UPPER: u64 = 0x0000_0003_0000_0000;
+/// The value next to the marker, built from 32 bits.
+const PF_NEXT_X16: u64 = 0x0000_0000_8000_0001;
+
+/// Marker a block stores before a call that must not return.
+const PF_REACHED_MARKER: u16 = 7;
+/// What the same slot holds if the call returns after all.
+const PF_FELL_THROUGH: u16 = 0xdead;
+/// Marker stored once the four flag bits survived a read and an install.
+const PF_FLAGS_MARKER: u16 = 0xb10c;
+/// Marker stored once every sentinel register survived the block.
+const PF_SENTINEL_MARKER: u16 = 0x5e27;
+/// Marker stored by the last instruction of the returning block.
+const PF_DONE_MARKER: u16 = 0x5a5a;
+
+/// Build one page of EL0 code for the platform syscall entry.
+fn platform_test_program() -> Vec<u8> {
+    const X0: u32 = 0;
+    const X1: u32 = 1;
+    const X2: u32 = 2;
+    const X3: u32 = 3;
+    const X4: u32 = 4;
+    const X5: u32 = 5;
+    const X6: u32 = 6;
+    const X7: u32 = 7;
+    const X8: u32 = 8;
+    const X9: u32 = 9;
+    const X16: u32 = 16;
+    const X21: u32 = 21;
+    const X22: u32 = 22;
+    const X23: u32 = 23;
+    const FP: u32 = 29;
+    const LR: u32 = 30;
+
+    let mut page = vec![0u8; 4096];
+
+    // ---- 0x000: the returning cases ----
+    let mut a = Asm::new(PF_ENTRY_MAIN as u64);
+    a.adr(X21, PF_OBS);
+    // The registers the entry may not write (`argument_registers`): x1, x2,
+    // x4..x8, and the two frame fields a copy of them could reach.
+    a.emit(movz_x(X1, PF_SENTINEL_1))
+        .emit(movz_x(X2, PF_SENTINEL_2))
+        .emit(movz_x(X4, PF_SENTINEL_4))
+        .emit(movz_x(X5, PF_SENTINEL_5))
+        .emit(movz_x(X6, PF_SENTINEL_6))
+        .emit(movz_x(X7, PF_SENTINEL_7))
+        .emit(movz_x(X8, PF_SENTINEL_8))
+        .emit(movz_x(FP, PF_SENTINEL_FP))
+        .emit(movz_x(LR, PF_SENTINEL_LR));
+
+    // (1) read: the thread has installed nothing, so x0 becomes 0 even though
+    //     the caller passed a value, and the store after the svc runs.
+    a.mov_imm(X16, PF_MARKER_X16)
+        .emit(movz_x(X3, 3))
+        .mov_imm(X0, PF_JUNK_1)
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, PF_OBS_READ_EMPTY))
+        .cbnz(X0, "fail");
+
+    // (2) the same thread's own read of TPIDRRO_EL0 agrees: 0.
+    a.emit(mrs_tpidrro_el0(X9))
+        .emit(str_x(X9, X21, PF_OBS_PTR_EMPTY))
+        .cbnz(X9, "fail");
+
+    // (3) install: x0 keeps the 64 bits the caller passed.
+    a.mov_imm(X16, PF_MARKER_X16)
+        .emit(movz_x(X3, 2))
+        .mov_imm(X0, PF_INSTALL_1)
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, PF_OBS_INSTALL_X0))
+        .mov_imm(X9, PF_INSTALL_1)
+        .emit(cmp_x_reg(X0, X9))
+        .bcond(COND_NE, "fail");
+
+    // (4) the install is visible at EL0 at once, through the register.
+    a.emit(mrs_tpidrro_el0(X9))
+        .emit(str_x(X9, X21, PF_OBS_PTR_INSTALLED))
+        .mov_imm(X9, PF_INSTALL_1)
+        .emit(mrs_tpidrro_el0(X22))
+        .emit(cmp_x_reg(X22, X9))
+        .bcond(COND_NE, "fail")
+        .emit(movz_x(X22, 0));
+
+    // (5) read: x0 becomes the installed value.
+    a.mov_imm(X16, PF_MARKER_X16)
+        .emit(movz_x(X3, 3))
+        .mov_imm(X0, PF_JUNK_2)
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, PF_OBS_READ_INSTALLED))
+        .mov_imm(X9, PF_INSTALL_1)
+        .emit(cmp_x_reg(X0, X9))
+        .bcond(COND_NE, "fail");
+
+    // (6)..(8) the retired codes 0 and 1 and the unassigned code 5: no
+    // register changes at all, so x0 still holds the junk the caller passed -
+    // which a read could not have left there.
+    for (code, junk, slot) in [
+        (0u16, PF_JUNK_3, PF_OBS_NOOP0_X0),
+        (1, PF_JUNK_4, PF_OBS_NOOP1_X0),
+        (5, PF_JUNK_5, PF_OBS_NOOP5_X0),
+    ] {
+        a.mov_imm(X16, PF_MARKER_X16)
+            .emit(movz_x(X3, code))
+            .mov_imm(X0, junk)
+            .emit(svc(0x80))
+            .emit(str_x(X0, X21, slot))
+            .mov_imm(X9, junk)
+            .emit(cmp_x_reg(X0, X9))
+            .bcond(COND_NE, "fail");
+    }
+
+    // (9) a code that sits only in the upper half of x3 is code 0: no-op.
+    a.mov_imm(X16, PF_MARKER_X16)
+        .mov_imm(X3, PF_CODE_UPPER)
+        .mov_imm(X0, PF_JUNK_6)
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, PF_OBS_CODE_HI_X0))
+        .mov_imm(X9, PF_JUNK_6)
+        .emit(cmp_x_reg(X0, X9))
+        .bcond(COND_NE, "fail");
+
+    // (10) junk in the upper half with 3 in the low half is still a read.
+    a.mov_imm(X16, PF_MARKER_X16)
+        .mov_imm(X3, PF_CODE_JUNKED)
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, PF_OBS_CODE_LO_X0))
+        .mov_imm(X9, PF_INSTALL_1)
+        .emit(cmp_x_reg(X0, X9))
+        .bcond(COND_NE, "fail");
+
+    // (11) upper 32 bits of x16 non-zero, low 32 bits the marker: a read.
+    a.mov_imm(X16, 0x0000_0001_8000_0000)
+        .emit(movz_x(X3, 3))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, PF_OBS_HIGH_A_X0))
+        .mov_imm(X9, PF_INSTALL_1)
+        .emit(cmp_x_reg(X0, X9))
+        .bcond(COND_NE, "fail");
+
+    // (12) the sign-extended form of the marker reaches the same entry: an
+    // install of a second value, which keeps x0.
+    a.mov_imm(X16, 0xffff_ffff_8000_0000)
+        .emit(movz_x(X3, 2))
+        .mov_imm(X0, PF_INSTALL_2)
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, PF_OBS_HIGH_B_X0))
+        .mov_imm(X9, PF_INSTALL_2)
+        .emit(cmp_x_reg(X0, X9))
+        .bcond(COND_NE, "fail");
+
+    // (13) a positive upper half with the marker below it: a read of the value
+    // step (12) stored.
+    a.mov_imm(X16, 0x7fff_ffff_8000_0000)
+        .emit(movz_x(X3, 3))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, PF_OBS_HIGH_C_X0))
+        .mov_imm(X9, PF_INSTALL_2)
+        .emit(cmp_x_reg(X0, X9))
+        .bcond(COND_NE, "fail");
+
+    // (14) an install above the highest address the task's address space can
+    // hold is stored as 0, silently; x0 still keeps the passed value.
+    a.mov_imm(X16, PF_MARKER_X16)
+        .emit(movz_x(X3, 2))
+        .emit(movn_x(X0, 0))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, PF_OBS_BIG_X0))
+        .emit(movn_x(X9, 0))
+        .emit(cmp_x_reg(X0, X9))
+        .bcond(COND_NE, "fail");
+
+    // (15) the read now answers 0, and so does the thread's own register.
+    a.mov_imm(X16, PF_MARKER_X16)
+        .emit(movz_x(X3, 3))
+        .emit(svc(0x80))
+        .emit(str_x(X0, X21, PF_OBS_BIG_READ))
+        .cbnz(X0, "fail")
+        .emit(mrs_tpidrro_el0(X9))
+        .emit(str_x(X9, X21, PF_OBS_BIG_PTR))
+        .cbnz(X9, "fail");
+
+    // (16) every register the entry may not write still holds its sentinel.
+    for (reg, sentinel) in [
+        (X1, PF_SENTINEL_1),
+        (X2, PF_SENTINEL_2),
+        (X4, PF_SENTINEL_4),
+        (X5, PF_SENTINEL_5),
+        (X6, PF_SENTINEL_6),
+        (X7, PF_SENTINEL_7),
+        (X8, PF_SENTINEL_8),
+        (FP, PF_SENTINEL_FP),
+        (LR, PF_SENTINEL_LR),
+    ] {
+        a.emit(cmp_x_imm(reg, sentinel)).bcond(COND_NE, "fail");
+    }
+    a.emit(movz_x(X9, PF_SENTINEL_MARKER))
+        .emit(str_x(X9, X21, PF_OBS_SENTINELS));
+
+    // (17) flags_preserved: NZCV = 0b1010 immediately before the word is still
+    // 0b1010 after a read and after an install, carry bit included. `cmp x22,
+    // x23` with x22 = 0x8000000000000000 and x23 = 0 is exactly N=1 Z=0 C=1 V=0.
+    a.mov_imm(X22, 0x8000_0000_0000_0000)
+        .emit(movz_x(X23, 0))
+        .emit(cmp_x_reg(X22, X23))
+        .mov_imm(X16, PF_MARKER_X16)
+        .emit(movz_x(X3, 3))
+        .emit(svc(0x80))
+        .emit(movz_x(X3, 2))
+        .mov_imm(X0, PF_INSTALL_3)
+        .emit(svc(0x80))
+        .bcond(COND_CC, "fail") // C still set
+        .bcond(COND_EQ, "fail") // Z still clear
+        .bcond(COND_PL, "fail") // N still set
+        .bcond(COND_VS, "fail") // V still clear
+        .emit(movz_x(X9, PF_FLAGS_MARKER))
+        .emit(str_x(X9, X21, PF_OBS_FLAGS));
+
+    // (18) done: the last store proves the last svc returned to the word after
+    // it, then the context exits 0.
+    a.emit(movz_x(X9, PF_DONE_MARKER))
+        .emit(str_x(X9, X21, PF_OBS_DONE))
+        .emit(movz_x(0, 0))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    a.label("fail");
+    a.emit(movz_x(0, 1))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let main = a.finish();
+    assert!(
+        main.len() * 4 <= (PF_ENTRY_NEXT - PF_ENTRY_MAIN) as usize,
+        "the platform-entry block does not fit below {PF_ENTRY_NEXT:#x}"
+    );
+    put(&mut page, PF_ENTRY_MAIN as usize, &words_bytes(&main));
+
+    // ---- 0x400: the value next to the marker ----
+    let mut a = Asm::new(PF_ENTRY_NEXT as u64);
+    a.adr(X21, PF_OBS)
+        .emit(movz_x(X9, PF_REACHED_MARKER))
+        .emit(str_x(X9, X21, PF_OBS_REACHED))
+        .mov_imm(X16, PF_NEXT_X16)
+        .emit(movz_x(X3, 3))
+        .emit(svc(0x80))
+        .emit(movz_x(X9, PF_FELL_THROUGH))
+        .emit(str_x(X9, X21, PF_OBS_REACHED))
+        .emit(movz_x(0, 0))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let next = a.finish();
+    assert!(
+        next.len() * 4 <= 0x1000 - PF_ENTRY_NEXT as usize,
+        "the x16 = 0x80000001 block does not fit on the page"
+    );
+    put(&mut page, PF_ENTRY_NEXT as usize, &words_bytes(&next));
+
+    page
+}
+
+/// Build-time check of the platform-entry page.
+///
+/// It re-derives the three properties the page is supposed to exercise, so a
+/// page that stopped exercising one of them fails the build instead of passing a
+/// run it no longer covers: every `svc` carries the fixed immediate, the marker
+/// shapes are issued through one `movz` + `movk`, and each operation code the
+/// record names appears next to the `svc` that uses it.
+fn verify_platform_test(page: &[u8]) {
+    assert_eq!(page.len(), 4096, "the platform-entry page must be one page");
+    let words: Vec<u32> = page
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let at = |entry: u16, off: u16| -> u32 { words[(entry + off) as usize / 4] };
+    let main_words: Vec<u32> = {
+        let start = PF_ENTRY_MAIN as usize / 4;
+        let end = PF_ENTRY_NEXT as usize / 4;
+        words[start..end].iter().copied().take_while(|w| *w != 0).collect()
+    };
+
+    // Every `svc` on the page is `svc #0x80`: the immediate takes no part in the
+    // entry (`selector.svc_immediate`).
+    let mut svcs = 0usize;
+    for (i, w) in words.iter().enumerate() {
+        if w & 0xffe0_001f == 0xd400_0001 {
+            assert_eq!(*w, svc(0x80), "word {i} is an svc with another immediate");
+            svcs += 1;
+        }
+    }
+    assert!(svcs >= 15, "the page carries only {svcs} svc words");
+
+    // The block starts by pointing x21 at the observation page.
+    let obs_off = (((PF_OBS - PF_ENTRY_MAIN as u64) >> 2) as u32) & 0x1f_ffff;
+    assert_eq!(
+        at(PF_ENTRY_MAIN, 0),
+        0x1000_0000 | (obs_off << 5) | 21,
+        "the block does not point x21 at its observation page"
+    );
+
+    // Every operation code the record names appears at least once: the two
+    // operations and the codes that must be no-ops.
+    for code in [0u16, 1, 2, 3, 5] {
+        assert!(
+            main_words.contains(&movz_x(3, code)),
+            "the block never issues operation code {code}"
+        );
+    }
+
+    // The marker is issued as `movz x16, #0` + `movk x16, #0x8000, lsl #16`, and
+    // the three shapes of `boundary_cases[4]` with a non-zero upper half are all
+    // on the page.
+    let marker = [movz_x(16, 0), movk_x(16, 0x8000, 16)];
+    assert!(
+        main_words.windows(2).any(|w| w == marker),
+        "the block never builds the marker 0x80000000 in x16"
+    );
+    for shape in [0x0000_0001_8000_0000u64, 0xffff_ffff_8000_0000, 0x7fff_ffff_8000_0000] {
+        let words_shape = {
+            let mut v = vec![movz_x(16, (shape & 0xffff) as u16)];
+            for shift in 1..4u32 {
+                let half = ((shape >> (16 * shift)) & 0xffff) as u16;
+                if half != 0 {
+                    v.push(movk_x(16, half, shift * 16));
+                }
+            }
+            v
+        };
+        assert!(
+            main_words.windows(words_shape.len()).any(|w| w == words_shape),
+            "the block never issues x16 = {shape:#018x}"
+        );
+    }
+
+    // `TPIDRRO_EL0` is read at EL0 at least three times (before any install,
+    // after an install, and after the adjusted install).
+    let mrs = main_words
+        .iter()
+        .filter(|w| **w & !0x1f == mrs_tpidrro_el0(0))
+        .count();
+    assert!(mrs >= 3, "the block reads TPIDRRO_EL0 only {mrs} time(s)");
+
+    // The next value after the marker is issued as its own block.
+    let next_head = [movn_x(0, 0)];
+    let _ = next_head;
+    assert_eq!(
+        at(PF_ENTRY_NEXT, 0x0c),
+        movz_x(16, 1),
+        "the x16 = 0x80000001 block does not build the value"
+    );
+    assert_eq!(
+        at(PF_ENTRY_NEXT, 0x10),
+        movk_x(16, 0x8000, 16),
+        "the x16 = 0x80000001 block does not build the value"
     );
 }
 
@@ -4831,6 +5913,13 @@ fn main() {
     let path = out_dir.join("svc_test.bin");
     fs::write(&path, &svc_page).expect("write svc_test.bin");
     println!("cargo:svc_test={}", path.display());
+
+    // ---- platform syscall entry: the page rule 1 runs from EL0 ----
+    let platform_page = platform_test_program();
+    verify_platform_test(&platform_page);
+    let path = out_dir.join("platform_test.bin");
+    fs::write(&path, &platform_page).expect("write platform_test.bin");
+    println!("cargo:platform_test={}", path.display());
 
     // ---- the dispatch table and the two structured inventories ----
     verify_structured_dispatch();

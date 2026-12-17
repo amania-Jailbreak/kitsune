@@ -36,6 +36,12 @@ pub unsafe fn run_user(
     envp: u64,
     apple: u64,
 ) {
+    // A newly created thread holds no per-thread value
+    // (`mach_traps.jsonl`, `mach_trap_dispatch/platform_entry.per_thread_pointer`
+    // `initial` = 0). The storage of that value is `TPIDRRO_EL0`, so the new
+    // context starts from 0 and its first read of the register agrees with the
+    // platform entry's read operation.
+    cpu::write_tpidrro_el0(0);
     enter_user(entry, user_sp, argc, argv, envp, apple);
 }
 

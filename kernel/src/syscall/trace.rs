@@ -42,6 +42,10 @@ pub struct Counters {
     pub bsd_missing: u32,
     pub mach_calls: u32,
     pub mach_missing: u32,
+    /// Calls of the platform syscall entry. They are counted here and nowhere
+    /// else: `platform_entry.entry_purpose.table_use` says the call is counted
+    /// neither as a Mach trap nor as a BSD syscall.
+    pub platform_calls: u32,
     pub faults: u32,
 }
 
@@ -59,6 +63,7 @@ static mut COUNTERS: Counters = Counters {
     bsd_missing: 0,
     mach_calls: 0,
     mach_missing: 0,
+    platform_calls: 0,
     faults: 0,
 };
 
@@ -310,6 +315,50 @@ pub fn record_mach(index: u32, args: &[u64; 8], elr: u64, value: u64, handled: b
     );
 }
 
+/// Log one call of the platform syscall entry.
+///
+/// `platform_entry.side_effects.diagnostics` allows a diagnostic event carrying
+/// the operation code and the caller's registers, requires nothing observable of
+/// it, and explicitly makes a system that records nothing conforming. The record
+/// below is therefore free of status: it prints the code, the operation, `x0`
+/// before and after, and the caller's `ELR_EL1`.
+///
+/// Two properties are not optional. The call is counted neither as a Mach trap
+/// nor as a BSD syscall (`entry_purpose.table_use`), so it moves the platform
+/// total only; and it is a served call, so it clears the consecutive
+/// without-handler streak of a bounded payload run and still advances that run's
+/// step counter, which is what keeps the ceiling meaningful after a call the
+/// kernel now serves instead of ending the context.
+pub fn record_platform(elr: u64, applied: &crate::syscall::platform::Applied) {
+    if !enabled() {
+        return;
+    }
+    let c = unsafe { &mut *core::ptr::addr_of_mut!(COUNTERS) };
+    c.platform_calls += 1;
+    let mut cbuf = [0u8; 40];
+    let step = count_step(true);
+    if payload_mode() {
+        crate::println!(
+            "[trace #{}] platform x3={} ({}) x0 {:#x} -> {:#x} at {}",
+            step,
+            applied.code,
+            applied.op.name(),
+            applied.x0_in,
+            applied.x0_out,
+            caller(elr, &mut cbuf)
+        );
+        return;
+    }
+    crate::println!(
+        "[trace] platform x3={} ({}) x0={:#x} -> {:#x} at {}",
+        applied.code,
+        applied.op.name(),
+        applied.x0_in,
+        applied.x0_out,
+        caller(elr, &mut cbuf)
+    );
+}
+
 /// Log one `FEAT_PAuth_LR` word that the kernel executed on behalf of EL0
 /// because the core reports it as an undefined instruction.
 ///
@@ -471,7 +520,7 @@ pub fn user_fault(frame: &ArmSavedState64, ec_name: &str) {
 pub fn summary() {
     let c = counters();
     crate::println!(
-        "[trace] totals: bsd {} call(s) ({} unimplemented), mach {} call(s) ({} unimplemented), faults {}",
-        c.bsd_calls, c.bsd_missing, c.mach_calls, c.mach_missing, c.faults
+        "[trace] totals: bsd {} call(s) ({} unimplemented), mach {} call(s) ({} unimplemented), platform {} call(s), faults {}",
+        c.bsd_calls, c.bsd_missing, c.mach_calls, c.mach_missing, c.platform_calls, c.faults
     );
 }

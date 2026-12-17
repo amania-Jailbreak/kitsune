@@ -1,5 +1,5 @@
-//! `svc` routing at EL0: the decision the trap number in `x16` makes, and the
-//! three ways a call can fail to return.
+//! `svc` routing at EL0: the decision the trap number in `x16` makes, the three
+//! ways a call can fail to return, and the platform entry that rule 1 serves.
 //!
 //! The rules come from `mach_traps.jsonl`:
 //!
@@ -36,11 +36,10 @@ const ENTRY_POSITIVE: u64 = 0x000;
 /// Entry point of the block that forces the five port-returning traps to fail
 /// (must match `build.rs`).
 const ENTRY_PORT_FAIL: u64 = 0x800;
-/// Entry points of the four calls that must not return (must match `build.rs`).
+/// Entry points of the three calls that must not return (must match `build.rs`).
 const ENTRY_UNPOPULATED: u64 = 0x400;
 const ENTRY_RANGE: u64 = 0x500;
 const ENTRY_UNIMPL: u64 = 0x600;
-const ENTRY_PLATFORM: u64 = 0x700;
 
 /// Observation page: one page after the code page.
 const OBS_BASE: u64 = PAGE_SIZE as u64;
@@ -54,6 +53,9 @@ const OBS_CONT_TIME: u64 = 0x28;
 const OBS_BSD_FROM_X0: u64 = 0x30;
 const OBS_BSD_26: u64 = 0x38;
 const OBS_BSD_HIGH_X16: u64 = 0x40;
+/// Rule 1 served from EL0: the read operation of a thread that installed no
+/// value answers 0, and the call returns.
+const OBS_PLATFORM_READ: u64 = 0x48;
 /// Slot a fatal block writes its marker into.
 const OBS_REACHED: u64 = 0x90;
 /// Slots of the port-trap failure block (must match `build.rs`): the value each
@@ -214,7 +216,7 @@ pub unsafe fn run() -> bool {
     // come back as ENOSYS with carry set rather than as a Mach trap.
     let _ = BSD_VIA_X16;
     let _ = BSD_GETPID;
-    let checks: [(u64, u64, &str); 9] = [
+    let checks: [(u64, u64, &str); 10] = [
         (
             OBS_REPLY_PORT,
             0,
@@ -260,12 +262,21 @@ pub unsafe fn run() -> bool {
             want_enosys,
             "x16 = 0x8000000000000000: 32-bit truncation 0 selects BSD #0",
         ),
+        (
+            OBS_PLATFORM_READ,
+            0,
+            "x16 low 32 bits = 0x80000000: rule 1 served, read answered 0, resumed",
+        ),
     ];
     for (slot, want, what) in checks {
         let got = observation(code, slot).unwrap_or(u64::MAX);
         // A port name and a time value are only required to be non-zero and to
-        // be a plausible value; the exact value belongs to the handler.
-        let pass = if want != 0 {
+        // be a plausible value; the exact value belongs to the handler. The
+        // platform entry's read has an exact value: 0, the value of a thread
+        // that has installed nothing.
+        let pass = if slot == OBS_PLATFORM_READ {
+            got == 0
+        } else if want != 0 {
             got == want
         } else if slot == OBS_ABS_TIME || slot == OBS_CONT_TIME {
             got >= before && got <= after.max(before) && got != 0
@@ -293,12 +304,11 @@ pub unsafe fn run() -> bool {
 
     // ---- case 2: the three trap numbers that must not return ----
     crate::println!();
-    crate::println!("[exec] case 2: EXC_SYSCALL and the platform entry (no value in x0, no resume)");
+    crate::println!("[exec] case 2: EXC_SYSCALL (no value in x0, no resume)");
     for (label, entry) in [
         ("x16 = -30, index 30 is unpopulated", ENTRY_UNPOPULATED),
         ("x16 = -200, index above the table", ENTRY_RANGE),
         ("x16 = -60, populated slot this kernel lacks", ENTRY_UNIMPL),
-        ("x16 low 32 bits = 0x80000000, platform entry", ENTRY_PLATFORM),
     ] {
         let r = execute(code + entry, layout.sp);
         let reached = observation(code, OBS_REACHED);

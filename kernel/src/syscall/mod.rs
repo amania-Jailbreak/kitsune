@@ -7,8 +7,9 @@
 //! as a signed 32-bit integer and the five ordered rules are applied top to
 //! bottom:
 //!
-//!   1. `0x80000000` (32-bit pattern) — platform syscall entry; no normal
-//!      return.
+//!   1. `0x80000000` (32-bit pattern) — platform syscall entry: a per-thread
+//!      control call whose operation code is in `x3`, served and returned to
+//!      `svc + 4` ([`platform`]).
 //!   2. `-3` — `x0` = absolute time; the trap table is not consulted.
 //!   3. `-4` — `x0` = continuous time; the trap table is not consulted.
 //!   4. any other negative value — Mach trap, `index = -trap_number`, dispatched
@@ -40,6 +41,7 @@ use crate::arch::saved_state::{self, ArmSavedState64};
 pub mod bsd;
 pub mod dyld_init;
 pub mod mach;
+pub mod platform;
 pub mod mach_vm;
 pub mod ports;
 pub mod trace;
@@ -145,7 +147,8 @@ fn lookup_mach(index: u32) -> Option<MachHandler> {
 /// the variants here mirror its five `ordered_rules`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// Rule 1: platform syscall entry (`0x80000000` in the low 32 bits).
+    /// Rule 1: platform syscall entry (`0x80000000` in the low 32 bits); the
+    /// operation code is in `x3`.
     PlatformEntry,
     /// Rule 2: `x0` = absolute time; the table is not consulted.
     AbsoluteTime,
@@ -189,9 +192,12 @@ pub fn slot_class(index: u32) -> Slot {
 /// the syscall number into `x0` and the argument base to `x1`.
 pub fn route(x16: u64, x0: u64) -> Route {
     let trap = x16 as u32 as i32;
-    if trap == i32::MIN {
-        // Rule 1: the negative-value rule would otherwise read this as index
-        // 2147483648, so the platform entry number is tested first.
+    if trap == spec::PLATFORM_MARKER {
+        // Rule 1: the low 32 bits, read as a signed 32-bit integer, are
+        // `0x80000000` (`platform_entry.selector.entry_marker`). The value is
+        // negative, so the generic negative rule would otherwise read it as
+        // index 2147483648; the marker is therefore tested first, and only the
+        // 32-bit truncation is compared, never the whole 64-bit register.
         return Route::PlatformEntry;
     }
     match trap {
@@ -312,7 +318,15 @@ pub fn dispatch_from_frame(frame: &mut ArmSavedState64, route: Route) {
             // same reason.
             frame.set_x0(crate::arch::cpu::cntpct_el0());
         }
-        Route::PlatformEntry => raise_platform_entry(frame),
+        Route::PlatformEntry => {
+            // Rule 1 of `svc_dispatch_order`, detailed by
+            // `mach_trap_dispatch/platform_entry`: the call reads or installs
+            // the calling thread's own pointer, returns to `svc + 4`, and never
+            // raises, signals or ends the context - not even for an operation
+            // code it does not implement.
+            let applied = platform::serve(frame);
+            trace::record_platform(elr, &applied);
+        }
     }
     // A bounded payload trace ends the user context once a ceiling is crossed:
     // the vector code unwinds to the launcher instead of eret'ing back.
@@ -371,23 +385,6 @@ fn raise_exc_syscall(frame: &mut ArmSavedState64, index: u32, why: &str) {
         frame.pc
     );
     trace::user_fault(frame, "EXC_SYSCALL");
-    unsafe { crate::arch::request_user_exit(crate::exception::USER_FAULT_STATUS) }
-}
-
-/// Rule 1: the platform syscall entry has no handler in this kernel, and its
-/// contract says the thread does not continue past the `svc` on the normal
-/// return path. Without a platform handler there is nothing to return to, so
-/// the event is reported and the context ends.
-fn raise_platform_entry(frame: &mut ArmSavedState64) {
-    crate::println!(
-        "[svc] platform syscall entry (x16 low 32 bits = {:#010x}) has no handler in this kernel",
-        frame.x16() as u32
-    );
-    crate::println!(
-        "[svc]   the specification requires that it does not return normally; the context ends at {:#x}",
-        frame.pc
-    );
-    trace::user_fault(frame, "PLATFORM_ENTRY");
     unsafe { crate::arch::request_user_exit(crate::exception::USER_FAULT_STATUS) }
 }
 
@@ -784,6 +781,12 @@ pub fn routing_selftest() -> bool {
     // under a different immediate must produce the same observation
     // (`immediate_invariance`).
     ok &= immediate_invariance_selftest();
+
+    // Rule 1 has a detail record of its own: the entry the marker selects, its
+    // operation codes, its per-thread value and its return. It is evaluated
+    // against that record's own `test_vectors`
+    // (`mach_trap_dispatch/platform_entry`).
+    ok &= platform::selftest();
 
     println!(
         "[syscall] svc routing: {}",

@@ -120,6 +120,30 @@ pub fn read_cpacr_el1() -> u64 {
     v
 }
 
+/// Read `TPIDRRO_EL0`, the read-only thread pointer of the current thread.
+///
+/// Architected properties the platform syscall entry relies on
+/// (`mach_traps.jsonl`, `mach_trap_dispatch/platform_entry.per_thread_pointer`):
+/// the register is one value **per thread**, EL0 may read it but not write it,
+/// and exception entry/exit neither saves nor restores it, so a value written
+/// here is what the same thread reads back at EL0 and at EL1.
+#[inline(always)]
+pub fn read_tpidrro_el0() -> u64 {
+    let v: u64;
+    unsafe { asm!("mrs {}, tpidrro_el0", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+/// Write `TPIDRRO_EL0` (EL1 access; the register is read-only at EL0).
+///
+/// # Safety
+/// Replaces the calling thread's thread pointer, which is the value the thread
+/// observes through `MRS Xt, TPIDRRO_EL0` at EL0.
+#[inline(always)]
+pub unsafe fn write_tpidrro_el0(v: u64) {
+    asm!("msr tpidrro_el0, {}", in(reg) v, options(nomem, nostack));
+}
+
 /// Read CNTKCTL_EL1 (counter-timer kernel control).
 #[inline(always)]
 pub fn read_cntkctl_el1() -> u64 {

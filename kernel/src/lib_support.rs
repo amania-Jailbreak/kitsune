@@ -254,6 +254,16 @@ pub extern "C" fn kernel_main() -> ! {
     uart::flush();
     let _ = svc_ok;
 
+    // 11b3. The platform syscall entry: ordered rule 1 of `svc_dispatch_order`,
+    //       served at EL0 - read, install, no-op, the marker shapes, the
+    //       preserved flags, the per-thread value the thread itself reads
+    //       through TPIDRRO_EL0, and the value next to the marker that is not
+    //       this entry.
+    println!();
+    let platform_ok = unsafe { crate::exec::platform_run::run() };
+    uart::flush();
+    let _ = platform_ok;
+
     // 11c. EC 0 dispatch: the four FEAT_CPA pointer arithmetic instructions and
     //      the three system-register encodings of
     //      `arm64_undefined_insn_emulation.jsonl`, run at EL0 to prove the

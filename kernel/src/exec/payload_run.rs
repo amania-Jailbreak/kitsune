@@ -363,7 +363,7 @@ unsafe fn execute(label: &str, launch: &Launch) -> i32 {
         "> payload: {} stopped with status {}: {} call(s) traced, {} without a handler, {} EL0 fault(s)",
         label,
         status,
-        calls.bsd_calls + calls.mach_calls,
+        calls.bsd_calls + calls.mach_calls + calls.platform_calls,
         calls.bsd_missing + calls.mach_missing,
         calls.faults
     );
