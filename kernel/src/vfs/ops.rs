@@ -147,10 +147,10 @@ fn publish(addr: u64, obj: Obj) -> SyscallResult {
     // enumeration.
     let size: i64 = match obj.kind {
         Kind::Dir => PAGE_SIZE as i64,
-        _ => tree::data(obj.loc).map(|d| d.len() as i64).unwrap_or(0),
+        _ => tree::content_size(obj.loc) as i64,
     };
     let st = Stat64 {
-        st_dev: 1,
+        st_dev: if matches!(obj.loc, Loc::DiskRoot | Loc::DiskFile(_)) { 2 } else { 1 },
         st_mode: obj.kind.file_type() | permissions(obj.kind),
         st_nlink: tree::nlink(obj.loc),
         st_ino: tree::identity(obj.loc),
@@ -802,6 +802,10 @@ pub fn map_file(args: &[u64; 8]) -> SyscallResult {
     }
     if prot & PROT_WRITE != 0 && flags & MAP_SHARED != 0 {
         return SyscallResult::err(errno::EACCES);
+    }
+    // Do not advertise a synthetic zero-page mapping for unreadable backing.
+    if matches!(obj.loc, Loc::DiskFile(_)) {
+        return SyscallResult::err(errno::ENOTSUP);
     }
     let data = tree::data(obj.loc).unwrap_or(&[]);
     if pos >= data.len() as u64 {

@@ -4408,63 +4408,44 @@ fn generate_mach_trap_spec(out_dir: &Path) -> MachTrapSpec {
 //
 // The kernel's file table normally carries only the images this script
 // generates. A build can inject an external tree instead — an Apple rootfs
-// subset, for instance — by pointing `KITSUNE_PAYLOAD_DIR` at it. Every regular
-// file below that directory is staged under `$OUT_DIR/payload_bundle/` and
-// indexed by its virtual path (`<root>/usr/bin/true` -> `/usr/bin/true`), so the
-// kernel serves the bytes without knowing where they came from. A build without
-// the variable stages nothing and links nothing.
+// subset, for instance — by pointing `KITSUNE_PAYLOAD_DIR` at it. Regular
+// files are staged by virtual path; directories and symbolic links are placed
+// as nodes. Host link targets are never traversed or embedded as file bytes.
 
 /// Environment variable that selects an external payload tree.
 const PAYLOAD_ENV: &str = "KITSUNE_PAYLOAD_DIR";
 
-/// One file staged for the bundle.
+/// One guest node from the external payload.
 struct StagedPayload {
-    /// Virtual path the kernel serves (`/usr/bin/true`).
     path: String,
-    /// File name inside `$OUT_DIR/payload_bundle/`.
+    kind: u8,
+    /// Generated file name for regular data only.
     staged: String,
+    /// Literal target for a symbolic link only.
+    target: Vec<u8>,
 }
 
-/// Virtual path of a host file below the payload root.
-fn payload_virtual_path(root: &Path, file: &Path) -> String {
-    let rel = file.strip_prefix(root).unwrap_or(file);
-    let mut out = String::from("/");
-    for (i, part) in rel.components().enumerate() {
-        if i > 0 {
-            out.push('/');
-        }
-        out.push_str(&part.as_os_str().to_string_lossy());
-    }
-    out
-}
-
-/// Collect every regular file below `dir`, following symbolic links but never
-/// visiting the same directory twice (a link loop would otherwise hang the
-/// build).
-fn walk_payload(root: &Path, dir: &Path, seen: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
-    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if seen.contains(&canonical) {
-        return;
-    }
-    seen.push(canonical);
-
+/// Collect names and kinds without resolving symlink targets on the host.
+fn walk_payload(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, u8)>) {
+    println!("cargo:rerun-if-changed={}", dir.display());
     let entries = fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("read payload directory {}: {e}", dir.display()));
-    let mut paths: Vec<PathBuf> = entries
-        .map(|e| {
-            e.unwrap_or_else(|err| panic!("read payload directory {}: {err}", dir.display()))
-                .path()
-        })
-        .collect();
-    paths.sort();
-    for path in paths {
-        // `metadata` follows a symbolic link, so the target's kind decides.
-        let meta = fs::metadata(&path)
-            .unwrap_or_else(|e| panic!("stat payload file {}: {e}", path.display()));
-        if meta.is_dir() {
-            walk_payload(root, &path, seen, out);
-        } else if meta.is_file() {
-            out.push(path);
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| panic!("read payload directory {}: {e}", dir.display()));
+        let path = entry.path();
+        let kind = entry.file_type()
+            .unwrap_or_else(|e| panic!("stat payload entry {}: {e}", path.display()));
+        path.strip_prefix(root).unwrap().to_str().expect("payload paths must be UTF-8");
+        if kind.is_dir() {
+            out.push((path.clone(), KIND_DIR));
+            walk_payload(root, &path, out);
+        } else if kind.is_symlink() {
+            out.push((path, KIND_LINK));
+        } else if kind.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+            out.push((path, KIND_FILE));
+        } else {
+            panic!("unsupported payload node {}", path.display());
         }
     }
 }
@@ -4489,23 +4470,28 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
     if let Some(root) = root {
         if root.is_dir() {
             let root = fs::canonicalize(&root).unwrap_or(root);
-            println!("cargo:rerun-if-changed={}", root.display());
-            let mut files = Vec::new();
-            walk_payload(&root, &root, &mut Vec::new(), &mut files);
-            files.sort();
+            let mut inputs = Vec::new();
+            walk_payload(&root, &root, &mut inputs);
+            inputs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
             fs::create_dir_all(&bundle_dir)
                 .unwrap_or_else(|e| panic!("create {}: {e}", bundle_dir.display()));
-            for (index, file) in files.iter().enumerate() {
-                let bytes = fs::read(file)
-                    .unwrap_or_else(|e| panic!("read payload file {}: {e}", file.display()));
-                let name = format!("{index:04}.bin");
-                let path = bundle_dir.join(&name);
-                fs::write(&path, &bytes)
-                    .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
-                staged.push(StagedPayload {
-                    path: payload_virtual_path(&root, file),
-                    staged: name,
-                });
+            for (index, (file, kind)) in inputs.into_iter().enumerate() {
+                let path = format!("/{}", file.strip_prefix(&root).unwrap().to_str().unwrap());
+                let mut name = String::new();
+                let mut target = Vec::new();
+                if kind == KIND_FILE {
+                    let bytes = fs::read(&file)
+                        .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+                    name = format!("{index:04}.bin");
+                    let destination = bundle_dir.join(&name);
+                    fs::write(&destination, &bytes)
+                        .unwrap_or_else(|e| panic!("write {}: {e}", destination.display()));
+                } else if kind == KIND_LINK {
+                    target = fs::read_link(&file)
+                        .unwrap_or_else(|e| panic!("read payload link {}: {e}", file.display()))
+                        .as_os_str().as_encoded_bytes().to_vec();
+                }
+                staged.push(StagedPayload { path, kind, staged: name, target });
             }
         } else {
             println!(
@@ -4531,15 +4517,41 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
     } else {
         out.push_str("/// Every file of the external payload tree, sorted by virtual path.\n");
         out.push_str("pub static PAYLOAD_FILES: &[PayloadFile] = &[\n");
-        for file in &staged {
-            let escaped: String = file.path.chars().flat_map(|c| c.escape_default()).collect();
+        for file in staged.iter().filter(|node| node.kind == KIND_FILE) {
+            let escaped = &file.path;
             out.push_str(&format!(
-                "    PayloadFile {{ path: \"{escaped}\", data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/payload_bundle/{}\")) }},\n",
+                "    PayloadFile {{ path: {escaped:?}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/payload_bundle/{}\")) }},\n",
                 file.staged
             ));
         }
         out.push_str("];\n");
     }
+    // An explicit test target never falls back to a different executable.
+    const MAIN_ENV: &str = "KITSUNE_PAYLOAD_MAIN";
+    const ARGV_ENV: &str = "KITSUNE_PAYLOAD_ARGV";
+    println!("cargo:rerun-if-env-changed={MAIN_ENV}");
+    println!("cargo:rerun-if-env-changed={ARGV_ENV}");
+    let main = env::var_os(MAIN_ENV).map(|value| value.into_string().expect("invalid payload main encoding"));
+    if let Some(path) = &main {
+        assert!(staged.iter().any(|node| node.kind == KIND_FILE && node.path == *path),
+            "{MAIN_ENV} must name a staged regular file: {path:?}");
+    }
+    out.push_str(&format!("pub const PAYLOAD_MAIN: Option<&str> = {main:?};\n"));
+    out.push_str("pub const PAYLOAD_ARGV: &[&str] = &[");
+    if let Some(value) = env::var_os(ARGV_ENV) {
+        assert!(main.is_some(), "{ARGV_ENV} requires {MAIN_ENV}");
+        let value = value.into_string().expect("invalid payload argv encoding");
+        let mut parser = JsonParser::new(&value);
+        let args = parser.parse_value();
+        parser.ws();
+        assert!(parser.peek().is_none(), "{ARGV_ENV} has trailing input");
+        for arg in args.as_arr().expect("payload argv must be a JSON array") {
+            let arg = arg.as_str().expect("each payload argument must be a string");
+            assert!(!arg.contains('\0'), "payload argument contains NUL");
+            out.push_str(&format!("{arg:?},"));
+        }
+    }
+    out.push_str("];\n");
     let path = out_dir.join("payload_bundle.rs");
     fs::write(&path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
     staged
@@ -12947,7 +12959,7 @@ fn m1_fault_program() -> (Vec<u8>, Vec<Slot>, u64) {
 struct PlacedInput {
     /// Absolute, normalised path (`/usr/bin/true`).
     path: String,
-    /// `KIND_FILE` or `KIND_LINK`.
+    /// `KIND_FILE`, `KIND_LINK` or `KIND_DIR`.
     kind: u8,
     /// The Rust expression that produces the bytes.
     expr: String,
@@ -12959,14 +12971,16 @@ struct PlacedInput {
 const KIND_FILE: u8 = 0;
 /// `PlacedNode.kind` of a symbolic link: `data` is the target path.
 const KIND_LINK: u8 = 1;
+/// `PlacedNode.kind` of an explicit directory.
+const KIND_DIR: u8 = 2;
 
 /// The bytes the build places as `/hello`: the regular file the vectors of
 /// `type_report_three_way` and `resolution_errors` name, at least 16 bytes.
 const HELLO_BYTES: &[u8] = b"hello, kitsune vfs\n";
 /// The bytes the build places as `/etc/motd`.
 const MOTD_BYTES: &[u8] = b"Welcome to the Kitsune root.\n";
-/// The target of the link the build places.
-const LINK_TARGET: &str = "/etc/motd";
+/// Target of the built-in link in the legacy staging tree.
+const LEGACY_MOTD_PATH: &str = "/etc/motd";
 /// Bytes of the synthetic file the mapping vector maps (two and a half pages).
 const PATTERN_LEN: usize = 0x5000;
 
@@ -13663,7 +13677,8 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
              {path_max}",
             path.len()
         );
-        if placed.iter().any(|p| p.path == path) {
+        if let Some(existing) = placed.iter().find(|p| p.path == path) {
+            assert_eq!(existing.kind, kind, "conflicting node kinds at {path}");
             return;
         }
         placed.push(PlacedInput {
@@ -13676,22 +13691,29 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
     // The external payload tree first: `vfs::lookup` searched it before the
     // images `build.rs` generates, and a check that compared a payload path's
     // content would see the payload's bytes.
-    for file in staged {
-        let on_disk = out_dir.join("payload_bundle").join(&file.staged);
-        let len = fs::metadata(&on_disk)
-            .unwrap_or_else(|e| panic!("stat {}: {e}", on_disk.display()))
-            .len();
-        push(
-            file.path.clone(),
-            KIND_FILE,
-            format!(
-                "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/payload_bundle/{}\"))",
-                file.staged
-            ),
-            len,
-            &mut placed,
-        );
+    for node in staged {
+        let (expr, len) = match node.kind {
+            KIND_FILE => {
+                let on_disk = out_dir.join("payload_bundle").join(&node.staged);
+                let len = fs::metadata(&on_disk)
+                    .unwrap_or_else(|e| panic!("stat {}: {e}", on_disk.display()))
+                    .len();
+                (format!(
+                    "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/payload_bundle/{}\"))",
+                    node.staged
+                ), len)
+            }
+            KIND_LINK => (rust_byte_string(&node.target), node.target.len() as u64),
+            _ => (rust_byte_string(&[]), 0),
+        };
+        push(node.path.clone(), node.kind, expr, len, &mut placed);
     }
+    // Do not put a physical child below the guest /etc link.
+    let link_target = if staged.iter().any(|node| node.path == "/etc" && node.kind == KIND_LINK) {
+        "/private/etc/motd"
+    } else {
+        LEGACY_MOTD_PATH
+    };
     // Then the images the kernel itself carries.
     for (path, file) in [
         ("/usr/lib/dyld", "kitsune_dyld.fat"),
@@ -13727,7 +13749,7 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
         &mut placed,
     );
     push(
-        "/etc/motd".to_string(),
+        link_target.to_string(),
         KIND_FILE,
         rust_byte_string(MOTD_BYTES),
         MOTD_BYTES.len() as u64,
@@ -13736,8 +13758,8 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
     push(
         "/link".to_string(),
         KIND_LINK,
-        rust_byte_string(LINK_TARGET.as_bytes()),
-        LINK_TARGET.len() as u64,
+        rust_byte_string(link_target.as_bytes()),
+        link_target.len() as u64,
         &mut placed,
     );
     let pattern = pattern_bytes();
@@ -13767,7 +13789,7 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
         "/usr/bin/true",
         "/dev/null",
         "/hello",
-        "/etc/motd",
+        link_target,
         "/link",
         "/usr/share/pattern.bin",
     ];
@@ -13804,40 +13826,23 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
             p.path
         );
     }
-    // Every parent of a placed path exists: it is either another placed
-    // directory's prefix or a directory the backend synthesises from the paths.
+    // An implicit parent is a directory unless an explicit node disagrees.
+    // Bound indices before runtime casts to u16.
+    assert!(placed.len() <= usize::from(u16::MAX) + 1, "too many staging nodes");
     for p in &placed {
-        let comps = path_components(&p.path);
-        for depth in 1..comps.len() {
+        for depth in 1..path_components(&p.path).len() {
             let prefix = path_prefix(&p.path, depth);
-            assert!(
-                placed
-                    .iter()
-                    .any(|q| q.path == prefix || q.path.starts_with(&format!("{prefix}/"))),
-                "the placed path `{}` has no directory `{prefix}`",
-                p.path
-            );
+            if let Ok(i) = placed.binary_search_by(|q| q.path.as_str().cmp(prefix.as_str())) {
+                assert_eq!(placed[i].kind, KIND_DIR, "non-directory {prefix} has a physical child");
+            }
         }
     }
-    // A link's target resolves to a placed regular file.
-    for p in &placed {
-        if p.kind != KIND_LINK {
-            continue;
-        }
-        // The target of a link this build places is always an inline byte string.
-        let bytes = quoted_target(&p.expr)
-            .unwrap_or_else(|| panic!("the link `{}` does not carry an inline target", p.path));
-        let target = String::from_utf8(bytes).expect("a link target is text");
-        let target_entry = placed
-            .iter()
-            .find(|q| q.path == target)
-            .unwrap_or_else(|| panic!("the link `{}` names `{target}`, which is not placed", p.path));
-        assert_eq!(
-            target_entry.kind, KIND_FILE,
-            "the link `{}` names `{target}`, which is itself a link",
-            p.path
-        );
-    }
+    // The built-in test link must name its file. Arbitrary guest links may be
+    // dangling or cyclic; this is an input property, not a build failure.
+    assert!(
+        placed.iter().any(|p| p.path == link_target && p.kind == KIND_FILE),
+        "the built-in link fixture has no file target"
+    );
 
     // The names directly below the root, with the type of the enumeration record
     // (`constant/entry_type`): the list a check compares its enumeration with,
@@ -13848,10 +13853,10 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
         let comps = path_components(&p.path);
         let name = comps[0].to_string();
         let dtype = if comps.len() == 1 {
-            if p.kind == KIND_LINK {
-                dt("DT_LNK")
-            } else {
-                dt("DT_REG")
+            match p.kind {
+                KIND_LINK => dt("DT_LNK"),
+                KIND_DIR => dt("DT_DIR"),
+                _ => dt("DT_REG"),
             }
         } else {
             dt("DT_DIR")
@@ -13882,11 +13887,8 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
         .find(|(_name, t)| *t == dt("DT_DIR"))
         .map(|(n, _)| format!("/{n}"))
         .expect("no directory directly below the root: two vectors premise on one");
-    let root_link = root_names
-        .iter()
-        .find(|(_name, t)| *t == dt("DT_LNK"))
-        .map(|(n, _)| format!("/{n}"))
-        .expect("no symbolic link below the root: type_report_three_way premises on one");
+    // Use the known fixture, not the first arbitrary user link in the root.
+    let root_link = "/link";
     assert!(
         (root_file.len() as u64) < path_max,
         "the file the vectors name does not fit a path"
@@ -14104,11 +14106,12 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
     );
     out.push_str(&format!("/// The kind of a regular file.\npub const KIND_FILE: u8 = {KIND_FILE};\n"));
     out.push_str(&format!("/// The kind of a symbolic link: `data` is its target.\npub const KIND_LINK: u8 = {KIND_LINK};\n\n"));
+    out.push_str(&format!("/// The kind of an explicit directory.\npub const KIND_DIR: u8 = {KIND_DIR};\n\n"));
     out.push_str("/// The tree the first backend presents, sorted by path.\n");
     out.push_str("pub static PLACED: &[PlacedNode] = &[\n");
     for p in &placed {
         out.push_str(&format!(
-            "    PlacedNode {{ path: \"{}\", kind: {}, data: {} }},\n",
+            "    PlacedNode {{ path: {:?}, kind: {}, data: {} }},\n",
             p.path, p.kind, p.expr
         ));
     }
@@ -14118,30 +14121,30 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
     out.push_str("/// The names the backend places below the root: the list a check compares its\n/// enumeration with, and never a result of a call.\n");
     out.push_str("pub static ROOT_NAMES: &[PlacedName] = &[\n");
     for (name, dtype) in &root_names {
-        out.push_str(&format!("    PlacedName {{ name: \"{name}\", dtype: {dtype} }},\n"));
+        out.push_str(&format!("    PlacedName {{ name: {name:?}, dtype: {dtype} }},\n"));
     }
     out.push_str("];\n");
     out.push_str("\n/// The objects the acceptance vectors name.\n");
-    out.push_str(&format!("pub const VEC_DIR: &str = \"{root_dir}\";\n"));
-    out.push_str(&format!("pub const VEC_FILE: &str = \"{root_file}\";\n"));
+    out.push_str(&format!("pub const VEC_DIR: &str = {root_dir:?};\n"));
+    out.push_str(&format!("pub const VEC_FILE: &str = {root_file:?};\n"));
     out.push_str(&format!("pub const VEC_LINK: &str = \"{root_link}\";\n"));
-    out.push_str(&format!("pub const VEC_CASE_DIR: &str = \"{case_dir}\";\n"));
+    out.push_str(&format!("pub const VEC_CASE_DIR: &str = {case_dir:?};\n"));
     out.push_str(&format!(
-        "/// The same path with the case of every ASCII letter swapped: a name the root\n/// does not hold, because the mount declares `case_sensitive 1`.\npub const VEC_CASE_SWAPPED: &str = \"{}\";\n",
+        "/// The same path with the case of every ASCII letter swapped: a name the root\n/// does not hold, because the mount declares `case_sensitive 1`.\npub const VEC_CASE_SWAPPED: &str = {:?};\n",
         swap_case(&case_dir)
     ));
     let leaf = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     out.push_str(&format!(
-        "/// The one-component names of `VEC_DIR`, `VEC_FILE` and `VEC_LINK`.\npub const VEC_DIR_NAME: &str = \"{}\";\n",
+        "/// The one-component names of `VEC_DIR`, `VEC_FILE` and `VEC_LINK`.\npub const VEC_DIR_NAME: &str = {:?};\n",
         leaf(&root_dir)
     ));
-    out.push_str(&format!("pub const VEC_FILE_NAME: &str = \"{}\";\n", leaf(&root_file)));
+    out.push_str(&format!("pub const VEC_FILE_NAME: &str = {:?};\n", leaf(&root_file)));
     out.push_str(&format!("pub const VEC_LINK_NAME: &str = \"{}\";\n", leaf(&root_link)));
     out.push_str(&format!("pub const VEC_FILE_LEN: i64 = {};\n", file_entry.len));
-    out.push_str(&format!("pub const VEC_LINK_TARGET: &str = \"{LINK_TARGET}\";\n"));
+    out.push_str(&format!("pub const VEC_LINK_TARGET: &str = \"{link_target}\";\n"));
     out.push_str(&format!(
         "pub const VEC_LINK_LEN: i64 = {};\n",
-        LINK_TARGET.len()
+        link_target.len()
     ));
     out.push_str(&format!("pub const BIG_FILE: &str = \"{big_file}\";\n"));
     out.push_str(&format!("pub const BIG_LEN: u64 = {};\n", pattern.len()));
@@ -14182,36 +14185,4 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
         row_count,
         refusals.len()
     );
-}
-
-/// The bytes of an inline `b"..."` expression, for the link check.
-fn quoted_target(expr: &str) -> Option<Vec<u8>> {
-    let body = expr.strip_prefix("b\"")?.strip_suffix('"')?;
-    let mut out = Vec::new();
-    let bytes = body.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            match bytes.get(i + 1)? {
-                b'x' => {
-                    let hex = body.get(i + 2..i + 4)?;
-                    out.push(u8::from_str_radix(hex, 16).ok()?);
-                    i += 4;
-                }
-                b'\\' => {
-                    out.push(b'\\');
-                    i += 2;
-                }
-                b'"' => {
-                    out.push(b'"');
-                    i += 2;
-                }
-                _ => return None,
-            }
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    Some(out)
 }

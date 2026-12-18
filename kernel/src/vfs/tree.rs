@@ -21,7 +21,7 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
-use crate::vfs::spec;
+use crate::vfs::{disk, spec};
 
 /// The kind of an object.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,6 +83,10 @@ pub enum Loc {
     /// A placed node: a regular file, or a symbolic link whose data is its
     /// target.
     Placed(u16),
+    /// Root's /Volumes overlay and its mounted test disk.
+    Volumes,
+    DiskRoot,
+    DiskFile(u8),
     /// A node of the reserved surface.
     Reserved(Res),
 }
@@ -242,6 +246,15 @@ pub fn path_of(loc: Loc, out: &mut [u8; spec::PATH_MAX]) -> Option<usize> {
                 return None;
             }
         }
+        Loc::Volumes => {
+            if !put(b"/", &mut n) || !put(disk::VOLUMES, &mut n) { return None; }
+        }
+        Loc::DiskRoot | Loc::DiskFile(_) => {
+            if !put(disk::MOUNT, &mut n) { return None; }
+            if let Loc::DiskFile(slot) = loc {
+                if !put(b"/", &mut n) || !put(disk::name(slot)?.as_bytes(), &mut n) { return None; }
+            }
+        }
         Loc::Reserved(res) => {
             if !put(b"/", &mut n) || !put(spec::VFS_ROOT_NAME, &mut n) {
                 return None;
@@ -323,7 +336,8 @@ pub fn identity(loc: Loc) -> u64 {
 /// The kind of the object at `loc`.
 pub fn kind_of(loc: Loc) -> Kind {
     match loc {
-        Loc::Dir { .. } => Kind::Dir,
+        Loc::Dir { .. } | Loc::Volumes | Loc::DiskRoot => Kind::Dir,
+        Loc::DiskFile(_) => Kind::File,
         Loc::Placed(index) => {
             if spec::PLACED[index as usize].kind == spec::KIND_LINK {
                 Kind::Link
@@ -348,11 +362,15 @@ pub fn is_dir(loc: Loc) -> bool {
 ///
 /// At the root of the mount table, `..` names the root again and is not an
 /// error; `spec::VFS_ROOT`'s parent is the root for the same reason.
-pub const fn parent(dir: Loc) -> Loc {
+pub fn parent(dir: Loc) -> Loc {
     match dir {
         Loc::Dir { lodestar, depth } => {
             if depth == 0 {
                 ROOT
+            } else if depth == 2 && disk::mounted()
+                && component(spec::PLACED[lodestar as usize].path, 0) == Some("Volumes")
+            {
+                Loc::Volumes
             } else {
                 Loc::Dir {
                     lodestar,
@@ -360,6 +378,9 @@ pub const fn parent(dir: Loc) -> Loc {
                 }
             }
         }
+        Loc::Volumes => ROOT,
+        Loc::DiskRoot => Loc::Volumes,
+        Loc::DiskFile(_) => Loc::DiskRoot,
         Loc::Reserved(Res::Root) | Loc::Reserved(Res::Mounts) => ROOT,
         Loc::Reserved(Res::Caps) => Loc::Reserved(Res::Root),
         Loc::Reserved(Res::Cap(_)) => Loc::Reserved(Res::Caps),
@@ -409,8 +430,18 @@ pub fn data(loc: Loc) -> Option<&'static [u8]> {
         Loc::Placed(index) => spec::PLACED.get(index as usize).map(|n| n.data),
         Loc::Reserved(Res::Cap(_)) => Some(&spec::CAPABILITY_BYTE),
         Loc::Reserved(Res::Field(index, field)) => {
+            let name = *spec::MOUNT_SURFACE_FILES.get(field as usize)?;
+            if index as usize == spec::MOUNTS.len() && disk::mounted() {
+                return match name {
+                    "mount_point" => Some(disk::MOUNT),
+                    "case_sensitive" | "read_only" => Some(b"1"),
+                    "normalization" => Some(b"none"),
+                    "capabilities" => Some(b"0000000000000000"),
+                    _ => None,
+                };
+            }
             let mount = spec::MOUNTS.get(index as usize)?;
-            let value = match *spec::MOUNT_SURFACE_FILES.get(field as usize)? {
+            let value = match name {
                 "mount_point" => mount.point,
                 "case_sensitive" => mount.case_sensitive,
                 "normalization" => mount.normalization,
@@ -424,6 +455,32 @@ pub fn data(loc: Loc) -> Option<&'static [u8]> {
     }
 }
 
+pub(super) fn content_size(loc: Loc) -> u64 {
+    if let Loc::DiskFile(slot) = loc { return disk::size(slot).unwrap_or(0); }
+    data(loc).map_or(0, |d| d.len() as u64)
+}
+
+pub(super) fn read_content(loc: Loc, off: u64, out: &mut [u8]) -> Result<usize, i32> {
+    if let Loc::DiskFile(slot) = loc { return disk::read(slot, off, out); }
+    let bytes = data(loc).unwrap_or(&[]);
+    if off >= bytes.len() as u64 { return Ok(0); }
+    let rest = &bytes[off as usize..];
+    let len = out.len().min(rest.len());
+    out[..len].copy_from_slice(&rest[..len]);
+    Ok(len)
+}
+
+// When a staged /Volumes directory already exists the mount must not hide its
+// other children. Only the KitDisk dentry is overlaid.
+fn staged_volumes() -> Option<Loc> {
+    spec::PLACED.iter().enumerate().find_map(|(i, node)| {
+        (component(node.path, 0) == Some("Volumes") && (node.kind == spec::KIND_DIR || component(node.path, 1).is_some()))
+            .then_some(Loc::Dir { lodestar: i as u16, depth: 1 })
+    })
+}
+
+fn mount_count() -> usize { spec::MOUNTS.len() + usize::from(disk::mounted()) }
+
 /// Look one name up in one directory.
 ///
 /// The comparison is the mount's policy (`mount_policy/name_policy`): mount 0
@@ -436,6 +493,9 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
     match dir {
         Loc::Dir { lodestar, depth } => {
             let depth = depth as usize;
+            if depth == 0 && disk::mounted() && name == disk::VOLUMES {
+                return Found::Obj(Obj::at(Loc::Volumes));
+            }
             for (index, node) in spec::PLACED.iter().enumerate() {
                 if !shares_prefix(node.path, spec::PLACED[lodestar as usize].path, depth) {
                     continue;
@@ -446,7 +506,7 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
                 if part.as_bytes() != name {
                     continue;
                 }
-                let more = component(node.path, depth + 1).is_some();
+                let more = node.kind == spec::KIND_DIR || component(node.path, depth + 1).is_some();
                 return if more {
                     Found::Obj(Obj::at(Loc::Dir {
                         lodestar: index as u16,
@@ -463,6 +523,14 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
             }
             Found::Missing
         }
+        Loc::Volumes => {
+            if name == disk::VOLUME { Found::Obj(Obj::at(Loc::DiskRoot)) }
+            else { staged_volumes().map_or(Found::Missing, |dir| lookup(dir, name)) }
+        }
+        Loc::DiskRoot => {
+            disk::find(name).map_or(Found::Missing, |slot| Found::Obj(Obj::at(Loc::DiskFile(slot))))
+        }
+        Loc::DiskFile(_) => Found::Missing,
         Loc::Reserved(Res::Root) => {
             if name == spec::CAPABILITIES_NAME {
                 Found::Obj(Obj::at(Loc::Reserved(Res::Caps)))
@@ -493,7 +561,7 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
                 return Found::Missing;
             }
             let index = (name[0] as char).to_digit(10).unwrap_or(99);
-            if (index as usize) < spec::MOUNTS.len() {
+            if (index as usize) < mount_count() {
                 Found::Obj(Obj::at(Loc::Reserved(Res::Mount(index as u8))))
             } else {
                 Found::Missing
@@ -572,7 +640,9 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
                 }
                 if seen == want {
                     name.set(part.as_bytes());
-                    let loc = if component(node.path, depth + 1).is_some() {
+                    let loc = if depth == 0 && disk::mounted() && part.as_bytes() == disk::VOLUMES {
+                        Loc::Volumes
+                    } else if node.kind == spec::KIND_DIR || component(node.path, depth + 1).is_some() {
                         Loc::Dir {
                             lodestar: index as u16,
                             depth: (depth + 1) as u16,
@@ -585,6 +655,16 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
                         obj: Obj::at(loc),
                         ino: identity(loc),
                     });
+                }
+                seen += 1;
+            }
+            if depth == 0 && disk::mounted()
+                && !spec::PLACED.iter().any(|p| component(p.path, 0) == Some("Volumes"))
+            {
+                if seen == want {
+                    name.set(disk::VOLUMES);
+                    let loc = Loc::Volumes;
+                    return Some(Entry { name, obj: Obj::at(loc), ino: identity(loc) });
                 }
                 seen += 1;
             }
@@ -604,6 +684,30 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
             // Nothing follows the reserved name in the root's enumeration.
             None
         }
+        Loc::Volumes => {
+            if let Some(staged) = staged_volumes() {
+                if let Some(entry) = entry_at(staged, ordinal) {
+                    if entry.name.as_bytes() != disk::VOLUME { return Some(entry); }
+                    let loc = Loc::DiskRoot;
+                    return Some(Entry { name: entry.name, obj: Obj::at(loc), ino: identity(loc) });
+                }
+                if ordinal != entry_count(staged) || !matches!(lookup(staged, disk::VOLUME), Found::Missing) {
+                    return None;
+                }
+            } else if want != 0 {
+                return None;
+            }
+            name.set(disk::VOLUME);
+            let loc = Loc::DiskRoot;
+            Some(Entry { name, obj: Obj::at(loc), ino: identity(loc) })
+        }
+        Loc::DiskRoot => {
+            let slot = u8::try_from(want).ok()?;
+            let name = disk::name(slot)?;
+            let loc = Loc::DiskFile(slot);
+            Some(Entry { name, obj: Obj::at(loc), ino: identity(loc) })
+        }
+        Loc::DiskFile(_) => None,
         Loc::Reserved(Res::Root) => {
             let (leaf, res) = if want == 0 {
                 (spec::CAPABILITIES_NAME, Res::Caps)
@@ -640,7 +744,7 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
             None
         }
         Loc::Reserved(Res::Mounts) => {
-            if want >= spec::MOUNTS.len() {
+            if want >= mount_count() {
                 return None;
             }
             name.set(&[b'0' + want as u8]);

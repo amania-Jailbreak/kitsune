@@ -81,10 +81,25 @@ fn is_executable(bytes: &[u8]) -> bool {
 
 /// `/usr/bin/true` when the bundle has it, else the first staged executable.
 fn choose_main() -> Option<&'static PayloadFile> {
+    if let Some(path) = payload::PAYLOAD_MAIN {
+        return payload::entry(path).filter(|file| is_executable(file.data));
+    }
     if let Some(file) = payload::entry(PREFERRED_MAIN) {
         return Some(file);
     }
     payload::files().iter().find(|f| is_executable(f.data))
+}
+
+/// argv[0] is the chosen path; supplied words are never interpreted by a shell.
+fn payload_argv<'a>(
+    main_path: &'static str,
+    args: &'a mut [&'static str; stack::MAX_VEC],
+) -> &'a [&'static str] {
+    const _: () = assert!(payload::PAYLOAD_ARGV.len() < stack::MAX_VEC);
+    let len = 1 + payload::PAYLOAD_ARGV.len();
+    args[0] = main_path;
+    args[1..len].copy_from_slice(payload::PAYLOAD_ARGV);
+    &args[..len]
 }
 
 /// Report the container layout and the slice that was selected, then parse it.
@@ -251,10 +266,11 @@ unsafe fn launch_dynamic(
         thport_s,
         security_s,
     ];
-    let argv = [main_file.path];
+    let mut args = [""; stack::MAX_VEC];
+    let argv = payload_argv(main_file.path, &mut args);
     let envp = ["KITSUNE=1"];
     let layout = match stack::build(&StackRequest {
-        argv: &argv,
+        argv,
         envp: &envp,
         apple: &apple,
         exec_path: main_file.path,
@@ -300,9 +316,10 @@ unsafe fn launch_static(
     main_macho: &MachOImage,
     main_bytes: &'static [u8],
 ) -> Option<Launch> {
-    let argv = [main_file.path];
+    let mut args = [""; stack::MAX_VEC];
+    let argv = payload_argv(main_file.path, &mut args);
     let envp = ["KITSUNE=1"];
-    let image = match exec::load_at(main_bytes, &argv, &envp, Some(MAIN_BASE)) {
+    let image = match exec::load_at(main_bytes, argv, &envp, Some(MAIN_BASE)) {
         Ok(i) => i,
         Err(e) => {
             crate::println!("> payload: {} load failed: {:?}", main_file.path, e);
@@ -473,6 +490,10 @@ pub unsafe fn run() -> i32 {
     let main_file = match choose_main() {
         Some(f) => f,
         None => {
+            if let Some(path) = payload::PAYLOAD_MAIN {
+                crate::println!("> payload: explicit program {} is not a supported MH_EXECUTE", path);
+                return 1;
+            }
             crate::println!("> payload: no MH_EXECUTE in the bundle -> nothing to run");
             return 0;
         }

@@ -1154,3 +1154,48 @@ calls and zero EL0 faults.
 Virtio completion is polled in this slice; the Mach sleep path is
 interrupt-driven and uses the cooperative scheduler. POSIX sleep, signal
 interruption, on-disk filesystems and SMP aren't tested here.
+
+### Disk-backed VFS staging volume (KBLKFS1)
+
+This is a flat, private test format, not HFS+, APFS, or macOS rootfs. The
+kernel claims one virtio disk and reads sector zero. A valid KBLKFS1 image
+appears as `/Volumes/KitDisk` and `/.vfs/mounts/1`; the already-established
+embedded root stays active. Data are fetched from the block device on demand.
+Disk mmap is refused with ENOTSUP; execution from disk is not implemented.
+
+Generate the test-owned raw image with
+`python3 kernel/tests/make_disk_vfs_fixture.py kernel/target/disk-good.raw`.
+Boot with modern MMIO (`-global virtio-mmio.force-legacy=false`), read-only
+`-drive if=none,id=blk0,file=kernel/target/disk-good.raw,format=raw,readonly=on`
+and `-device virtio-blk-device,drive=blk0`. Observe the KBLKFS1 mount marker,
+DISK-1/2/3 PASS, and kernel idle. Also run three controls:
+
+- no drive: existing VFS still passes; there is no disk mount;
+- `--bad-offset`: reject malformed metadata, no mount, reach idle;
+- `--wrong-byte`: mount succeeds, DISK-2 FAIL (byte comparator), reach idle.
+
+Older raw BLK-1/2/3 fixture images continue to use their existing block probe.
+
+## Staged namespace and disk-backed file integration
+
+Independent QEMU 10.0.13 runs on both `max,pauth-impdef=on` and
+`cortex-a72` (single Cortex CPU, `virt` with GICv2) confirmed:
+
+- Default VFS: 41/41. Hardware timer IRQ and Mach wait: three rows each.
+- `KBLKFS1 mount: PASS /Volumes/KitDisk files=1`; DISK-1/2/3 and aggregate
+  PASS. The disk-backed file was opened, read across a sector boundary, and
+  checked for descriptor/offset and mutation behavior. This is a synthetic
+  read-only image, not APFS, HFS+, a root mount, or writable storage.
+- With a staged `/Volumes/Other`, the disk mount and staged namespace
+  coexist in the manifest. The same boot's original synthetic Mach-O tested
+  argv, relative and absolute links, empty directory enumeration, dangling
+  links, loops, and no host file traversal. Eight predicates passed and the
+  guest exited 0 (48 traced calls, zero missing calls or EL0 faults). Both
+  kernels reached idle. The test does not boot the actual zsh.
+- Negative and standalone checks: changing only the /etc link failed its
+  predicate with guest status 91; a malformed disk header was rejected;
+  changing a data sector independently failed DISK-2; no disk left default
+  VFS working. The host-only sentinel bytes were absent from the ELF.
+
+The synthetic root fixture and build inputs are described in
+[macOS-compatible root namespace](../docs/macos-rootfs.md).
