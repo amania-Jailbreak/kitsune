@@ -1,9 +1,12 @@
-# Kitsune
-
 <img src="assets/kitsune-logo.png" alt="Kitsune logo" width="128">
+
+# Kitsune
 
 Kitsune is a clean-room AArch64 kernel written in Rust that runs Mach-O binaries
 and aims for Darwin userland compatibility.
+
+> [!IMPORTANT]
+> Kitsune is an experimental project.
 
 It loads universal and arm64e images, provides the dynamic-linker launch ABI,
 and emulates selected instructions not supported by the host CPU. See
