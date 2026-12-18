@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [features]
 experimental-tmpfs = []
+experimental-tmpfs-large = ["experimental-tmpfs"]
 quiet-payload = []
 
 [profile.dev]

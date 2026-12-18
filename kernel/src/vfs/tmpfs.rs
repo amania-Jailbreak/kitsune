@@ -4,7 +4,11 @@ use super::{tree::{Loc,Name}, spec};
 use crate::{abi::{errno,structs::Timespec}, mm::uaccess};
 
 pub(super) const FILES: usize = 16;
-const CAPACITY: usize = 4096;
+const BLOCK_SIZE: usize = 4096;
+const FILE_BLOCKS: usize = if cfg!(feature="experimental-tmpfs-large") { 32 } else { 1 };
+const POOL_BLOCKS: usize = if cfg!(feature="experimental-tmpfs-large") { 64 } else { FILES };
+const CAPACITY: usize = FILE_BLOCKS * BLOCK_SIZE;
+const HOLE: u8 = u8::MAX;
 pub(super) const NAME: &[u8] = b"tmp";
 pub(super) const ROOT_MODE: u16 = 0o1777;
 
@@ -45,11 +49,16 @@ struct Node {
     mode: u16,
     len: usize,
     times: Times,
-    bytes: [u8; CAPACITY],
+    blocks: [u8; FILE_BLOCKS],
 }
 const EMPTY: Node = Node { ino: 0, linked: false,link:false, directory:false, parent:Loc::TmpRoot, opens: 0, name: Name::new(),
-    uid: 0, gid: 0, mode: 0, len: 0, times:EMPTY_TIMES, bytes: [0; CAPACITY] };
+    uid: 0, gid: 0, mode: 0, len: 0, times:EMPTY_TIMES, blocks: [HOLE; FILE_BLOCKS] };
 static mut NODES: [Node; FILES] = [EMPTY; FILES];
+// Fixed-size volatile arena, allocated lazily to individual files. Slots are
+// exclusively owned until truncation or the last reference to an unlinked inode.
+static mut BLOCKS: [[u8; BLOCK_SIZE]; POOL_BLOCKS] = [[0; BLOCK_SIZE]; POOL_BLOCKS];
+static mut USED: u64 = 0;
+const POOL_MASK: u64 = u64::MAX >> (64 - POOL_BLOCKS);
 static mut NEXT_ID: u64 = 2;
 // Separate from mutable inode metadata: resolving a link can recurse through
 // find/read metadata without aliasing the immutable target borrow.
@@ -147,6 +156,34 @@ pub(super) fn rmdir(id:u8)->Result<(),i32>{
     unlink(id)
 }
 
+fn blocks() -> &'static mut [[u8; BLOCK_SIZE]; POOL_BLOCKS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(BLOCKS) }
+}
+
+fn used() -> &'static mut u64 { unsafe { &mut *core::ptr::addr_of_mut!(USED) } }
+
+fn release_block(slot: &mut u8) {
+    if *slot != HOLE {
+        *used() &= !(1u64 << *slot);
+        *slot = HOLE;
+    }
+}
+
+fn allocate_block(slot: &mut u8) {
+    debug_assert_eq!(*slot, HOLE);
+    let free = POOL_MASK & !*used();
+    assert_ne!(free, 0, "reservation required");
+    let id = free.trailing_zeros() as u8;
+    blocks()[id as usize].fill(0);
+    *used() |= 1u64 << id;
+    *slot = id;
+}
+
+fn discard(n: &mut Node) {
+    for slot in &mut n.blocks { release_block(slot); }
+    *n = EMPTY;
+}
+
 pub(super) fn retain(id: u8) -> Result<(), i32> {
     let n=node(id)?;
     n.opens=n.opens.checked_add(1).ok_or(errno::ENFILE)?;
@@ -156,13 +193,13 @@ pub(super) fn release(id: u8) {
     let n=node(id).expect("tmpfs OFD lost its node");
     assert!(n.opens>0);
     n.opens-=1;
-    if n.opens==0 && !n.linked { *n=EMPTY; }
+    if n.opens==0 && !n.linked { discard(n); }
 }
 /// Roll back an entry that never passed open descriptor allocation.
 pub(super) fn discard_create(id:u8){
     let n=node(id).expect("failed create lost its node");
     assert!(n.linked&&n.opens==0);
-    *n=EMPTY;
+    discard(n);
 }
 
 pub(super) fn unlink(id: u8) -> Result<(),i32> {
@@ -170,7 +207,7 @@ pub(super) fn unlink(id: u8) -> Result<(),i32> {
     if !n.linked { return Err(errno::ENOENT); }
     n.times.ctime=clock()?;
     n.linked=false;
-    if n.opens==0 { *n=EMPTY; }
+    if n.opens==0 { discard(n); }
     Ok(())
 }
 pub(super) fn rename(id:u8,parent:Loc,target:&[u8])->Result<(),i32>{
@@ -236,12 +273,27 @@ pub(super) fn links(id: u8) -> u16 { node(id).map_or(0,|n|u16::from(n.linked)) }
 pub(super) fn name(id: u8) -> Option<Name> {
     node(id).ok().filter(|n|n.linked).map(|n|n.name)
 }
+/// Actual occupied space in 512-byte units, excluding sparse holes.
+pub(super) fn allocated(id:u8)->i64 {
+    node(id).map_or(0, |n| n.blocks.iter().filter(|&&slot| slot != HOLE).count() as i64
+        * (BLOCK_SIZE as i64 / 512))
+}
+
 pub(super) fn read(id: u8, pos: u64, out: &mut [u8]) -> Result<usize,i32> {
     let n=node(id)?;
-    let pos=pos.min(n.len as u64) as usize;
-    let count=out.len().min(n.len-pos);
+    let start=pos.min(n.len as u64) as usize;
+    let count=out.len().min(n.len-start);
     if count!=0 { n.times.atime=clock()?; }
-    out[..count].copy_from_slice(&n.bytes[pos..pos+count]);
+    let mut done=0;
+    while done<count {
+        let (logical,offset)=((start+done)/BLOCK_SIZE,(start+done)%BLOCK_SIZE);
+        let size=(BLOCK_SIZE-offset).min(count-done);
+        let slot=n.blocks[logical];
+        let dest=&mut out[done..done+size];
+        if slot==HOLE { dest.fill(0); }
+        else { dest.copy_from_slice(&blocks()[slot as usize][offset..offset+size]); }
+        done+=size;
+    }
     Ok(count)
 }
 pub(super) fn resize(id:u8,len:u64)->Result<(),i32>{
@@ -249,25 +301,48 @@ pub(super) fn resize(id:u8,len:u64)->Result<(),i32>{
     if len > CAPACITY as u64 { return Err(errno::EFBIG); }
     let now=clock()?;
     let len=len as usize;
-    if len>n.len { n.bytes[n.len..len].fill(0); }
+    if len<n.len {
+        for slot in &mut n.blocks[len.div_ceil(BLOCK_SIZE)..] { release_block(slot); }
+        if len%BLOCK_SIZE!=0 && n.blocks[len/BLOCK_SIZE]!=HOLE {
+            blocks()[n.blocks[len/BLOCK_SIZE] as usize][len%BLOCK_SIZE..].fill(0);
+        }
+    }
+    // A new extension consists entirely of holes or already-zero block tails.
     n.len=len;
     (n.times.mtime,n.times.ctime)=(now,now);
     Ok(())
 }
-/// Preflight overflow, capacity, and all user bytes before changing a node.
+
+/// Reject bad pointers and reserve capacity for the entire write before
+/// changing any bytes, timestamps, or length. The VFS call does not yield.
 pub(super) fn write_user(id:u8,pos:u64,address:u64,count:u64)->Result<u64,i32>{
     if count==0 { return Ok(pos); }
     let end=pos.checked_add(count).filter(|&v|v<=CAPACITY as u64).ok_or(errno::EFBIG)?;
     if !uaccess::range_has(address,count,uaccess::Access::Read) { return Err(errno::EFAULT); }
-    let mut copied=[0u8;CAPACITY];
-    let bytes=&mut copied[..count as usize];
-    if unsafe { uaccess::copy_from_user(address,bytes) } != Some(bytes.len()) { return Err(errno::EFAULT); }
-    let now=clock()?;
-    let node=node(id)?;
+    let n=node(id)?;
     let start=pos as usize;
-    if start>node.len { node.bytes[node.len..start].fill(0); }
-    node.bytes[start..end as usize].copy_from_slice(bytes);
-    node.len=node.len.max(end as usize);
-    (node.times.mtime,node.times.ctime)=(now,now);
+    let tail=end as usize;
+    let needed=n.blocks[start/BLOCK_SIZE..tail.div_ceil(BLOCK_SIZE)].iter()
+        .filter(|&&slot| slot==HOLE).count();
+    if needed>(POOL_MASK & !*used()).count_ones() as usize { return Err(errno::ENOSPC); }
+    let now=clock()?;
+    let mut done=0;
+    while start+done<tail {
+        let (logical,offset)=((start+done)/BLOCK_SIZE,(start+done)%BLOCK_SIZE);
+        let size=(BLOCK_SIZE-offset).min(tail-start-done);
+        let slot=&mut n.blocks[logical];
+        if *slot==HOLE { allocate_block(slot); }
+        let dest=&mut blocks()[*slot as usize][offset..offset+size];
+        // SAFETY: range_has prevalidated every source page and the complete
+        // range (including overflow and EL0 permissions). No other CPU or
+        // concurrent address-space mutation can invalidate that result while
+        // the kernel performs this non-yielding syscall.
+        for (i,byte) in dest.iter_mut().enumerate() {
+            *byte=unsafe{core::ptr::read_volatile((address+(done+i) as u64) as *const u8)};
+        }
+        done+=size;
+    }
+    n.len=n.len.max(tail);
+    (n.times.mtime,n.times.ctime)=(now,now);
     Ok(end)
 }

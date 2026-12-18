@@ -193,12 +193,15 @@ fn publish(addr: u64, obj: Obj) -> SyscallResult {
     let dev = if matches!(obj.loc,Loc::TmpRoot|Loc::TmpFile(_)|Loc::TmpLink(_)|Loc::TmpDir(_)) { 4 } else { dev };
     let rdev = if tree::is_tty(obj.loc) { 2 } else if obj.kind == Kind::Char { 1 } else { 0 };
     let times=match stat_times(obj){Ok(times)=>times,Err(error)=>return SyscallResult::err(error)};
+    let blocks = (size + 511) / 512;
+    #[cfg(feature="experimental-tmpfs")]
+    let blocks = if let Loc::TmpFile(id)=obj.loc { super::tmpfs::allocated(id) } else { blocks };
     publish_stat(addr, dev, obj.kind.file_type(), owner_mode(obj), tree::nlink(obj.loc),
-                 tree::identity(obj.loc), rdev, size, times)
+                 tree::identity(obj.loc), rdev, size, blocks, times)
 }
 
 fn publish_stat(addr: u64, dev: u32, kind: u16, metadata: OwnerMode, links: u16, ino: u64, rdev: u32,
-                size: i64, times:StatTimes) -> SyscallResult {
+                size: i64, blocks:i64, times:StatTimes) -> SyscallResult {
     if addr == 0 {
         return SyscallResult::err(errno::EFAULT);
     }
@@ -221,7 +224,7 @@ fn publish_stat(addr: u64, dev: u32, kind: u16, metadata: OwnerMode, links: u16,
         st_ctimespec: times.ctime,
         st_birthtimespec: times.birth,
         st_size: size,
-        st_blocks: (size + 511) / 512,
+        st_blocks: blocks,
         st_blksize: PAGE_SIZE as u32,
         st_flags: 0,
         st_gen: 0,
@@ -924,7 +927,7 @@ fn h_lstat(args: &[u64; 8]) -> SyscallResult {
 
 fn h_fstat(args: &[u64; 8]) -> SyscallResult {
     if let Some((ino, queued)) = vfs::pipe_metadata(args[0] as i32) {
-        return publish_stat(args[1], 3, spec::S_IFIFO, OwnerMode { uid: 0, gid: 0, bits: 0o600 }, 0, ino, 0, queued, UNKNOWN_TIMES);
+        return publish_stat(args[1], 3, spec::S_IFIFO, OwnerMode { uid: 0, gid: 0, bits: 0o600 }, 0, ino, 0, queued, (queued+511)/512, UNKNOWN_TIMES);
     }
     match vfs::object(args[0] as i32) {
         Some(obj) => publish(args[1], obj),
