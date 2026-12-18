@@ -217,20 +217,22 @@ pub unsafe fn run() -> bool {
     };
     commpage::describe();
     let leaf = paging::user_page_bits(commpage::BASE);
-    // `user_page_bits` reports the descriptor's `UXN` bit, so an executable page
-    // has it clear; `AP = 0b11` is the EL1-RO/EL0-RO encoding (`Attributes::USER_RX`).
-    let comm_rx = leaf.map(|(_, ap, xn)| ap == 0b11 && !xn).unwrap_or(false);
+    // AP=0b11 and UXN=1 are the read-only data-page attributes.
+    let comm_ro = (0..commpage::SIZE / PAGE_SIZE as u64).all(|i| {
+        paging::user_page_bits(commpage::BASE + i * PAGE_SIZE as u64)
+            .map(|(_, ap, xn)| ap == 0b11 && xn).unwrap_or(false)
+    });
     crate::println!(
-        "> 3b: commpage [{:#x}..{:#x}) present={} ap={} uxn={} (EL0 read+execute, write-protected): {}",
+        "> 3b: commpage [{:#x}..{:#x}) present={} ap={} uxn={} (EL0 read-only, execute-never): {}",
         commpage::BASE,
         commpage::BASE + commpage::SIZE,
         leaf.is_some(),
         leaf.map(|l| l.1).unwrap_or(0),
         leaf.map(|l| l.2).unwrap_or(true),
-        comm_rx
+        comm_ro
     );
     ok &= comm == commpage::BASE;
-    ok &= comm_rx;
+    ok &= comm_ro;
 
     // ---- 3b. the reserved window refuses every request class ----
     //
@@ -319,18 +321,17 @@ pub unsafe fn run() -> bool {
     );
     ok &= anon_ok;
 
-    // ---- 7. initial stack at USRSTACK64, with pfz= at the commpage ----
+    // ---- 7. initial stack at USRSTACK64, with the absent text address ----
     let seed = crate::arch::cpu::cntpct_el0();
     let (stack_base_now, stack_top_now) = stack::geometry(0);
     let stack_pages = (stack_top_now - stack_base_now) / PAGE_SIZE as u64;
-    let mut b_pfz = [0u8; 96];
     let mut b_guard = [0u8; 96];
     let mut b_entropy = [0u8; 96];
     let mut b_munge = [0u8; 96];
     let mut b_mainstack = [0u8; 160];
     let mut b_thport = [0u8; 96];
     let mut b_security = [0u8; 96];
-    let pfz = render!(b_pfz, "pfz=0x{:x}", commpage::BASE);
+    let pfz = commpage::PFZ;
     let guard_s = render!(b_guard, "stack_guard=0x{:x}", seed & !0xff00u64);
     let entropy_s = render!(
         b_entropy,
@@ -494,7 +495,16 @@ pub unsafe fn run() -> bool {
     // The kernel's own view of `apple[1]` must be the pointer EL0 read, and the
     // string behind it must be the `pfz=` value the kernel generated.
     let kernel_apple1 = peek_u64(layout.apple + 8);
-    let pfz_ok = pfz_ptr == kernel_apple1 && pfz_string == pfz;
+    let no_text = vma::iter().filter(|v| v.kind == VmaKind::Comm).count() == 2
+        && vma::iter().filter(|v| v.kind == VmaKind::Comm).all(|v|
+            v.start == commpage::BASE || v.start == commpage::RO_BASE
+        );
+    if !no_text {
+        crate::println!("[exec] FAIL premise 'no optional commpage text mapping'");
+    }
+    let pfz_ok = no_text && pfz_ptr.is_some() && pfz_ptr == kernel_apple1
+        && pfz_string == commpage::spec::ABSENT_TEXT_PFZ;
+    crate::println!("[exec] CPX-3: {}", if pfz_ok { "PASS" } else { "FAIL" });
     crate::println!(
         "> 3b: EL0 read apple[1] -> {:#x} = \"{}\" (expects \"{}\") {}",
         pfz_ptr.unwrap_or(0),
@@ -642,12 +652,21 @@ pub unsafe fn run() -> bool {
     );
     ro_ok &= ro_write_ok;
 
-    // (e) an EL0 instruction fetch from the page. The fetch faults on every
+    let readable = commpage_ok && pairs.iter().all(|(a, b, _)| {
+        obs(*a).is_some() && obs(*a) == obs(*b)
+    }) && compared > 0 && differing == 0;
+    if !readable {
+        crate::println!("[exec] FAIL premise 'both fixed data pages are readable and equal'");
+    }
+    // (e) an EL0 instruction fetch from each data page. The fetch faults on every
     // retry because the probe convention resumes at `ELR + 4`, which is inside
     // the same non-executable page, so the context is expected to end; what the
     // kernel checks is the first recorded abort.
-    let mut fetch_ok = false;
-    {
+    for (base, size, row, mapping_ok) in [
+        (commpage::BASE, commpage::SIZE, "CPX-1", comm_ro),
+        (commpage::RO_BASE, commpage::RO_SIZE, "CPX-2", ro_ok),
+    ] {
+        let mut fetch_ok = false;
         let page = match vm::map_anon(0, PAGE_SIZE as u64, vm::PROT_ALL, false, VmaKind::Anon, "ro-fetch") {
             Ok(p) => p,
             Err(e) => {
@@ -659,7 +678,7 @@ pub unsafe fn run() -> bool {
         if page != 0 {
             // `movz` + one `movk` per non-zero halfword of `RO_BASE`, then
             // `br x9` and a `brk #0` in case the fetch ever returns.
-            let half = |shift: u32| ((commpage::RO_BASE >> (16 * shift)) & 0xffff) as u32;
+            let half = |shift: u32| ((base >> (16 * shift)) & 0xffff) as u32;
             let mut prog: [u32; 8] = [0; 8];
             let mut n = 0usize;
             prog[n] = 0xd280_0000 | (half(0) << 5) | 9; // movz x9, #bits[15:0]
@@ -699,15 +718,15 @@ pub unsafe fn run() -> bool {
             let fsc = first.map(|p| p.esr & 0x3f).unwrap_or(u64::MAX);
             let inside = fp
                 .iter()
-                .all(|p| p.far >= commpage::RO_BASE && p.far < commpage::RO_BASE + commpage::RO_SIZE);
+                .all(|p| p.far >= base && p.far < base + size);
             fetch_ok = ec_iabort
                 && fsc == FSC_PERMISSION_LEVEL3
                 && inside
-                && first.map(|p| p.far == commpage::RO_BASE).unwrap_or(false)
+                && first.map(|p| p.far == base).unwrap_or(false)
                 && status == crate::exception::USER_FAULT_STATUS;
             crate::println!(
                 "> 3b: EL0 fetch from {:#x} -> IABORT_EL0={} FSC={:#x} (permission level 3 = {:#x}), {} retry(ies) inside the page, context ended with status {}: {}",
-                commpage::RO_BASE,
+                base,
                 ec_iabort,
                 fsc,
                 FSC_PERMISSION_LEVEL3,
@@ -720,8 +739,10 @@ pub unsafe fn run() -> bool {
                 ro_ok = false;
             }
         }
+        let passed = readable && mapping_ok && fetch_ok;
+        crate::println!("[exec] {}: {}", row, if passed { "PASS" } else { "FAIL" });
+        ro_ok &= passed;
     }
-    ro_ok &= fetch_ok;
 
     // (f) the fixed address and the reserved region around it are not handed out
     // to a user mapping: a fixed request that names either page is refused, and

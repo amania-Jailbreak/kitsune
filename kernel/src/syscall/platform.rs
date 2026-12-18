@@ -335,15 +335,8 @@ pub fn selftest() -> bool {
     // ---- one line per vector, one check per step ---------------------------
     for vector in spec::PLATFORM_VECTORS.iter() {
         if vector.multi_thread {
-            // `per_thread_scope` needs two threads of one task. This kernel runs
-            // one EL0 thread per address space, so the vector is not evaluated
-            // here; the per-thread scope is structural instead, because the
-            // value lives in `TPIDRRO_EL0`, which the architecture banks per
-            // thread and not per task.
-            crate::println!(
-                "[syscall]   skip {} (two threads of one task; the value lives in TPIDRRO_EL0, banked per thread)",
-                vector.id
-            );
+            // The two-thread M1 vector reports this verdict after observing
+            // distinct identities and values across real thread switches.
             continue;
         }
         // `precondition` of every vector evaluated here is "the thread has never

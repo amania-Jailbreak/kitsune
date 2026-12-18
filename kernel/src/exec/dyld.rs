@@ -305,7 +305,7 @@ pub unsafe fn run() -> bool {
             return false;
         }
     };
-    // ---- 3. commpage: the page `pfz=` points at ----
+    // ---- 3. commpage: the fixed data pages ----
     let commpage = match crate::mm::commpage::install() {
         Some(base) => base,
         None => {
@@ -317,7 +317,7 @@ pub unsafe fn run() -> bool {
     crate::mm::commpage::describe();
     ok &= commpage == crate::mm::commpage::BASE;
     crate::println!(
-        "> 3a: commpage mapped at {:#x} ({} byte(s), r-x for EL0)",
+        "> 3a: commpage mapped at {:#x} ({} byte(s), r-- for EL0)",
         commpage,
         crate::mm::commpage::SIZE
     );
@@ -347,17 +347,14 @@ pub unsafe fn run() -> bool {
     let seed = crate::arch::cpu::cntpct_el0();
     let (stack_base, stack_top) = stack::geometry(0);
     let stack_pages = (stack_top - stack_base) / crate::mm::desc::PAGE_SIZE as u64;
-    let mut b_pfz = [0u8; 96];
     let mut b_guard = [0u8; 96];
     let mut b_entropy = [0u8; 96];
     let mut b_munge = [0u8; 96];
     let mut b_mainstack = [0u8; 128];
     let mut b_thport = [0u8; 96];
     let mut b_security = [0u8; 96];
-    // `pfz=` carries the commpage text area. Milestone 3A reports the specified
-    // base without mapping it; Milestone 3B maps the page and runs an EL0 reader
-    // against it.
-    let pfz = render!(b_pfz, "pfz=0x{:x}", crate::mm::commpage::BASE);
+    // No optional executable commpage text is installed.
+    let pfz = crate::mm::commpage::PFZ;
     // `stack_guard`: one random value whose second byte is masked to zero.
     let guard = seed & !0xff00u64;
     let guard_s = render!(b_guard, "stack_guard=0x{:x}", guard);

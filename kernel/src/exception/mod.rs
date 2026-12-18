@@ -115,6 +115,7 @@ pub unsafe extern "C" fn rust_exception_handler(
     frame: *mut ArmSavedState64,
     kind: u32,
     origin: u32,
+    simd: *mut crate::arch::saved_state::SimdState,
 ) {
     EXCEPTION_COUNT += 1;
     let f = &mut *frame;
@@ -129,7 +130,7 @@ pub unsafe extern "C" fn rust_exception_handler(
     // context is never replaced.
     let origin = ExceptionOrigin::from_idx(origin as usize);
     if origin_is_lower(origin) && crate::thread::active() {
-        crate::thread::on_exception_return(f);
+        crate::thread::on_exception_return(f, &mut *simd);
     }
 }
 

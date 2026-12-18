@@ -81,18 +81,18 @@ against the specifications in `../specs/`.
 | Full TTBR0 48-bit user window (`0x1_0000_0000..0x1_0000_0000_0000`) with L1/L2/L3 tables allocated and released on demand (bitmap table allocator) | `src/mm/paging.rs` | `tt_geometry`, `table_descriptor_bits` |
 | Leak-free teardown: every EL0 leaf frame and every emptied page table returns to the pool | `src/mm/paging.rs` (`release_user_space`, `prune_tables`), `src/exec/mod.rs` (`release_address_space`) | `tt_geometry` |
 | `__PAGEZERO` as a frame-less reserved range (`VMA` kind `guard`), access traps as `DABORT_EL0` | `src/exec/mod.rs`, `src/mm/vma.rs` | `segment_mapping`, `esr_ec_encodings` |
-| Commpage at the fixed VA `0xf_ffff_c000`: dedicated frame, spec field layout, `r-x` for EL0 (`AP=0b11`, `UXN` clear) | `src/mm/commpage.rs`, `build.rs` (generated `commpage_spec.rs`) | `commpage_base`, all 23 `commpage_field` records |
+| Commpage at the fixed VA `0xf_ffff_c000`: dedicated frames, spec field layout, `r--` for EL0 (`AP=0b11`, `UXN` set) | `src/mm/commpage.rs`, `build.rs` (generated `commpage_spec.rs`) | `commpage_base`, all 23 `commpage_field` records |
 | Second fixed page at `0xf_ffff_4000`: EL0 read-only and execute-never (`AP=0b11`, `UXN` set), so an EL0 write or fetch is a level-3 permission fault and not a translation fault | `src/mm/commpage.rs` | `commpage_ro_base`, `commpage_ro_field`, `commpage_ro_rules.second_page_contract` |
 | Two-page content contract: one computation per field during boot, copied into the second frame before either page is mapped for EL0, then never written again; the kernel write path refuses the window, and `install` reads the four published ranges back through both mappings and fails if they differ | `src/mm/commpage.rs`, `src/mm/vm.rs` (`write_user`) | `second_page_contract.two_page_content_contract` (`equal_bytes`, `write_model`) |
 | Reserved window `0xf_ffff_0000..0x1_0000_0000` (four 16 KiB pages): every release, remap, protection downgrade, maximum-protection widening and fixed-address allocation that names it is refused at the point of the request, with the status of its class (VM 1/2/3, BSD 22/13/12); a request for the protection a page already has succeeds and changes nothing | `src/mm/commpage.rs` (`Refusal`, `Window`), `src/mm/vm.rs`, `src/mm/vma.rs`, `src/syscall/{bsd,mach_vm}.rs` | `commpage_ro_rules.second_page_contract.guard_region` (`guard_region.window`, `automatic_allocation`), `fixed_address_request_rule` (`covered_requests`, `error_convention`) |
-| `pfz=` in `apple[]` points at the mapped commpage (the record's "commpage text area") | `src/exec/stack.rs`, `src/exec/dyld.rs`, `src/exec/milestone3b.rs` | `apple_vector` (order 1) |
+| `pfz=0x0` in `apple[]` indicates the optional executable commpage text is absent | `src/exec/stack.rs`, `src/exec/dyld.rs`, `src/exec/milestone3b.rs` | `apple_vector` (order 1) |
 | Recoverable EL0 abort probe (records `ESR`/`FAR`/`ELR`, resumes at `PC+4`, bounded) | `src/exception/mod.rs`, `src/exception/esr.rs` | `esr_ec_encodings` (+ the architected lower-EL abort encodings) |
 | `shared_region_check_np` 294 with `EINVAL`/`ENOMEM` fallback semantics and both sentinel arguments | `src/syscall/dyld_init.rs` | `syscall_abi` 294 |
 | `csops` 169 / `csops_audittoken` 170 for every defined op, with the exact/minimum buffer rules | `src/syscall/dyld_init.rs` | `csops_ops`, `csops_buffer`, `cs_status_flags`, `csops_rules` |
 | `csrctl` 483, `kdebug` family 177–180, `getpid`/`getuid`/`geteuid`/`getgid`/`getegid`/`issetugid`/`thread_selfid`/`bsdthread_register` | `src/syscall/dyld_init.rs` | `syscall_abi`, `kdebug_contract` |
 | Path tracing on every file lookup (`open`/`stat`/`fstatat`/`getattrlist`), then `ENOENT` | `src/syscall/dyld_init.rs`, `src/syscall/vfs.rs` | `syscall_error_rules` |
 | Mach traps 15/31/32/47 added; the full 15-entry descriptor table names every trap in the trace | `src/syscall/dyld_init.rs`, `src/abi/dispatch.rs` | `mach_trap_descriptor.trap_table_entry_semantics` |
-| 3B run: layout, commpage read-back, the refusal of every window request class, `__PAGEZERO` fault, leak check | `src/exec/milestone3b.rs` | — |
+| 3B run: layout, commpage read-back, permission faults on both data-page fetches (CPX-1/2), absent-text launch string (CPX-3), refusal of every window request class, `__PAGEZERO` fault, leak check | `src/exec/milestone3b.rs` | — |
 
 The commpage base, its page size and all 23 field offsets are **generated** from
 `specs/dyld_runtime_abi.jsonl` by `build.rs` into `$OUT_DIR/commpage_spec.rs`; the
@@ -105,7 +105,7 @@ record disappears.
 
 | page | address | protection for EL0 | what it carries |
 |---|---|---|---|
-| `commpage_base` | `0xf_ffff_c000` (16 KiB) | `r-x`, never writable | the commpage field layout; `pfz=` points here |
+| `commpage_base` | `0xf_ffff_c000` (16 KiB) | `r--`, execute-never | the commpage field layout; no executable text installed |
 | `commpage_ro_base` | `0xf_ffff_4000` (16 KiB) | `r--`, execute-never | the fields a consumer reads with no fallback: `+0x024`, `+0x025`, `+0x037`, `+0x084` |
 
 Both pages are installed by `mm::commpage::install`, and the four 16 KiB pages
@@ -249,7 +249,7 @@ never overlap, and 3B verifies that at runtime:
 | syscall stub page (`STUB_BASE`) | `0x0000_0001_5000_0000` | 4 KiB | `r-x`, 2C path |
 | initial stack | top `USRSTACK64 = 0x0000_0001_6fe0_0000` | 16 KiB default | grows down |
 | anonymous region (`USER_ANON_BASE`) | `0x0000_0001_8000_0000` | first fit upwards | `mmap`, `mach_vm_allocate` |
-| commpage (`commpage_base`) | `0x0000_000f_ffff_c000` | 16 KiB (spec) | `r-x`, `pfz=` points here |
+| commpage (`commpage_base`) | `0x0000_000f_ffff_c000` | 16 KiB (spec) | `r--`, no executable text installed |
 | second fixed page (`commpage_ro_base`) | `0x0000_000f_ffff_4000` | 16 KiB (spec) | `r--`, no kernel write after boot |
 | reserved window | `0x0000_000f_ffff_0000..0x0000_0010_0000_0000` | 64 KiB (four 16 KiB pages) | refused to every user request; guard pages unmapped |
 
@@ -578,7 +578,12 @@ resolve against one table.
 ### What runs
 
 After `MILESTONE 2C/2B/3A/3B` have reported `PASS`, `exec::payload_run::run`
-starts the staged program at EL0:
+runs the failed-launch teardown acceptance vector before checking for a staged
+payload. LFT-1 observes a rejected launch following successful frame and table
+allocation, with no EL0 entry. LFT-2 checks both counters return to baseline
+after the same teardown used for a failed payload launch. The vector prints
+`[payload] failed image launch teardown`. If a program is staged, it then
+starts at EL0:
 
 * the program is `/usr/bin/true` when the bundle has it, otherwise the first file
   that parses as an `MH_EXECUTE` arm64 Mach-O;
@@ -586,7 +591,7 @@ starts the staged program at EL0:
   does not carry falls back to the built-in one; a path missing from both stops
   the run with a message);
 * an image with a linker is mapped like 3A (linker at `0x1_1000_0000`, the
-  `dyld_runtime_abi` stack, `pfz=` pointing at the commpage), one without goes
+  `dyld_runtime_abi` stack, `pfz=0x0`), one without goes
   through the 2C loader, which applies its chained fixups and installs the stub
   page;
 * the transcript lists the slice selected in each universal container, every
@@ -1476,6 +1481,21 @@ image covers still faults.
   `[trace] fault record:` line, with the kind, the direction and the width when the
   architecture carries one.
 
+### SIMD and floating-point context
+
+The 288-byte integer frame remains unchanged. A separate aligned 528-byte state
+captures all 128 bits of V0–V31 and FPCR/FPSR before the exception handler runs.
+The selected thread's state is restored on exception return. Initial exec and
+created threads start with zero state, while the launcher restores its own
+D8–D15 and FPCR/FPSR when the task exits.
+
+The generated EC0 and SVC probe reports SIMD-1 and SIMD-2. The existing M1
+two-thread program additionally checks clean child state (SIMD-3) and the full
+restored parent state (SIMD-4) after a blocking message exchange. The state-loss
+cause of the earlier null read is specified in
+`12_page_zero_and_shared_region.jsonl/stop_point_cause/simd_state_loss_before_null_read`.
+The address-zero guard continues to report translation faults.
+
 ## Milestone M1 — the spine: threads, exception delivery and port messages
 
 M1 is the first milestone whose subject is the task rather than a single user
@@ -1490,10 +1510,10 @@ that decides them belongs to the verification wall (`VERIFY_WALL_C.md`, §7).
 | `mach_msg_trap` / `mach_msg_overwrite_trap` / `mach_msg2_trap`: dispositions, rights, blocking with timeout, header rewrite at delivery, "a failed send moves nothing" | `src/ipc/msg.rs`, `src/syscall/m1.rs` | `42_port_messaging.jsonl/{message_transfer,concurrency_contract}` |
 | Bootstrap name → echo service round trip, `mach_port_mod_refs` (19), the thread/task exception port set/clear requests | `src/ipc/service.rs`, `src/syscall/m1.rs`, `src/syscall/ports.rs` | `bootstrap_port_contract`, `control_message` |
 | Exception delivery: kind from `ESR_EL1.ISS`, address and instruction word in the message, thread scope before task scope, status 0 re-executes the instruction, the task ends with the signal in the status word | `src/ipc/exception.rs`, `src/exception/mod.rs` | `41_exception_delivery.jsonl` (whole file) |
-| The six acceptance vectors as self-tests, each with the record's own row identifiers and named premises | `src/exec/m1_run.rs`, generated `m1_threads.bin` / `m1_bootstrap.bin` / `m1_fault.bin` | `43_m1_acceptance.jsonl/test_vector` |
+| The acceptance vectors as self-tests, each with the record's own row identifiers and named premises | `src/exec/m1_run.rs`, generated `m1_threads.bin` / `m1_bootstrap.bin` / `m1_fault.bin` | `43_m1_acceptance.jsonl/test_vector` |
 | Build-time generation and checking: layout arithmetic, `msgh_bits` recomputation, descriptor words, reply identifier, status-word signals, trap index inversion, the gate labels | `build.rs` (`generate_m1_spec`, `generate_m1_programs`) | `43_m1_acceptance.jsonl/regression_gate`, `38_build_conventions.jsonl` |
 
-The three groups M1 adds are `[threads]`, `[messages]` and `[faults]`; the
+The three groups M1 adds are `[threads]`, `[messages]` and `[faults]`. The `per_thread_scope` platform-entry verdict uses the real M1 two-thread observations V1-1 through V1-6 and V1-9, including the first read of the new thread. The
 regression gate's eleven existing labels are unchanged, and `build.rs` refuses to
 build if one of them stops appearing in `src/`.
 

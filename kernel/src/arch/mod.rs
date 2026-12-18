@@ -9,6 +9,14 @@ pub mod saved_state;
 pub mod vectors;
 
 use core::arch::global_asm;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+static USER_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of EL0 entries attempted through the architecture trampoline.
+pub fn user_entries() -> usize {
+    USER_ENTRIES.load(Ordering::Relaxed)
+}
 
 // Pull in the EL1->EL0 entry trampoline (enter_user).
 global_asm!(include_str!("enter_user.S"));
@@ -42,6 +50,7 @@ pub unsafe fn run_user(
     // context starts from 0 and its first read of the register agrees with the
     // platform entry's read operation.
     cpu::write_tpidrro_el0(0);
+    USER_ENTRIES.fetch_add(1, Ordering::Relaxed);
     enter_user(entry, user_sp, argc, argv, envp, apple);
 }
 

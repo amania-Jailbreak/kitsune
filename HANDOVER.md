@@ -4,10 +4,11 @@ Everything a successor needs: what exists, what was observed, what is broken,
 what is planned, and how work is done here. Read `AGENTS.md` first for the rules;
 this file is the state and the plan.
 
-Snapshot date: 2026-12-17. `HEAD = d3a2bc5`, branch `main`, remote
-`origin = https://github.com/amania-Jailbreak/kitsune.git`, tree clean apart
-from untracked pipeline scratch (`kernel/.opencode/`, `opencode.json.bak`,
-`prompts/`).
+Snapshot date: 2026-12-18. `HEAD = 66549c6`, branch `main`, remote
+`origin = https://github.com/amania-Jailbreak/kitsune.git`. The O1–O5 changes
+are in the working tree and have been observed in verification copies. The
+pre-existing untracked pipeline scratch is unchanged. The new implementation
+module `kernel/src/exec/simd_run.rs` is part of the working-tree change.
 
 ---
 
@@ -20,15 +21,20 @@ not implement, routes SVCs by register, provides the Mach VM and report/exit
 surfaces, and — as of M1 — runs two threads of one task, completes a Mach
 message round trip through a bootstrap name, and delivers a fault to an
 exception port where the handler's reply re-executes the faulting instruction.
-26 self-test groups print `PASS` in one boot with no `FAIL`, no `MISMATCH` and no
-leak. What does not exist yet: a filesystem, a process model with more than one
-address space, pre-emption, a real dynamic linker or C library on top, and a
-service manager. The external payload reaches 15 calls and stops on a read of
-address 0, which is classified but not yet explained.
+All 26 earlier verdict lines and 11 additional lines read `PASS` in the
+current QEMU verification, with no `FAIL`, `MISMATCH` or teardown leak.
+The external payload now makes 65 calls and ends through `abort_with_payload`
+with status 6, zero EL0 faults and 11 unimplemented calls. The former 15-call
+null read was caused by loss of live SIMD registers during exception handling.
+What does not exist yet: a filesystem, a process model with more than one
+address space, pre-emption, a complete dynamic linker and C library launch,
+and a service manager.
 
-Scale: 22 specification files with 910 records; 76 Rust sources, ~31.6k lines
-including the assembly; 10 verification reports in
-`/home/amania/kitsune-verify/verify/`.
+Scale: 22 specification files with 921 records, 77 Rust sources, ~31.9k lines
+including assembly. The previous 10 verification reports remain in
+`/home/amania/kitsune-verify/verify/`. Current logs are in
+`kernel/target/wall-c-final/` and the O1 diagnostic traces in
+`kernel/target/wall-c-o1/`.
 
 ---
 
@@ -37,8 +43,10 @@ including the assembly; 10 verification reports in
 ### 2.1 Boot and architecture (`kernel/src/arch`, `kernel/src/boot`)
 
 * EL2→EL1 bring-up on QEMU `virt`, PL011 console, exception vectors, the saved
-  frame (`vectors.S`: 336 bytes + stash, no guest register used as scratch) and
-  the EL0 entry path.
+  frame (`vectors.S`: 864 bytes plus a 32-byte stash, including the unchanged
+  288-byte integer ABI and separate 528-byte SIMD/FP context), and the EL0
+  entry path. The entire vector file and FPCR/FPSR survive exception return
+  and thread switching. The launcher restores its own callee-saved FP state.
 * EL0 architectural controls: PAN, UAO, `FEAT_PAuth`/`FEAT_BTI` opt-in when the
   core reports them, `TPIDRRO_EL0` accessors, `CNTPCT_EL0`/`CNTFRQ_EL0`.
 * Kernel image linked at `0x4008_0000`.
@@ -49,7 +57,9 @@ including the assembly; 10 verification reports in
   placed/reserved distinction, user copy in/out, page-descriptor attributes.
 * Two fixed user pages: commpage `0x0000000FFFFFC000` and its read-only sibling
   `0x0000000FFFFF4000`, 16 KiB each, equal bytes at the published offsets, written
-  once at boot, EL0-readable. The surrounding 64 KiB window refuses user
+  once at installation, EL0-readable and execute-never. Optional executable
+  text is absent, so the launch vector contains `pfz=0x0`. The surrounding
+  64 KiB window refuses user
   requests (release, remap, protection change, fixed placement).
 * Guard at address 0: reserved, never mapped, never handed out; a read there is a
   stage-1 translation fault with address, direction and width recorded.
@@ -127,7 +137,7 @@ including the assembly; 10 verification reports in
 ## 3. The specification system
 
 `specs/` is the input: `build.rs` parses it, generates constants, tables and EL0
-test pages, and fails the build when code and record disagree. 22 files, 910
+test pages, and fails the build when code and record disagree. 22 files, 921
 records. Rules are in `specs/AGENTS.md`; provenance classes are `Measured`,
 `Defined`, `Architecture`, `Open-source derived`.
 
@@ -136,24 +146,24 @@ records. Rules are in `specs/AGENTS.md`; provenance classes are `Measured`,
 | `00_artifact_metadata.jsonl` | 1 | provenance of the analysed artefact, shared region bounds |
 | `10_syscall_abi.jsonl` | 1 | register conventions of a BSD call |
 | `11_errno_convention.jsonl` | 1 | errno conversion on the BSD path |
-| `12_page_zero_and_shared_region.jsonl` | 6 | the guard at 0, fault classification, shared region, stop-point verdicts |
+| `12_page_zero_and_shared_region.jsonl` | 7 | the guard at 0, fault classification, shared region, stop-point verdicts |
 | `20_macho_segments.jsonl` | 6 | segment layouts |
 | `21_image_headers.jsonl` | 4 | image headers |
 | `30_report_and_exit.jsonl` | 15 | descriptors, write, exit, status word, no-console rule |
-| `40_threads_and_scheduling.jsonl` | 7 | thread model, saved state, per-thread value, 360/361, switch points |
+| `40_threads_and_scheduling.jsonl` | 8 | thread model, saved state, per-thread value, 360/361, switch points |
 | `41_exception_delivery.jsonl` | 7 | registration wire form, raise message, reply semantics, termination |
 | `42_port_messaging.jsonl` | 11 | header, rights, lifecycle, bootstrap, transfer, dead names |
-| `43_m1_acceptance.jsonl` | 13 | the six M1 vectors, the gate, the injection table |
+| `43_m1_acceptance.jsonl` | 16 | the six M1 vectors, the gate, the injection table |
 | `abi_structs.jsonl` | 10 | `stat64`, `iovec`, `timespec` offsets |
 | `arm64_cpa_emulation.jsonl` | 35 | FEAT_CPA encodings, operand rules, vectors |
-| `arm64_mmu_exceptions.jsonl` | 17 | ESR, frame layout, preservation rule, observation vectors |
+| `arm64_mmu_exceptions.jsonl` | 20 | ESR, frame layout, preservation rule, observation vectors |
 | `arm64_pauth_lr_emulation.jsonl` | 37 | the six link-register forms |
 | `arm64_undefined_insn_emulation.jsonl` | 25 | dispatch table, sysreg encodings, inventories |
 | `bsd_syscalls.jsonl` | 11 | core BSD numbers |
 | `bsd_syscalls_extended.jsonl` | 588 | the full number→name/arity table, `mmap` contract |
-| `dyld_runtime_abi.jsonl` | 48 | stack, `apple[]`, entry registers, both fixed pages, shared region |
+| `dyld_runtime_abi.jsonl` | 50 | stack, `apple[]`, entry registers, both fixed pages, shared region |
 | `mach_ipc_vm.jsonl` | 24 | rights, message layouts, VM calls, allocation semantics, target naming |
-| `mach_traps.jsonl` | 23 | routing, dispatch order, platform entry, return conventions |
+| `mach_traps.jsonl` | 24 | routing, dispatch order, platform entry, return conventions |
 | `macho_loader.jsonl` | 20 | headers, load commands, fixups, thread state |
 
 Generated artefacts (never hand-edited): `<OUT_DIR>/{commpage,mach_trap,m1,vm_report}_spec.rs`,
@@ -171,7 +181,8 @@ qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
   -kernel target/aarch64-unknown-none/release/kitsune-kernel
 ```
 
-The last full verification (`wall_c_verification_round10.md`) observed:
+The round-10 verification (`wall_c_verification_round10.md`) observed the
+following baseline, all of which remains green in the O1–O5 verification:
 
 | group | verdict | covers |
 |---|---|---|
@@ -195,17 +206,27 @@ The last full verification (`wall_c_verification_round10.md`) observed:
 | `[faults]` (four) | PASS | M1-3/3b: delivery with retry, no-handler and after-clear termination, scope order |
 | `[m1] groups …` | PASS | M1-4: eleven earlier labels still green in the same boot |
 
-26 verdict lines, no `FAIL`, no `MISMATCH`, teardown `leak: none` everywhere
-(`0/1024` frames, `14/128` tables). Payload: internal dummy stops on a write to
-the second fixed page (`status 139`, 22 calls, 1 fault); external rootfs stops on
-a read of address 0 (`status 139`, 15 calls, 2 without a handler).
+The current four normal runs (`max`, `cortex-a72`, internal dummy, external
+rootfs) each contain 37 lines ending in `: PASS`, with zero `FAIL` and zero
+`MISMATCH`, plus successful LFT detail rows. Every run reached the idle loop.
+The old 26 verdict lines are present. All measured teardown counters return to
+`0/1024` frames and `14/128` tables. The dummy retains its expected second-page
+write permission fault (22 calls, status 139). The external run has 65 calls,
+status 6 from `abort_with_payload`, and zero EL0 faults.
 
-Sensitivity was demonstrated, not assumed: each defect found in rounds 6–9 was
-reintroduced in a copy and the named row turned red — per-thread value not
-restored, fault instruction resumed from the next instruction, name deleted
-instead of left dead, descriptors resolved late, a vector registering a port it
-must not, teardown deleted, guard reservation failing, immediate used for
-routing.
+| New evidence | `kernel/target/wall-c-final/base.log` |
+|---|---|
+| CPX-3, CPX-1, CPX-2 | lines 433, 467, 488 |
+| SIMD-1, SIMD-2 | lines 1125–1127 |
+| SIMD-3, SIMD-4, per_thread_scope | lines 1167–1171 |
+| LFT-1, LFT-2 | lines 1273–1276, counts `(0,14) -> (6,16) -> (0,14)` |
+
+15 single-case or control injections reached the idle loop and failed their
+named checks. O3's G2, child-inheritance and descriptor cases were reproduced.
+The guard injection also fails the new LFT premise because the initial image
+cannot load. The before/after source hashes agree during the injection and
+additional runs. See `kernel/target/wall-c-final/REPORT.md` for the complete
+observations. These are QEMU measurements only.
 
 ---
 
@@ -216,35 +237,36 @@ abstract.
 
 ### P1 — investigate before building on top
 
-* **O1 The stop on a read of address 0 in the external payload.** 15 calls,
-  then a translation fault at address 0. Unknown whether the loader returned a
-  zero the program then trusted, or the program expects a committed
-  placeholder. Method: dump the trace around the fault, find the register the
-  address came from and which earlier call produced it; compare against
-  `12_page_zero_and_shared_region.jsonl/stop_point_classification`. Nothing
-  above M1 can be explained while this is open.
+* **O6 External launch abort after 65 calls.** The former null-read blocker is
+  resolved. The external payload now calls `abort_with_payload` with namespace
+  35, code 6 and flags `0x40`, ending with signal/status 6 and no EL0 fault.
+  The exact reason string and causal missing interface are unobserved. The trace
+  records 11 unimplemented calls, including cross-architecture and policy
+  queries, descriptor duplication, reboot and signal-mask operations. Diagnose
+  the reason before implementing further interfaces. Evidence: `external.log`
+  lines 19881–19886.
 
-### P2 — correct but unverified, or a decision pending
+### Closed O1–O5
 
-* **O2 The failure-path teardown has no verdict row.** A launch that fails after
-  mapping part of its image releases `3 frame(s), 2 page table(s)` and returns
-  the counters to baseline — but deleting the call leaves all 26 lines green.
-  Add a row that reads frames and tables on the failure path; the control run
-  used to find this (remove the call) becomes the injection.
-  Requirement: *a path that restores state must print the restored state on that
-  path, failure paths included.*
-* **O3 Injection-table row naming (three items).** One table row names a row
-  that does not go red for the stated edit; one row is listed twice; one edit
-  turns a neighbouring row red instead of the named one. Correct the table to
-  match what was measured — a table that misnames its evidence is worse than a
-  shorter table.
-* **O4 `commpage_base` EL0 execute.** The record says execute denied; the kernel
-  maps it `r-x` and the 3B self-test expects `r-x`. Decide which is right and
-  make the other side follow, including `pfz=`'s meaning (it points at the text
-  area of the first page).
-* **O5 `per_thread_scope` vector is still SKIP.** It was skipped because the
-  kernel had one thread. It now has threads, so the vector can be
-  implemented: two threads, distinct values, each observing its own.
+* **O1:** Complete SIMD/FP context preservation. The live V0 value was lost
+  across an emulated instruction, causing string-length and path lookup failure.
+  The saved state now covers every 128-bit vector, FPCR and FPSR, and follows
+  thread switches. The old null fault is absent in the actual external run.
+  SIMD-1 through SIMD-4 pass and fail when the corresponding state is lost.
+* **O2:** The normal boot runs a partial-launch rejection probe. LFT-1 observes
+  allocated frames and tables and no EL0 entry; LFT-2 observes both baseline
+  counters restored. Omitting teardown leaves `(6,16)` and LFT-2 fails.
+* **O3:** The regression table cites V1-9 for inherited per-thread values,
+  V3-4/V3-10 for uninstalled descriptor names, and the destination tap before
+  the console gate for G2. The duplicate M1-1g is a historical alias of M1-1b.
+  All three cases were re-run and their named rows failed.
+* **O4:** Both fixed data pages are read-only and execute-never, and `pfz=0x0`
+  denotes absent optional executable text. CPX-1/2 independently observe
+  fetch permission faults; CPX-3 observes the launch string. Each wrong
+  mapping or value fails its own row.
+* **O5:** `per_thread_scope` reports the actual M1 two-thread result. It fails
+  when the created thread inherits its parent's value or a switch fails to
+  restore the selected value.
 
 ### P3 — known gaps, none blocking
 
@@ -320,7 +342,7 @@ a pipe for job output.
 | repository | licence | holds | must not |
 |---|---|---|---|
 | `kitsune` (this one) | MIT OR Apache-2.0 | the kernel and `specs/` | contain Apple code, notices or header text |
-| `kitsune-ports` | each component's own (APSL-2.0, BSD…) | builds of the linker, libc, libdispatch, service manager | be included from the kernel tree |
+| `kitsune-ports` | each component's own licence | builds of the linker, libc, libdispatch, service manager | be included from the kernel tree |
 | `kitsune-dist` | recipes only | pulls built artefacts, assembles images, carries their notices | hold source of its own |
 
 `scripts/license_guard.sh` enforces the middle column of the first row: no
@@ -399,8 +421,8 @@ immutability plus a statement that `/tmp` was untouched.
 cd kernel && cargo build --release            # warning-free, build-time checks
 qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
   -kernel target/aarch64-unknown-none/release/kitsune-kernel
-KITSUNE_PAYLOAD_DIR=/home/amania/kitsune-verify/kitsune-rootfs \
-  qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
+KITSUNE_PAYLOAD_DIR=/home/amania/kitsune-verify/kitsune-rootfs cargo build --release
+qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
   -kernel target/aarch64-unknown-none/release/kitsune-kernel
 sh scripts/license_guard.sh                   # clean-room guard
 ```
@@ -418,7 +440,7 @@ and `Co-Authored-By: Mistral Vibe <vibe@mistral.ai>`. Push verified trees. The
 remote may carry edits made elsewhere: `git fetch` and fast-forward or merge
 before pushing, and re-verify after any pulled kernel change.
 
-Recent history, newest first: `d3a2bc5` (post-merge verification in AGENTS.md),
+Recent history, newest first: `66549c6` (handover snapshot), `d3a2bc5` (post-merge verification in AGENTS.md),
 `6351ad4` (merge), `53536b3`, `bc0d4e2`, `2e96bd5` (remote: guard refusal,
 teardown, docs, guard fail-closed), `95ce634` (M1 reached), `5dada6c` (merge),
 `55ec57c` (AGENTS.md), `7e9996e` (M1 spec), `ced17fc` (licence + guard),
@@ -491,6 +513,7 @@ teardown, docs, guard fail-closed), `95ce634` (M1 reached), `5dada6c` (merge),
 |---|---|
 | verification reports, rounds 1–10 | `/home/amania/kitsune-verify/verify/wall_c_verification*.md` |
 | raw logs, probes, injection patches | `/home/amania/kitsune-verify/verify/r*/` |
+| O1 diagnosis and O1–O5 regression | `kernel/target/wall-c-o1/`, `kernel/target/wall-c-final/REPORT.md` |
 | staged payload (`/usr/bin/true`, `/usr/lib/dyld`) | `/home/amania/kitsune-verify/kitsune-rootfs/` |
 | extracted analysis artefacts | `/home/amania/ipsw/` |
 | implementation notes per milestone | `kernel/README.md` |

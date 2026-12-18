@@ -66,7 +66,7 @@
 //! Licence: MIT OR Apache-2.0.
 
 use crate::arch::cpu;
-use crate::arch::saved_state::ArmSavedState64;
+use crate::arch::saved_state::{ArmSavedState64, SimdState};
 
 /// The largest number of threads this kernel runs at the same time.
 ///
@@ -215,6 +215,8 @@ pub struct Thread {
     pub state: State,
     /// The saved set: the whole 288-byte frame (`thread_state/saved_set.fields`).
     pub frame: ArmSavedState64,
+    /// Full-width vector, control and status registers saved alongside the frame.
+    pub simd: SimdState,
     /// The per-thread value, mirrored out of `TPIDRRO_EL0` while another thread
     /// runs.
     pub value: u64,
@@ -244,6 +246,7 @@ impl Thread {
         id: 0,
         state: State::Runnable,
         frame: ArmSavedState64::zeroed(),
+        simd: SimdState::zeroed(),
         value: 0,
         seq: 0,
         wait: Wait::None,
@@ -777,7 +780,7 @@ pub fn load_frame(dst: &mut ArmSavedState64, src: &ArmSavedState64) {
 ///
 /// # Safety
 /// `frame` must be the exception frame the vector code is about to restore.
-unsafe fn switch(frame: &mut ArmSavedState64) -> bool {
+unsafe fn switch(frame: &mut ArmSavedState64, simd: &mut SimdState) -> bool {
     let cur_index = current_index();
     loop {
         // A wait whose deadline has passed makes its thread runnable again; the
@@ -817,12 +820,13 @@ unsafe fn switch(frame: &mut ArmSavedState64) -> bool {
             if next != cur_index {
                 t.switches += 1;
             }
-            let (f, value) = {
+            let (f, next_simd, value) = {
                 let th = t.threads[next].as_mut().unwrap();
                 th.state = State::Running;
-                (th.frame, th.value)
+                (th.frame, th.simd, th.value)
             };
             load_frame(frame, &f);
+            *simd = next_simd;
             // `per_thread_value.switch_rule`: the incoming thread's value is in the
             // register **before** the incoming thread executes an instruction.
             crate::syscall::platform::set_value(value);
@@ -903,7 +907,7 @@ pub const QUIESCENT_WORD: u32 = 0x0000_7fff;
 ///
 /// # Safety
 /// Called from the exception handler with the frame the vector code restores.
-pub unsafe fn on_exception_return(frame: &mut ArmSavedState64) {
+pub unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut SimdState) {
     if !active() {
         return;
     }
@@ -918,6 +922,7 @@ pub unsafe fn on_exception_return(frame: &mut ArmSavedState64) {
             if cur.state != State::Blocked {
                 cur.frame = *frame;
             }
+            cur.simd = *simd;
             cur.value = crate::syscall::platform::value();
             cur.state
         }
@@ -935,7 +940,7 @@ pub unsafe fn on_exception_return(frame: &mut ArmSavedState64) {
             }
         }
         State::Blocked | State::Ended => {
-            switch(frame);
+            switch(frame, simd);
         }
     }
 }

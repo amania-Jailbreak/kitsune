@@ -411,6 +411,9 @@ unsafe fn vector_two_threads() -> bool {
         Some(r) => r,
         None => {
             crate::println!("[threads] the program could not be mapped: FAIL");
+            crate::println!("[syscall] per_thread_scope: FAIL");
+            crate::println!("[simd] FAIL premise 'two threads executed'");
+            crate::println!("[simd] thread context: FAIL");
             return false;
         }
     };
@@ -466,6 +469,7 @@ unsafe fn vector_two_threads() -> bool {
         r.obs(THREAD_BODY1), r.obs(THREAD_ID0));
     row!(j, "V1-6", r.obs(THREAD_READ_AFTER) == spec::V1_VALUE_A,
         "after the switch back the first thread read {:#x} (want {:#x})", r.obs(THREAD_READ_AFTER), spec::V1_VALUE_A);
+    let scope_rows_ok = j.ok;
     let regs = [
         r.obs(THREAD_REG19),
         r.obs(THREAD_REG20),
@@ -514,6 +518,31 @@ unsafe fn vector_two_threads() -> bool {
     note!("the ended thread left {} dead name(s) and {} live name(s) in the space, {} port(s) of the task ended, {} system reply right(s) unspent",
         ports::dead_names(), ports::live_names(), ipc.port_ends, ipc.replies_held);
     j.ok &= c.created == 1 && c.switches >= 1;
+
+    use super::simd_run::{snapshot_matches, SNAPSHOT_SIZE};
+    use crate::arch::saved_state::simd_spec::THREAD_SNAPSHOT;
+    let addr = r.base + prog::DATA_PAGE + THREAD_SNAPSHOT;
+    let parent_before = snapshot_matches(addr, 1);
+    let child_distinct = snapshot_matches(addr + 2 * SNAPSHOT_SIZE, 2);
+    let simd_premise = scope_rows_ok && parent_before && child_distinct
+        && c.created == 1 && c.switches >= 1;
+    if !simd_premise {
+        crate::println!("[simd] FAIL premise 'distinct threads, communication and initial SIMD patterns'");
+    }
+    let child_clean = simd_premise && snapshot_matches(addr + SNAPSHOT_SIZE, 0);
+    let parent_restored = simd_premise && snapshot_matches(addr + 3 * SNAPSHOT_SIZE, 1);
+    crate::println!("[simd] SIMD-3: {}", if child_clean { "PASS" } else { "FAIL" });
+    crate::println!("[simd] SIMD-4: {}", if parent_restored { "PASS" } else { "FAIL" });
+    crate::println!("[simd] thread context: {}", if child_clean && parent_restored { "PASS" } else { "FAIL" });
+    j.ok &= child_clean && parent_restored;
+
+    let scope_ok = scope_rows_ok && r.obs(THREAD_C0_READ) == 0
+        && c.created == 1 && c.switches >= 1;
+    if j.blocked.is_some() {
+        crate::println!("[syscall] FAIL premise 'per_thread_scope M1 premises'");
+    }
+    crate::println!("[syscall] per_thread_scope: {}", if scope_ok { "PASS" } else { "FAIL" });
+    j.ok &= scope_ok;
 
     teardown();
 

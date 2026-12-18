@@ -4,13 +4,12 @@
 //! `specs/dyld_runtime_abi.jsonl` (`commpage_base`, `commpage_field`,
 //! `commpage_ro_base`, `commpage_ro_field`) — they are generated into [`spec`]
 //! by `build.rs`, so the kernel carries no transcribed copy of them. `pfz=` in
-//! the `apple[]` vector points at the first page: the record defines that key as
-//! "virtual address of the commpage text area", and the commpage is exactly that
-//! area.
+//! the `apple[]` vector gives the address of optional executable text.
+//! This kernel installs only data pages, so that address is zero.
 //!
-//! * **First page** (`commpage_base`, `0xf_ffff_c000`): mapped `r-x` for EL0.
+//! * **First page** (`commpage_base`, `0xf_ffff_c000`): mapped read-only and execute-never for EL0.
 //!   The kernel fills it once at install time through the identity map; EL0 may
-//!   read and execute it and never write it.
+//!   read it and never write or execute it.
 //! * **Second page** (`commpage_ro_base`, `0xf_ffff_4000`, 32 KiB below the
 //!   first): the page that carries the fields a consumer must be able to read but
 //!   the kernel must not be able to modify after boot
@@ -49,7 +48,7 @@ pub mod spec {
 }
 
 use super::desc::{Attributes, PAGE_SIZE};
-use super::paging::{alloc_pages, map_user_page_at, translate};
+use super::paging::{alloc_pages, free_pages, map_user_page_at, translate};
 use super::vma::{self, Vma, VmaKind};
 
 /// Base virtual address of the commpage (`commpage_base.base_address`).
@@ -232,10 +231,11 @@ pub const VERSION: u16 = 1;
 /// request can widen it.
 pub const PROT_READ_ONLY: i32 = 1;
 
-/// The protection the first fixed page carries: read and execute for EL0, never
-/// writable (`commpage_base.access`). Like the second page's it is also the
-/// maximum protection the range may ever carry.
-pub const COMMPAGE_PROT: i32 = PROT_READ_ONLY | 4;
+/// The first fixed page has the same read-only data protection as its sibling.
+pub const COMMPAGE_PROT: i32 = PROT_READ_ONLY;
+
+/// No optional executable text area is installed.
+pub const PFZ: &str = spec::ABSENT_TEXT_PFZ;
 
 /// Page shift the kernel uses for both user and kernel mappings (`4 KiB`).
 pub const PAGE_SHIFT: u8 = 12;
@@ -303,14 +303,15 @@ unsafe fn fill(pa: u64) {
 
 /// Allocate, fill and map the commpage at its specified base address.
 ///
-/// Returns the base address on success. The mapping is `r-x` for EL0
-/// (`Attributes::USER_RX`: EL0 read + execute, write-protected) and is recorded
+/// Returns the base address on success. The mapping is read-only and
+/// execute-never for EL0 and is recorded
 /// in the VMA table so the VM layer cannot hand the address out again.
 ///
 /// # Safety
 /// Requires the MMU to be up and the base address to be free.
 pub unsafe fn install() -> Option<u64> {
-    let pa = alloc_pages(1)?;
+    let pages = (SIZE / PAGE_SIZE as u64) as usize;
+    let pa = alloc_pages(pages)?;
     // One computation per field, into the first page's frame. `fill` is the only
     // writer of a published byte in the whole kernel; everything the second page
     // publishes is taken from the result of this call and from nothing else.
@@ -329,23 +330,33 @@ pub unsafe fn install() -> Option<u64> {
     // explicitly not constrained by the record.
     let ro_pages = (RO_SIZE / PAGE_SIZE as u64) as usize;
     if ro_pages == 0 {
+        free_pages(pa, pages);
         return None;
     }
-    let ro = alloc_pages(ro_pages)?;
+    let ro = match alloc_pages(ro_pages) {
+        Some(ro) => ro,
+        None => {
+            free_pages(pa, pages);
+            return None;
+        }
+    };
     core::ptr::copy_nonoverlapping(pa as *const u8, ro as *mut u8, PAGE_SIZE);
 
-    if !map_user_page_at(BASE, pa, Attributes::USER_RX) {
-        return None;
+    for i in 0..pages {
+        if !map_user_page_at(BASE + (i * PAGE_SIZE) as u64, pa + (i * PAGE_SIZE) as u64,
+                             Attributes::USER_RO)
+        {
+            free_pages(pa + (i * PAGE_SIZE) as u64, pages - i);
+            free_pages(ro, ro_pages);
+            return None;
+        }
     }
     // The published protection and the maximum protection are both read-only:
     // nothing may widen them later (`fixed_address_request_rule`).
-    // The first page is mapped `r-x` for EL0 (that is how this kernel publishes
-    // the commpage text area the `pfz=` key of the launch vector points at). Its
-    // maximum protection is pinned to exactly that, so no request can ever add
-    // write access to it.
     let mut page = Vma::new(BASE, BASE + SIZE, COMMPAGE_PROT, VmaKind::Comm, "commpage");
     page.max_prot = COMMPAGE_PROT;
     if !vma::insert(page) {
+        free_pages(ro, ro_pages);
         return None;
     }
 
@@ -353,6 +364,7 @@ pub unsafe fn install() -> Option<u64> {
         if !map_user_page_at(RO_BASE + (i * PAGE_SIZE) as u64, ro + (i * PAGE_SIZE) as u64,
                              Attributes::USER_RO)
         {
+            free_pages(ro + (i * PAGE_SIZE) as u64, ro_pages - i);
             return None;
         }
     }
@@ -466,7 +478,7 @@ pub fn read_bytes(off: u64, out: &mut [u8]) -> bool {
 /// Print the mapped layout for the boot transcript.
 pub fn describe() {
     crate::println!(
-        "> comm: base={:#x} size={:#x} r-x (EL0 read/execute, write-protected)",
+        "> comm: base={:#x} size={:#x} r-- (EL0 read-only, execute-never)",
         BASE,
         SIZE
     );

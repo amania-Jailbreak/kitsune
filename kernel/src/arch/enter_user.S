@@ -32,6 +32,50 @@ enter_user:
     stp x25, x26, [x6, #56]
     stp x27, x28, [x6, #72]
     stp x29, x30, [x6, #88]
+    stp d8, d9, [x6, #104]
+    stp d10, d11, [x6, #120]
+    stp d12, d13, [x6, #136]
+    stp d14, d15, [x6, #152]
+    mrs x7, fpcr
+    mrs x8, fpsr
+    stp x7, x8, [x6, #168]
+
+    /* The initial user context owns zero SIMD/FP state. */
+    msr fpcr, xzr
+    msr fpsr, xzr
+    movi v0.16b, #0
+    movi v1.16b, #0
+    movi v2.16b, #0
+    movi v3.16b, #0
+    movi v4.16b, #0
+    movi v5.16b, #0
+    movi v6.16b, #0
+    movi v7.16b, #0
+    movi v8.16b, #0
+    movi v9.16b, #0
+    movi v10.16b, #0
+    movi v11.16b, #0
+    movi v12.16b, #0
+    movi v13.16b, #0
+    movi v14.16b, #0
+    movi v15.16b, #0
+    movi v16.16b, #0
+    movi v17.16b, #0
+    movi v18.16b, #0
+    movi v19.16b, #0
+    movi v20.16b, #0
+    movi v21.16b, #0
+    movi v22.16b, #0
+    movi v23.16b, #0
+    movi v24.16b, #0
+    movi v25.16b, #0
+    movi v26.16b, #0
+    movi v27.16b, #0
+    movi v28.16b, #0
+    movi v29.16b, #0
+    movi v30.16b, #0
+    movi v31.16b, #0
+
     /* Clear any stale exit request. */
     ldr x6, =user_exit_requested
     str wzr, [x6]

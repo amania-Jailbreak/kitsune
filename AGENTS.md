@@ -180,7 +180,7 @@ degradation paths the first does not.
 With a staged userland:
 
 ```sh
-KITSUNE_PAYLOAD_DIR=/home/amania/kitsune-verify/kitsune-rootfs \
+KITSUNE_PAYLOAD_DIR=/home/amania/kitsune-verify/kitsune-rootfs cargo build --release
 qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
   -kernel target/aarch64-unknown-none/release/kitsune-kernel
 ```
@@ -253,15 +253,19 @@ These are properties the code has been measured to hold. Breaking one is a
 defect even if every test still passes, because the tests may not cover it yet.
 
 **The saved frame.** `vectors.S` saves and restores the whole register set with
-no guest register used as scratch. A frame is 336 bytes plus a stash, 16-byte
-aligned. `x9`/`x10` surviving an exception is a requirement, not an accident;
-it used to be broken and a self-test now exists to keep it fixed. The frame is
-also the state a thread switch moves.
+no guest register used as scratch. The integer frame ABI remains 288 bytes.
+The stack allocation is 864 bytes plus a 32-byte stash, aligned to 16 bytes,
+including a separate 528-byte full-width SIMD/FP state. All 128 bits of
+V0–V31 and FPCR/FPSR survive exceptions and switching, a new thread starts
+with clean SIMD/FP state, and the kernel launcher restores its own saved
+state at user exit. The integer frame and SIMD/FP state move together on a
+thread switch. The register-preservation vectors catch loss of either state.
 
 **The two fixed pages.** `0x0000000FFFFFC000` (commpage) and
 `0x0000000FFFFF4000` (its read-only sibling) are mapped in every 64-bit user
 address space. The published offsets hold equal bytes in both, written once at
-boot. Both are EL0-readable; the second is never writable or executable. The
+boot. Both are EL0-readable, never writable or executable. The optional
+executable text mapping is absent, so `pfz=0x0`. The
 64 KiB window containing them refuses user requests — release, remap,
 protection change, fixed allocation — and keeps the pages intact. Refusing only
 *allocations* is not enough: a `munmap` of a fixed address removes the page just
@@ -386,11 +390,6 @@ Last verified state of the arrival points, with what was actually observed:
   at the moment of receipt; a created thread reads `0` before anything installs
   a value; and `MILESTONE 3B` is green again with the guard counted as a
   reservation rather than a region carrying a page.
-* What is still open is documentation and row naming, not behaviour: two rows in
-  the injection table name a row that does not go red for the stated edit, one
-  table row is listed twice, and one edit turns a neighbouring row red instead
-  of the named one. Those must be corrected to match what was measured before
-  the table is trusted again.
 * **Confirmed again after the merge** (`6351ad4`, four commits: the licence
   guard failing closed, guard reservations refused when they cannot be made,
   teardown of a launch that fails, and document updates). The build finishes
@@ -402,21 +401,30 @@ Last verified state of the arrival points, with what was actually observed:
   reservation to fail stops the image with `exec: load FAILED: GuardReservation`
   before anything is entered, and exactly the four groups that depend on a loaded
   image go red while the rest stay green and the machine reaches its idle loop.
-* The new teardown works — a launch that fails after mapping part of its image
-  releases `3 frame(s), 2 page table(s)` and returns the counters to `0/1024`
-  and `14/128` — but **nothing prints that on the failure path as a verdict**.
-  Deleting the teardown call left all 26 lines green, so the behaviour is
-  correct and unverified at once. The missing row is the open defect here, and
-  the control run that was used to find it is exactly the row to add.
-* The payload stops where it stopped before: the internal dummy on its write to
-  the second fixed page (`status 139`, 22 calls, one fault), the external rootfs
-  on its read of address 0 (`status 139`, 15 calls, two without a handler).
-  Teardown after each returns the pools to baseline.
-* That stop is classified by
-  `12_page_zero_and_shared_region.jsonl/stop_point_classification`; what the
-  reading is *for* — a placeholder the loader must have committed, or a value
-  the loader returned that the program then trusted — is not yet explained end
-  to end.
+* **O1–O5 are resolved in the current working tree.** The four QEMU base
+  runs (max, cortex-a72, dummy, external) each print 37 lines ending in
+  `: PASS` and zero `FAIL` or `MISMATCH`, with the LFT detail rows also green.
+  All reach the idle loop. All 15 fault-injected cases reached the idle loop
+  and failed their named checks. See `kernel/target/wall-c-final/REPORT.md`.
+  * O1: full-width SIMD/FP preservation fixed the loss of a live vector across
+    a consumed instruction. The external payload now reaches 65 calls with
+    zero EL0 faults and exits with status 6 through `abort_with_payload`.
+    SIMD-1/2 (exception) and SIMD-3/4 (thread context) passed and detected
+    vector, control/status and switch-state loss in separate injections.
+  * O2: LFT-1 observed rejected launch with resources allocated, no EL0 entry;
+    LFT-2 observed `(0,14) -> (6,16) -> (0,14)` frames/tables. Removing the
+    teardown call produced `LFT-2: FAIL` with counts `(6,16)`.
+  * O3: the G2 destination-tap, V1-9 and V3-4/V3-10 cases now cite the rows
+    observed red in the repeat injections. M1-1g is the duplicate historical
+    alias of M1-1b. The injection table has 31 distinct cases.
+  * O4: both fixed data pages are execute-never; CPX-1/2 and CPX-3 verify
+    their fetch permission faults and the absent-text launch value `pfz=0x0`.
+    All three rows fail when their corresponding rule is broken.
+  * O5: `[syscall] per_thread_scope: PASS` reports the actual M1 observations;
+    inheriting the creator's value or omitting switch restoration makes it FAIL.
+* The current next blocker is the external payload's explicit abort at call 65
+  (namespace 35, code 6, flags `0x40`). The causal missing interface and reason
+  string are unobserved. Teardown restores both resource pools to baseline.
 
 Nothing in this repository has been measured on Apple hardware. Every
 observation behind the above comes from QEMU with an IMPDEF pointer

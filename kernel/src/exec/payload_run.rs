@@ -203,7 +203,7 @@ unsafe fn launch_dynamic(
         }
     };
     crate::println!(
-        "> payload: commpage {:#x} ({} byte(s)), pfz= points at it",
+        "> payload: commpage {:#x} ({} byte(s)), no executable text installed",
         comm,
         commpage::SIZE
     );
@@ -211,14 +211,13 @@ unsafe fn launch_dynamic(
     let seed = crate::arch::cpu::cntpct_el0();
     let (stack_base, stack_top) = stack::geometry(0);
     let pages = (stack_top - stack_base) / PAGE_SIZE as u64;
-    let mut b_pfz = [0u8; 96];
     let mut b_guard = [0u8; 96];
     let mut b_entropy = [0u8; 96];
     let mut b_munge = [0u8; 96];
     let mut b_mainstack = [0u8; 128];
     let mut b_thport = [0u8; 96];
     let mut b_security = [0u8; 96];
-    let pfz = render!(b_pfz, "pfz=0x{:x}", comm);
+    let pfz = commpage::PFZ;
     let guard = seed & !0xff00u64;
     let guard_s = render!(b_guard, "stack_guard=0x{:x}", guard);
     let entropy_s = render!(
@@ -412,6 +411,45 @@ unsafe fn teardown() {
     crate::drivers::uart::flush();
 }
 
+/// Finish a rejected launch that may already have installed mappings.
+unsafe fn failed_launch() -> i32 {
+    // SAFETY: a rejected launch has no active user context.
+    teardown();
+    1
+}
+
+/// Exercise the actual failed-launch teardown before the external-payload gate.
+unsafe fn failed_launch_selftest() {
+    // SAFETY: the previous milestone has returned to EL1.
+    exec::release_address_space();
+    let baseline = (paging::frames_in_use(), paging::tables_in_use());
+    let entries = crate::arch::user_entries();
+    // Map a valid image and reject a subsequent image in the same address space.
+    let first = exec::map_image_only(exec::TEST_PROG, MAIN_BASE);
+    let second = if first.is_ok() {
+        exec::map_image_only(exec::TEST_PROG, 0)
+    } else {
+        Err(exec::LoadError::BadAddr)
+    };
+    let allocated = (paging::frames_in_use(), paging::tables_in_use());
+    let premise = first.is_ok() && allocated.0 > baseline.0 && allocated.1 > baseline.1;
+    let rejected = second.err() == Some(exec::LoadError::BadAddr)
+        && crate::arch::user_entries() == entries;
+    if !premise {
+        crate::println!("[payload] FAIL premise partial launch allocated resources");
+    }
+    crate::println!("[payload] LFT-1: {} (before {:?}, after mapping {:?}, rejected {}, EL0 entries {} -> {})",
+        if premise && rejected { "PASS" } else { "FAIL" }, baseline, allocated,
+        rejected, entries, crate::arch::user_entries());
+    failed_launch();
+    let after = (paging::frames_in_use(), paging::tables_in_use());
+    let restored = premise && after == baseline;
+    crate::println!("[payload] LFT-2: {} (before {:?}, after teardown {:?})",
+        if restored { "PASS" } else { "FAIL" }, baseline, after);
+    crate::println!("[payload] failed image launch teardown: {}",
+        if premise && rejected && restored { "PASS" } else { "FAIL" });
+}
+
 /// Run the staged payload program at EL0 and report its exit status.
 ///
 /// # Safety
@@ -420,6 +458,7 @@ unsafe fn teardown() {
 pub unsafe fn run() -> i32 {
     crate::println!("---------------------------------------------");
     crate::println!("[payload] external payload VFS (KITSUNE_PAYLOAD_DIR)");
+    failed_launch_selftest();
     if payload::is_empty() {
         crate::println!("> payload: no tree staged by this build -> nothing to run");
         return 0;
@@ -520,9 +559,7 @@ pub unsafe fn run() -> i32 {
     let launch = match launch {
         Some(l) => l,
         None => {
-            // A failed launch may still have installed earlier image segments.
-            teardown();
-            return 1;
+            return failed_launch();
         }
     };
 

@@ -719,6 +719,8 @@ pub unsafe fn run() -> bool {
         ok &= case_ok;
     }
 
+    ok &= simd_exception(layout.sp, cpa_absent);
+
     // ---- teardown: no frame and no page table may be left behind ----
     let (frames, tables) = crate::exec::release_address_space();
     let end_frames = paging::frames_in_use();
@@ -744,5 +746,52 @@ pub unsafe fn run() -> bool {
 
     crate::println!("[exec] EC0: {}", if ok { "PASS" } else { "FAIL" });
     crate::drivers::uart::flush();
+    ok
+}
+
+/// Test every vector lane and the FP control/status values across EC0 and SVC.
+unsafe fn simd_exception(sp: u64, cpa_absent: bool) -> bool {
+    use super::simd_run::{snapshot_matches, SNAPSHOT_SIZE};
+    static PAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/simd_exception.bin"));
+    // SAFETY: no guest context is active and the fresh region is ours.
+    let code = match vm::map_anon(
+        0, 2 * PAGE_SIZE as u64, PROT_ALL, false, VmaKind::Anon, "simd-probe",
+    ) {
+        Ok(base) => base,
+        Err(_) => {
+            crate::println!("[simd] FAIL premise 'SIMD observation pages mapped'");
+            crate::println!("[simd] exception preservation: FAIL");
+            return false;
+        }
+    };
+    if vm::write_user(code, PAGE).unwrap_or(0) != PAGE_SIZE
+        || vm::protect(code, PAGE_SIZE as u64, PROT_READ | PROT_EXEC).is_err()
+    {
+        crate::println!("[simd] FAIL premise 'SIMD probe installed'");
+        crate::println!("[simd] exception preservation: FAIL");
+        return false;
+    }
+    crate::arch::cpu::clean_dcache_range(code, PAGE_SIZE as u64);
+    crate::arch::cpu::invalidate_icache_all();
+    let result = execute(code, sp);
+    let obs = code + PAGE_SIZE as u64;
+    let first = snapshot_matches(obs, 1);
+    let second = snapshot_matches(obs + 2 * SNAPSHOT_SIZE, 2);
+    let integer = vm::read_user_u64(obs + 4 * SNAPSHOT_SIZE);
+    let svc = vm::read_user_u64(obs + 4 * SNAPSHOT_SIZE + 8);
+    let ec0_premise = cpa_absent && first && result.consumed == 1 && integer == Some(0x1200);
+    let svc_premise = second && result.status == 0 && result.faults == 0 && svc == Some(0);
+    if !ec0_premise {
+        crate::println!("[simd] FAIL premise 'EC0 consumed with nonzero SIMD snapshot' (consumed {}, integer {:?})", result.consumed, integer);
+    }
+    if !svc_premise {
+        crate::println!("[simd] FAIL premise 'served SVC with nonzero SIMD snapshot'");
+    }
+    let ec0_ok = ec0_premise && snapshot_matches(obs + SNAPSHOT_SIZE, 1);
+    let svc_ok = svc_premise && snapshot_matches(obs + 3 * SNAPSHOT_SIZE, 2);
+    crate::println!("[simd] SIMD-1: {}", if ec0_ok { "PASS" } else { "FAIL" });
+    crate::println!("[simd] SIMD-2: {}", if svc_ok { "PASS" } else { "FAIL" });
+    let ok = ec0_ok && svc_ok;
+    crate::println!("[simd] exception preservation: {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

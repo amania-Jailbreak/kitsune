@@ -18,8 +18,10 @@
  *
  * Stack usage below the frame:
  *   +288  kind (u32) / origin (u32) / pad        (16 bytes)
- *   +304  stashed guest x0..x3                   (32 bytes)
- *   FRAME_SIZE = 336 (16-byte aligned, so SP stays AAPCS-aligned)
+ *   +304  separate SIMD/FP state (528 bytes)
+ *   +832  padding (32 bytes)
+ *   +864  stashed guest x0..x3 (32 bytes)
+ *   FRAME_SIZE = 864 (16-byte aligned)
  *
  * SP handling:
  *   - origin 2/3 (lower EL, AArch64/AArch32): the interrupted context is EL0,
@@ -40,7 +42,9 @@
  * Licence: MIT OR Apache-2.0.
  */
 
-.equ FRAME_SIZE, 336
+.equ FRAME_SIZE, 336 + {simd_size}
+.equ SIMD_VECTOR_BYTES, {vector_bytes}
+.equ OFF_SIMD, 304
 .equ STASH_SIZE, 32
 .equ OFF_SP,     248
 .equ OFF_PC,     256
@@ -133,8 +137,9 @@ exc_common:
     /* Guest x0..x3 come from the stash the vector stub pushed. The offset is an
      * immediate, so no guest register is used as scratch: x9 below is the
      * guest's own value, not a pointer into the frame. */
-    ldp x0, x1, [sp, #FRAME_SIZE]
-    ldp x2, x3, [sp, #(FRAME_SIZE + 16)]
+    add x0, sp, #FRAME_SIZE
+    ldp x2, x3, [x0, #16]
+    ldp x0, x1, [x0]
 
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
@@ -174,17 +179,40 @@ exc_common:
 
     mrs x4, spsr_el1
     str w4, [sp, #OFF_CPSR]
-    str wzr, [sp, #OFF_ORIGIN + 4]  /* reserved at 268 */
+    str wzr, [sp, #268]  /* reserved at 268 */
 
     mrs x5, far_el1
     mrs x6, esr_el1
     stp x5, x6, [sp, #OFF_FAR]
 
-    /* call rust_exception_handler(sp, kind, origin) */
+    /* Save every full-width register and both status/control registers. */
+    add x3, sp, #OFF_SIMD
+    stp q0, q1, [x3, #0]
+    stp q2, q3, [x3, #32]
+    stp q4, q5, [x3, #64]
+    stp q6, q7, [x3, #96]
+    stp q8, q9, [x3, #128]
+    stp q10, q11, [x3, #160]
+    stp q12, q13, [x3, #192]
+    stp q14, q15, [x3, #224]
+    stp q16, q17, [x3, #256]
+    stp q18, q19, [x3, #288]
+    stp q20, q21, [x3, #320]
+    stp q22, q23, [x3, #352]
+    stp q24, q25, [x3, #384]
+    stp q26, q27, [x3, #416]
+    stp q28, q29, [x3, #448]
+    stp q30, q31, [x3, #480]
+    mrs x4, fpcr
+    mrs x5, fpsr
+    str x4, [x3, #SIMD_VECTOR_BYTES]
+    str x5, [x3, #(SIMD_VECTOR_BYTES + 8)]
+
+    /* Pass the separate aligned SIMD context to the handler. */
     mov x0, sp
     ldr w1, [sp, #OFF_KIND]
     ldr w2, [sp, #OFF_ORIGIN]
-    bl  rust_exception_handler
+    bl rust_exception_handler
 
     /* If the handler requested a user->kernel handoff (exit), take it. */
     ldr x0, =user_exit_requested
@@ -206,6 +234,29 @@ exc_common:
     ldr x9, [sp, #OFF_SP]
     msr sp_el0, x9
 4:
+
+    /* Restore the selected context after all handler calls have returned. */
+    add x3, sp, #OFF_SIMD
+    ldr x4, [x3, #SIMD_VECTOR_BYTES]
+    ldr x5, [x3, #(SIMD_VECTOR_BYTES + 8)]
+    msr fpcr, x4
+    msr fpsr, x5
+    ldp q0, q1, [x3, #0]
+    ldp q2, q3, [x3, #32]
+    ldp q4, q5, [x3, #64]
+    ldp q6, q7, [x3, #96]
+    ldp q8, q9, [x3, #128]
+    ldp q10, q11, [x3, #160]
+    ldp q12, q13, [x3, #192]
+    ldp q14, q15, [x3, #224]
+    ldp q16, q17, [x3, #256]
+    ldp q18, q19, [x3, #288]
+    ldp q20, q21, [x3, #320]
+    ldp q22, q23, [x3, #352]
+    ldp q24, q25, [x3, #384]
+    ldp q26, q27, [x3, #416]
+    ldp q28, q29, [x3, #448]
+    ldp q30, q31, [x3, #480]
 
     /* Restore GPRs. */
     ldp x4,  x5,  [sp, #32]
@@ -247,6 +298,13 @@ user_exit_path:
     ldp x25, x26, [x6, #56]
     ldp x27, x28, [x6, #72]
     ldp x29, x30, [x6, #88]
+    ldp d8, d9, [x6, #104]
+    ldp d10, d11, [x6, #120]
+    ldp d12, d13, [x6, #136]
+    ldp d14, d15, [x6, #152]
+    ldp x7, x8, [x6, #168]
+    msr fpcr, x7
+    msr fpsr, x8
     ldr x7, [x6, #0]            /* kernel SP */
     mov sp, x7
     mov x0, #0
@@ -265,7 +323,7 @@ user_exit_code:
     .space 4
 .global user_jmpbuf
 user_jmpbuf:
-    .space 104          /* sp, x19..x28, x29, x30 (13 * 8) */
+    .space 184          /* integer jmpbuf, D8..D15, FPCR, FPSR */
 
 .text
 .section .note.GNU-stack,"",%progbits

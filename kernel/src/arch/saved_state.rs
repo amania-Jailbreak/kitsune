@@ -145,3 +145,28 @@ pub const PSR_N: u64 = 1 << 31;
 pub const PSR_Z: u64 = 1 << 30;
 pub const PSR_C: u64 = 1 << 29;
 pub const PSR_V: u64 = 1 << 28;
+
+
+pub mod simd_spec {
+    include!(concat!(env!("OUT_DIR"), "/simd_spec.rs"));
+}
+
+/// Private SIMD/FP state accompanying the integer frame.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct SimdState {
+    pub vectors: [[u64; 2]; simd_spec::VECTOR_COUNT],
+    pub fpcr: u64,
+    pub fpsr: u64,
+}
+
+impl SimdState {
+    pub const fn zeroed() -> Self {
+        Self { vectors: [[0; 2]; simd_spec::VECTOR_COUNT], fpcr: 0, fpsr: 0 }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<SimdState>() == simd_spec::STATE_SIZE);
+const _: () = assert!(core::mem::align_of::<SimdState>() == 16);
+const _: () = assert!(core::mem::offset_of!(SimdState, fpcr) == simd_spec::VECTOR_BYTES);
+const _: () = assert!(core::mem::offset_of!(SimdState, fpsr) == simd_spec::VECTOR_BYTES + 8);

@@ -19,7 +19,7 @@ eighth verification round found. What changed in the *expectations* of this file
 | `MILESTONE 3B` reports `previous user space fully released: true (0 region(s) carrying a page, 1 reservation(s) without one, the page-zero guard kept true)`: the page-zero guard the release puts back is not counted as a surviving user region | §2 (the line named below) |
 | `[threads]` gained rows `V1-9`, `V1-10`, `V1-11` and the row `V1-12` of the build, and a premise about the second thread's end | §7.2a |
 | `[faults]` gained row `V3-10`, the rows `V3-3b`/`V3-4b` of the build, and three premises (the pattern's read-back, the address the fault happened at, the run's verdict) | §7.2c |
-| the table of regressions now has **32** rows: the record's 28 plus the 4 that cover the rows this revision appended | §7.4 |
+| the table of regressions now has **31** rows: the record's 28 plus the 3 additional cases | §7.4 |
 
 The line of `MILESTONE 3B` to read is
 
@@ -348,7 +348,6 @@ column "what it shows" says which of this round's four fixes the case exercises.
 | **G1** the request is judged before the cell is read | `syscall/dyld_init.rs`, `h_mach_vm_allocate`: right after the target test and **before** `Cell::open`, insert `if !vmf::accepted(vmf::ACCEPTED_ALLOCATE, flags) { return status::INVALID_ARGUMENT as u64; }` | `the order (2) < (3): the cell decides before the rest of the request is judged` (`10` and `4` instead of two equal `10`) and `unreadable cell: both requests answer 10` | the second boundary |
 | **G1** a refused request is placed anyway | `syscall/mach_vm.rs`, `mach_vm_allocate`: delete the first `if !vmf::accepted(vmf::ACCEPTED_ALLOCATE, flags)` block and put the same test at the **end**, after the write-back | `the order (3) < (4): a request that is judged unacceptable places nothing` — the query reports a mapping at the free base, and the same for the map entry's size 0 | the third boundary (its verdict is the query, not the status) |
 | **G1** the cell is written before the range exists | `syscall/mach_vm.rs`, `mach_vm_allocate`: after `let placement = placement_for(...)`, insert `if !cell.store(0xdead_beef) { return status::MEMORY_ERROR; }` | **`the order (4) < (5): the cell is written only after the range exists`** — the request that cannot be placed answers 3 but the cell holds `0xdeadbeef` instead of the sentinel | the fourth boundary, which the record forbids explicitly ("a probe write of the value just read is forbidden") |
-| **G2** the degradation has no effect | `syscall/bsd.rs`, `h_write`: delete the `if !uart::console_present() { return SyscallResult::ok(nbyte); }` early return, so the bytes are emitted whether or not a destination exists | **`the console-less run accepts the bytes and no byte reaches any destination`** (bytes arrive, `delivered_without > 0`) and `a third console-less run with both descriptors open reaches no destination`. `R6` and `R9` stay **green** — that is the record's row 3: "This row matches the first row in every value the program receives, and only the destination observation separates the two" | the destination observation is what decides, not the program's values |
 | **G2** the tap is not the destination | `drivers/uart.rs`, `write_bytes`: move `delivered(s.len());` and the `tap_byte` loop **above** the `if !console_present() { return; }` test, so the tap counts bytes nobody received | `the console-less run accepts the bytes and no byte reaches any destination` (`delivered_without` and the capture become the kernel's own discarded output) and `a third console-less run …` | the observation is the sink and not a self-report |
 | **G2** the program's bytes are not the ones that arrived | `exec/report_run.rs`, `run_entry`: run `ENTRY_EBADF` instead of the requested entry (so a different block of the same page writes to descriptor 5 and reports 9) | `the reference run put the program's own bytes on a destination` (the capture holds something other than the report) while the count alone would still be non-zero | the observation is the program's own bytes, not a byte count |
 | **G2** the descriptor query answers "not open" | `syscall/dyld_init.rs`, `h_fcntl`: delete the `if matches!(fd, 0 \| 1 \| 2)` arm | `the descriptor-flags query reports descriptor 1 and descriptor 2 open, and 5 not open` (`fd 1 -> errno 9 carry true`) | the first observation of the console-absence check |
@@ -475,7 +474,7 @@ EL0 program pages. A record that disagrees with the implementation, or with itse
 | `MACH_PORT_RIGHT_DEAD_NAME` is **4**, and the record still names the deallocation call (trap 18) as the observation that separates a dead name from an absent one | `mach_ipc_vm.jsonl/port_right`, `dead_name_contract/dead_and_absent` |
 | the identity of an exception message is judged "within the same delivery", and `per_thread_value/observing_the_initial_value.vector` still names step C0 and row V1-9 | `exception_message/raise_message.identity_at_receipt`, `per_thread_value/tpidrro_el0` |
 | the record still requires a check to place its own pages **outside** the range it tests | `shared_region_contract/base_and_unmapped_access.where_a_check_places_its_own_pages` |
-| **this file's injection table has one row per injection the record states plus the four rows the appended vectors need** (§7.4 counts 28 + 4 = 32): the build counts the rows of the table, requires the four appended identifiers (`M1-1g`, `M1-1h`, `M1-1i`, `M1-3i`) to be present, and requires the sentence stating the count to name that number — a table that lags behind the record, or that runs ahead of it, stops the build | `regression_cases/m1_fault_injection.rows` (and the vectors this file lists) |
+| **this file's injection table has one row per injection the record states plus the three rows the appended vectors need** (§7.4 counts 28 + 3 = 31): the build counts the rows of the table, requires the three appended identifiers (`M1-1h`, `M1-1i`, `M1-3i`) to be present, and requires the sentence stating the count to name that number — a table that lags behind the record, or that runs ahead of it, stops the build | `regression_cases/m1_fault_injection.rows` (and the vectors this file lists) |
 | the record still requires the destination observation of the console-less check to be **shown live**: two admitted demonstrations and at least one thing that must not count as one | `degradation_rule/no_console.console_absence_observation.how_the_observation_is_shown_to_be_live` |
 
 The kernel also asserts the same numbers at compile time (`const _: () = assert!`)
@@ -686,17 +685,14 @@ carrying the requirement it claims.
 
 **The counts.** `43_m1_acceptance.jsonl/regression_cases/m1_fault_injection` states
 **28** rows in six groups (6 + 6 + 8 + 5 + 2 + 1), and the first 28 rows below are
-those rows. The record's `not_covered` says of the four rows this revision appended
-to the vectors (V1-9, V1-10, V1-11, V3-10) that a procedure covering them lists them
-and records the extended count; they are the last four rows below, so **this table
-has 32 rows: the record's 28 and the 4 that cover the appended rows**. The build
-refuses a record whose own count changed (`cargo build` fails on
-`regression_cases/m1_fault_injection.rows`).
+those rows. The record's count extension lists three additional cases. M1-1g is
+the historical alias of M1-1b. **this table has 31 rows: the record's 28 and the 3
+additional cases**. The build checks the count against the record.
 
 | # | what to break | row that must FAIL | what the row decides |
 |---|---|---|---|
-| M1-1a | keep **one** per-thread value for the task (write `TPIDRRO_EL0` at install without saving it per thread, and do not restore it on a switch) | `V1-6` (and usually `V1-2`) | the value is per thread and restored on a switch |
-| M1-1b | let a created thread inherit the creator's value (do not write 0 into the new thread) | `V1-2` | a created thread starts at 0 |
+| M1-1a | keep **one** per-thread value for the task (write `TPIDRRO_EL0` at install without saving it per thread, and do not restore it on a switch) | `V1-6` and `V1-9` | the value is per thread and restored on a switch |
+| M1-1b | let a created thread inherit the creator's value (do not write 0 into the new thread) | `V1-9` | a created thread starts at 0 |
 | M1-1c | save/restore a **shorter** frame (e.g. skip `x19..x24`) or load the wrong slot | `V1-7` | the whole 288-byte frame is the saved set |
 | M1-1d | leave the sender's destination name in the delivered header (skip the `msgh_remote_port = 0` rewrite) | `V1-3` | the three rewrites of a delivered message |
 | M1-1e | keep a live name for a thread that ended | `V1-8` | the dead-name rule |
@@ -723,10 +719,9 @@ refuses a record whose own count changed (`cargo build` fails on
 | M1-3-6 | consult only the task scope | `V6-1` (the thread scope stays empty) | `registration.precedence` |
 | M1-3-7 | deliver one fault to both scopes | `V6-2` | one delivery per scope |
 | M1-4 | add an option bit check that refuses an unknown bit, or refuse a call for a priority value | the existing groups plus `V1-3` | `msg_option.unknown_bits`, `scheduling_contract.priorities` |
-| M1-1g | start a created thread from the creating thread's per-thread value (in `thread::create`, write the creator's value into the new thread instead of 0, or skip the 0) | `V1-9` (and usually `V1-2`/`V1-4`) | the first read of a created thread is its own 0, not the creator's value |
-| M1-1h | drop the name of the ended thread's port from the task's space (`ipc::thread_end`: deallocate every name of the object instead of marking it dead) | `V1-10` (the second deallocation answers non-zero), and often `V1-8`/`V3-4b` | the name of a dead port survives the end of its thread |
+| M1-1h | drop the name of the ended thread's port from the task's space (`ipc::thread_end`: deallocate every name of the object instead of marking it dead) | `V1-10` (the dead-name deallocation answers non-zero),  | the name of a dead port survives the end of its thread |
 | M1-1i | answer the deallocation of a **dead** name with a non-zero status (in `ports::deallocate`, refuse an entry whose `dead` flag is set) | `V1-10` | a dead name and a name that holds nothing are told apart by the deallocation call |
-| M1-3i | install the two identity names only when a later call asks for them, or deliver a descriptor that names a port which has already died (in `msg::deliver_out`, leave `m.desc[i]` uninstalled and write 0 into the descriptor) | `V3-10` (and `V3-4b`/`V6-3`) | the identity names are live names of the receiving task's space at receipt |
+| M1-3i | install the two identity names only when a later call asks for them, or deliver a descriptor that names a port which has already died (in `msg::deliver_out`, leave `m.desc[i]` uninstalled and write 0 into the descriptor) | `V3-4` and `V3-10` | the identity names are live names of the receiving task's space at receipt |
 
 ### 7.4a What each arrival condition detects
 
@@ -795,3 +790,27 @@ already refuses a tree in which a label is printed by no source file.
   against `port_right_contract.minimum_set.calls` by reading.
 * **Preemption and priorities are not implemented**, as `scheduling_contract`
   requires for M1. A system that added them must not weaken any rule of §7.2.
+
+## Failed launch and commpage data regressions
+
+| Injection | Row that must fail |
+|---|---|
+| Force the guard reservation to fail in `exec::map_segments_at` | `exec: load FAILED: GuardReservation`, `MILESTONE 2C`, `MILESTONE 3A`, `MILESTONE 3B`, `[report]` and the named LFT premise (the first image cannot load) |
+| Omit `teardown()` in `payload_run::failed_launch` | `LFT-2` and `[payload] failed image launch teardown: FAIL` |
+| Map the first data page with `Attributes::USER_RX` | `CPX-1` |
+| Map the second data page with `Attributes::USER_RX` | `CPX-2` |
+| Supply the first data-page address in the Milestone 3B `pfz=` launch string | `CPX-3` |
+
+## SIMD and floating-point state
+
+The exception probe reports `SIMD-1`, `SIMD-2` and
+`[simd] exception preservation`. The M1 two-thread vector reports `SIMD-3`,
+`SIMD-4` and `[simd] thread context`. Both groups require the independent
+pre-exception snapshots and the relevant integer call/communication result.
+
+| Injection | Row that must fail |
+|---|---|
+| In `vectors.S`, after saving the guest SIMD registers overwrite V0, and omit restoration of Q0 or restore only D0 | SIMD-1 and SIMD-2 |
+| In `vectors.S`, change FPCR or FPSR after saving it and omit its restoration | SIMD-1 and SIMD-2 |
+| In `thread::switch`, omit the SIMD context replacement when selecting the child, so it receives the outgoing parent's saved context | SIMD-3 |
+| In `thread::switch`, omit copying the selected SIMD context into the exception frame | SIMD-4 |

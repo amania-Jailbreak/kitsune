@@ -11,11 +11,15 @@
 //!  12..15  Lower EL A32     : Sync / IRQ / FIQ / SError
 //!
 //! Each vector saves the full `ArmSavedState64` (288 bytes) on the stack and
-//! calls `crate::exception::rust_exception_handler(frame, kind, origin)`.
+//! calls `crate::exception::rust_exception_handler(frame, kind, origin, simd)`
+//! after capturing a separate full-width SIMD/FP state.
 
 use core::arch::global_asm;
 
-global_asm!(include_str!("vectors.S"));
+global_asm!(include_str!("vectors.S"),
+    simd_size = const super::saved_state::simd_spec::STATE_SIZE,
+    vector_bytes = const super::saved_state::simd_spec::VECTOR_BYTES,
+);
 
 /// Kind of exception (first-level classification).
 #[repr(u32)]

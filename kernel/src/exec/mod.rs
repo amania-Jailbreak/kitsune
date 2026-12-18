@@ -51,6 +51,7 @@ pub mod report_run;
 pub mod stack;
 pub mod stubs;
 pub mod svc_run;
+mod simd_run;
 pub mod undefined_run;
 
 use crate::abi::constants::*;
