@@ -2,7 +2,6 @@
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::abi::errno;
-use crate::exec::space;
 use crate::mm::{uaccess::{self, Access}, vm};
 use super::{install_table, Binding, SyscallResult};
 
@@ -10,9 +9,9 @@ pub(super) const GETRLIMIT: u32 = 194;
 const RLIMIT_NPROC: u32 = 7;
 const RLIMIT_NOFILE: u32 = 8;
 
-pub(crate) const fn process_capacity() -> usize {
+pub(crate) fn process_capacity() -> usize {
     // The supervisor occupies one slot and shares the single modeled UID.
-    space::LAST_CHILD - space::FIRST_CHILD + 2
+    super::child::child_capacity() + 1
 }
 
 pub(crate) const fn descriptor_capacity() -> usize {

@@ -25,6 +25,10 @@ static LAST_ID: AtomicU32 = AtomicU32::new(0);
 static LAST_ORIGIN: AtomicU32 = AtomicU32::new(0);
 static LAST_CTL: AtomicU32 = AtomicU32::new(0);
 static LAST_TICK: AtomicU64 = AtomicU64::new(0);
+// QEMU virt's UART0 is SPI 1; SPI interrupt IDs start at 32.
+const UART_IRQ: u32 = 33;
+const GICD_ITARGETSR: u32 = 0x800;
+static UART_EVENT: AtomicBool = AtomicBool::new(false);
 
 fn read(base: u32, off: u32) -> u32 {
     // SAFETY: callers name an aligned register on a mapped EL1-only MMIO page.
@@ -144,6 +148,9 @@ pub fn dispatch(origin: u32) {
         } else {
             UNEXPECTED.fetch_add(1, Relaxed);
         }
+    } else if id == UART_IRQ {
+        crate::drivers::uart::rx_irq(false);
+        UART_EVENT.store(true, Relaxed);
     } else {
         if id >= FIRST_PPI {
             write(GICD_BASE, int_bank(D_ICENABLER, id), int_bit(id));
@@ -153,10 +160,40 @@ pub fn dispatch(origin: u32) {
     gic_sync();
     write(GICC_BASE, C_EOIR, raw);
     gic_sync();
-    if id == PHYS_TIMER_IRQ {
+    if id == PHYS_TIMER_IRQ || id == UART_IRQ {
         // SAFETY: publish the event only after the latch and device are updated.
         unsafe { asm!("sev", options(nostack, preserves_flags)) };
     }
+}
+
+/// Same physical timer wait as wait_until, with the verified QEMU board's UART
+/// as an optional wake source. Returns true for either latched event.
+pub(crate) fn wait_until_or_uart(deadline: u64) -> bool {
+    if !crate::drivers::uart::rx_room() { return wait_until(deadline); }
+    if deadline <= cntpct_el0() { return true; }
+    if !available() || !irq_masked() { return false; }
+    let before = deliveries();
+    UART_EVENT.store(false, Relaxed);
+    arm(deadline);
+    // Board profile is single CPU/GICv2/security extensions off.
+    unsafe {
+        write_volatile((GICD_BASE + GICD_ITARGETSR + UART_IRQ) as *mut u8, 1);
+        write_volatile((GICD_BASE + D_IPRIORITYR + UART_IRQ) as *mut u8, TIMER_PRIORITY as u8);
+    }
+    write(GICD_BASE, int_bank(D_ICPENDR, UART_IRQ), int_bit(UART_IRQ));
+    write(GICD_BASE, int_bank(D_ISENABLER, UART_IRQ), int_bit(UART_IRQ));
+    crate::drivers::uart::rx_irq(true);
+    gic_sync();
+    unmask_irq();
+    while deliveries() == before && !UART_EVENT.load(Relaxed) {
+        unsafe { asm!("wfe", options(nostack, preserves_flags)); }
+    }
+    mask_irq();
+    crate::drivers::uart::rx_irq(false);
+    write(GICD_BASE, int_bank(D_ICENABLER, UART_IRQ), int_bit(UART_IRQ));
+    write(GICD_BASE, int_bank(D_ICPENDR, UART_IRQ), int_bit(UART_IRQ));
+    disable_ppi();
+    UART_EVENT.load(Relaxed) || LAST_TICK.load(Relaxed) >= deadline
 }
 
 /// True only after this boot observed actual delivery and successful rearm.

@@ -32,7 +32,15 @@ cc -c "$src/src/kitsune_ls.c" -o "$out/obj/ls.o"
 ld -e _kitsune_ls -o "$out/rootfs/bin/ls" "$out/obj/ls.o"
 cc -c "$src/src/kitsune_wc.c" -o "$out/obj/wc.o"
 ld -e _kitsune_wc -o "$out/rootfs/usr/bin/wc" "$out/obj/wc.o"
-python3 -B - "$src/../../kernel/tests" "$out/rootfs/bin/ls" "$out/rootfs/usr/bin/wc" <<'PY'
+for spec in cat:1 head:2 tail:3; do
+    name=${spec%:*}
+    number=${spec#*:}
+    img="$out/rootfs/bin/$name"
+    test ! -e "$img" && test ! -L "$img"
+    cc -DKITSUNE_STREAM="$number" -c "$src/src/kitsune_stream.c" -o "$out/obj/$name.o"
+    ld -e _kitsune_stream -o "$img" "$out/obj/$name.o"
+done
+python3 -B - "$src/../../kernel/tests" "$out/rootfs/bin/ls" "$out/rootfs/usr/bin/wc" "$out/rootfs/bin/cat" "$out/rootfs/bin/head" "$out/rootfs/bin/tail" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -40,3 +48,9 @@ from make_rootfs_probe import remove_dylinker
 for image in sys.argv[2:]:
     remove_dylinker(Path(image))
 PY
+
+sh "$src/build-kitsune-system-tools.sh" "$out/system-tools"
+for tool in bin/hostname bin/date bin/sleep usr/bin/host; do
+    test ! -e "$out/rootfs/$tool" && test ! -L "$out/rootfs/$tool"
+    cp -- "$out/system-tools/rootfs/$tool" "$out/rootfs/$tool"
+done

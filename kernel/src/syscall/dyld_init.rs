@@ -183,6 +183,50 @@ fn publish(old: u64, oldlenp: u64, data: &[u8]) -> SyscallResult {
     SyscallResult::ok(0)
 }
 
+const HOST_MAX: usize = 253;
+#[derive(Clone, Copy)]
+struct HostName { bytes: [u8; HOST_MAX + 1], len: usize }
+impl HostName {
+    const DEFAULT: Self = {
+        let mut bytes = [0; HOST_MAX + 1];
+        bytes[0] = b'k'; bytes[1] = b'i'; bytes[2] = b't';
+        bytes[3] = b's'; bytes[4] = b'u'; bytes[5] = b'n'; bytes[6] = b'e';
+        Self { bytes, len: 7 }
+    };
+}
+// Only the boot CPU's serialized syscall path accesses this identity cell.
+static mut HOST_NAME: HostName = HostName::DEFAULT;
+
+fn hostname_read(old: u64, len: u64) -> SyscallResult {
+    let snapshot = unsafe { core::ptr::addr_of!(HOST_NAME).read() };
+    publish(old, len, &snapshot.bytes[..=snapshot.len])
+}
+
+fn hostname_write(args: &[u64; 8]) -> SyscallResult {
+    if super::proc::euid() != 0 { return SyscallResult::err(errno::EPERM); }
+    let [_, _, out, len, input, n, ..] = *args;
+    if out != 0 || len != 0 || n == 0 || n > (HOST_MAX + 1) as u64 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    let mut state = HostName { bytes: [0; HOST_MAX + 1], len: 0 };
+    let n = n as usize;
+    if !uaccess::range_has(input, n as u64, uaccess::Access::Read)
+        || unsafe { vm::read_user(input, &mut state.bytes[..n]) } != Some(n)
+    { return SyscallResult::err(errno::EFAULT); }
+    // Accept a terminating NUL for string-style sysctl callers, but never one
+    // embedded in a label. Neither numeric nor named writes truncate.
+    state.len = n - usize::from(state.bytes[n - 1] == 0);
+    if state.len == 0 || state.len > HOST_MAX ||
+        !state.bytes[..state.len].split(|&b| b == b'.').all(|label|
+            !label.is_empty() && label.len() <= 63 &&
+            label[0].is_ascii_alphanumeric() && label[label.len() - 1].is_ascii_alphanumeric() &&
+            label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'))
+    { return SyscallResult::err(errno::EINVAL); }
+    state.bytes[state.len] = 0;
+    unsafe { core::ptr::addr_of_mut!(HOST_NAME).write(state); }
+    SyscallResult::ok(0)
+}
+
 fn publish_u32(old: u64, oldlenp: u64, v: u32) -> SyscallResult {
     publish(old, oldlenp, &v.to_le_bytes())
 }
@@ -476,7 +520,7 @@ fn kern_value(id: i32, old: u64, oldlenp: u64) -> Option<SyscallResult> {
         KERN_MAXPROCPERUID => publish_u32(old, oldlenp, super::limits::process_capacity() as u32),
         KERN_ARGMAX => publish_u32(old, oldlenp, crate::exec::stack::EXEC_ARG_BYTES as u32),
         KERN_SECURELEVEL => publish_u32(old, oldlenp, 0),
-        KERN_HOSTNAME => publish(old, oldlenp, b"kitsune\0"),
+        KERN_HOSTNAME => hostname_read(old, oldlenp),
         KERN_USRSTACK64 => publish_u64(old, oldlenp, crate::exec::stack::USRSTACK64),
         _ => return None,
     })
@@ -546,8 +590,13 @@ fn h_sysctl(args: &[u64; 8]) -> SyscallResult {
     if namelen < 2 || namelen > CTL_MAXNAME || name == 0 {
         return SyscallResult::err(errno::EINVAL);
     }
-    // Writing is not supported by any node this kernel registers.
     if args[4] != 0 || args[5] != 0 {
+        // Preserve the preexisting EPERM rule for other numeric sysctl writes.
+        let mut key = [0; 8];
+        if namelen == 2 && uaccess::range_has(name, 8, uaccess::Access::Read)
+            && unsafe { vm::read_user(name, &mut key) } == Some(8)
+            && key[..4] == CTL_KERN.to_le_bytes() && key[4..] == KERN_HOSTNAME.to_le_bytes()
+        { return hostname_write(args); }
         return SyscallResult::err(errno::EPERM);
     }
     let mut mib = [0i32; CTL_MAXNAME];
@@ -598,11 +647,31 @@ fn h_sysctlbyname(args: &[u64; 8]) -> SyscallResult {
         Ok(n) => n,
         Err(_) => return SyscallResult::err(errno::ENOENT),
     };
+    if name == "kern.hostname" && (args[4] != 0 || args[5] != 0) {
+        return hostname_write(args);
+    }
     if let Some(r) = crate::drivers::virtio_net::admin::sysctl(name, args) {
         return r;
     }
     if args[4] != 0 || args[5] != 0 {
         return SyscallResult::err(errno::EPERM);
+    }
+    if name == "kern.kitsune.processes.v1" {
+        use crate::mm::uaccess::Access;
+        let mut bytes = [0; super::child::PROCESS_SNAPSHOT_BYTES];
+        let Some(used) = super::child::process_snapshot(&mut bytes) else {
+            return SyscallResult::err(errno::ENOTSUP);
+        };
+        if oldlenp % 8 != 0 || !uaccess::range_has(oldlenp, 8, Access::ReadWrite) {
+            return SyscallResult::err(errno::EFAULT);
+        }
+        let Some(cap) = (unsafe { vm::read_user_u64(oldlenp) }) else {
+            return SyscallResult::err(errno::EFAULT);
+        };
+        if old != 0 && !uaccess::range_has(old, cap.min(used as u64), Access::ReadWrite) {
+            return SyscallResult::err(errno::EFAULT);
+        }
+        return publish(old, oldlenp, &bytes[..used]);
     }
     if let Some(r) = auto_value(name, old, oldlenp) {
         crate::println!("[sysctl] name=\"{}\" -> served", name);
