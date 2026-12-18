@@ -560,5 +560,5 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
 /// Until IDs, descriptor inheritance and Mach namespaces are fully modeled,
 /// no child operation may reach a global task object of another process.
 pub(super) fn allows_bsd(number: u32) -> bool {
-    matches!(number, 1 | 3..=7 | 20 | 24 | 25 | 37 | 39 | 43 | 47 | 58 | 59 | 73 | 74 | 188..=190 | 196 | 197 | 199 | 400)
+    matches!(number, 1 | 3..=7 | 20 | 24 | 25 | 37 | 39 | 43 | 47 | 54 | 58 | 59 | 73 | 74 | 188..=190 | 196 | 197 | 199 | 400)
 }

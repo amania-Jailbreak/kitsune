@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // An intentionally small, fail-closed loader for the SDK-free hello fixture.
 #include "abi.h"
+#include "export_trie.h"
 #ifdef KITSUNE_CHAINS
 #include "chained.h"
 #endif
@@ -12,24 +13,36 @@ typedef long i64;
 enum {
     MH_MAGIC64 = 0xfeedfacfU, CPU_ARM64 = 0x0100000c,
     MAIN = 2, DYLIB = 6, SEGMENT = 0x19, SYMTAB = 2,
-    LOAD_DYLIB = 0xc, DYLD_INFO = 0x80000022U, ENTRY = 0x80000028U,
+    LOAD_DYLIB = 0xc, DYLD_INFO_BASE = 0x22, DYLD_INFO = 0x80000022U, ENTRY = 0x80000028U,
     WEAK_DYLIB = 0x80000018U, REEXPORT_DYLIB = 0x8000001fU,
     LAZY_DYLIB = 0x20, UPWARD_DYLIB = 0x80000023U,
-    CHAINED = 0x80000034U, R = 1, W = 2, X = 4, PRIVATE_MAP = 2, ANON_MAP = 0x1000,
+    EXPORTS_TRIE = 0x80000033U, CHAINED = 0x80000034U, R = 1, W = 2, X = 4, PRIVATE_MAP = 2, ANON_MAP = 0x1000,
     SYS_EXIT = 1, SYS_WRITE = 4, SYS_OPEN = 5, SYS_CLOSE = 6,
     SYS_MUNMAP = 73, SYS_MMAP = 197, SYS_SEEK = 199, SEEK_END = 2,
     PAGE = 16384, MAX_VECTOR = 16, MAX_LIBS = 4, MAX_COMMANDS = 128, MAX_SEGMENTS = 12, MAX_LIBRARY = 1048576,
 };
 
 typedef struct { const byte *at; u64 len; } Span;
-typedef struct { u64 vm, mem, off, len; u32 prot; } Segment;
+typedef struct { u64 vm, mem, off, len; u32 prot; int linkedit; } Segment;
 typedef struct {
     Segment seg[MAX_SEGMENTS];
     unsigned count, libs;
     Span paths[MAX_LIBS];
     u64 entry, text_vm, symoff, nsyms, stroff, strsize, bindoff, bindsize;
-    u64 chainoff, chainsize;
+    u64 chainoff, chainsize, exportoff, exportsize;
+    int has_exports, seen_exports_command, seen_dyld_info;
 } Image;
+
+typedef struct {
+    Span file;
+    Image image;
+    u64 mapped; // runtime VA corresponding to the Mach header
+} Library;
+
+typedef struct {
+    u64 address;
+    const Segment *segment;
+} ExportAddress;
 
 extern i64 ksys(u64, u64, u64, u64, u64, u64, u64);
 
@@ -74,6 +87,15 @@ static int same(Span a, Span b) {
     for (u64 i=0; i<a.len; i++) if (a.at[i] != b.at[i]) return 0;
     return 1;
 }
+static int export_range(Image *m, u64 offset, u64 length) {
+    if (m->has_exports)
+        return m->exportoff==offset && m->exportsize==length;
+    m->has_exports=1;
+    m->exportoff=offset;
+    m->exportsize=length;
+    return 1;
+}
+
 static int parse(Span bytes, u32 type, Image *m) {
     if (bytes.len < 32 || word(bytes.at) != MH_MAGIC64 ||
         word(bytes.at+4) != CPU_ARM64 || word(bytes.at+12) != type) return 0;
@@ -88,7 +110,9 @@ static int parse(Span bytes, u32 type, Image *m) {
         if (len < 8 || len%8 || !fits(sz,off,len)) return 0;
         if (tag==SEGMENT) {
             if (len<72 || m->count==MAX_SEGMENTS) return 0;
-            Segment s={wide(p+24),wide(p+32),wide(p+40),wide(p+48),word(p+60)};
+            static const byte linkedit[16]="__LINKEDIT";
+            Segment s={wide(p+24),wide(p+32),wide(p+40),wide(p+48),word(p+60),
+                       same((Span){p+8,16},(Span){linkedit,16})};
             if (s.len > s.mem || s.vm+s.mem < s.vm || s.off+s.len < s.off ||
                 (type == DYLIB && !fits(bytes.len,s.off,s.len))) return 0;
             if (!s.off && s.len >= 32 && (s.prot & X)) m->text_vm=s.vm;
@@ -110,9 +134,15 @@ static int parse(Span bytes, u32 type, Image *m) {
             if (len<24 || m->nsyms) return 0;
             m->symoff=word(p+8); m->nsyms=word(p+12);
             m->stroff=word(p+16); m->strsize=word(p+20);
-        } else if (tag==DYLD_INFO) {
-            if (len<48 || m->bindsize || word(p+12) || word(p+28) || word(p+36)) return 0;
+        } else if (tag==DYLD_INFO || tag==DYLD_INFO_BASE) {
+            if (len!=48 || m->seen_dyld_info++ || word(p+12) || word(p+28) || word(p+36))
+                return 0;
             m->bindoff=word(p+16); m->bindsize=word(p+20);
+            if ((word(p+40) || word(p+44)) && !export_range(m,word(p+40),word(p+44)))
+                return 0;
+        } else if (tag==EXPORTS_TRIE) {
+            if (len!=16 || m->seen_exports_command++ || !export_range(m,word(p+8),word(p+12)))
+                return 0;
         } else if (tag==CHAINED) {
 #ifdef KITSUNE_CHAINS
             if (len!=16 || m->chainsize || type!=MAIN) return 0;
@@ -138,20 +168,56 @@ static const byte *in_main(const byte *base, const Image *m, u64 off, u64 size, 
     return 0;
 }
 
-// This fixture library is PIC and has just one executable segment. Resolve its
-// globally visible defined symbols from its unstripped Mach-O symbol table.
-static u64 exported(Span file, const Image *d, const Segment *text, u64 rx, Span symbol) {
-    if (!d->nsyms || !fits(file.len,d->symoff,d->nsyms*16)
-        || !fits(file.len,d->stroff,d->strsize)) return 0;
-    Span strings={file.at+d->stroff,d->strsize};
-    for (u64 i=0; i<d->nsyms; i++) {
-        const byte *n=file.at+d->symoff+i*16;
-        if (n[4]!=0x0f || !n[5] || !same(symbol,string_at(strings,word(n)))) continue;
-        u64 value=wide(n+8);
-        if (value >= text->vm && value%4==0 && fits(text->len,value-text->vm,4))
-            return rx+(value-text->vm);
+static const Segment *content_segment(const Image *image, u64 value) {
+    for (unsigned i=0;i<image->count;++i) {
+        const Segment *seg=&image->seg[i];
+        if (!seg->linkedit && (seg->prot&R) && value>=seg->vm
+            && fits(seg->mem,value-seg->vm,1)) return seg;
     }
     return 0;
+}
+
+static int linkedit_range(const Image *image, u64 offset, u64 size) {
+    for (unsigned i=0;i<image->count;++i) {
+        const Segment *seg=&image->seg[i];
+        if (seg->linkedit && offset>=seg->off
+            && fits(seg->len,offset-seg->off,size)) return 1;
+    }
+    return 0;
+}
+
+static enum ExportResult lookup_export(const Library *lib, Span name, ExportAddress *out) {
+    const Image *d=&lib->image;
+    Span file=lib->file;
+    u64 value=0;
+    if (d->has_exports) {
+        if (!d->exportsize) return d->exportoff ? EXPORT_INVALID : EXPORT_MISSING;
+        if (!fits(file.len,d->exportoff,d->exportsize)
+            || !linkedit_range(d,d->exportoff,d->exportsize)) return EXPORT_INVALID;
+        enum ExportResult result=export_trie_find(file.at+d->exportoff,d->exportsize,
+                                                   name.at,name.len,&value);
+        if (result!=EXPORT_FOUND) return result;
+        if (__builtin_add_overflow(value,d->text_vm,&value)) return EXPORT_INVALID;
+    } else {
+        if (!d->nsyms) return EXPORT_MISSING;
+        if (!fits(file.len,d->symoff,d->nsyms*16) || !fits(file.len,d->stroff,d->strsize))
+            return EXPORT_INVALID;
+        Span symbols={file.at+d->stroff,d->strsize};
+        int found=0;
+        for (u64 i=0;i<d->nsyms;++i) {
+            const byte *n=file.at+d->symoff+i*16;
+            if (n[4]!=0x0f || !n[5] || !same(name,string_at(symbols,word(n)))) continue;
+            if (found++) return EXPORT_INVALID;
+            value=wide(n+8);
+        }
+        if (!found) return EXPORT_MISSING;
+    }
+    const Segment *segment=content_segment(d,value);
+    if (!segment || value<d->text_vm
+        || __builtin_add_overflow(lib->mapped,value-d->text_vm,&out->address))
+        return EXPORT_INVALID;
+    out->segment=segment;
+    return EXPORT_FOUND;
 }
 
 static int uleb(Span s, u64 *cursor, u64 *out) {
@@ -170,8 +236,7 @@ static int add(u64 *number, u64 inc) {
     return 1;
 }
 
-static int bind(const byte *base, const Image *m, Span file, const Image *d,
-                const Segment *text, u64 rx) {
+static int bind(const byte *base, const Image *m, const Library *library) {
     const byte *stream=in_main(base,m,m->bindoff,m->bindsize,R);
     if (!stream || !m->bindsize || m->bindsize>PAGE) return 0;
     Span s={stream,m->bindsize}, symbol={0};
@@ -205,10 +270,11 @@ static int bind(const byte *base, const Image *m, Span file, const Image *d,
                 const Segment *seg=&m->seg[segment];
                 if (!(seg->prot&W) || seg->vm<m->text_vm || !fits(seg->mem,offset,8))
                     return 0;
-                u64 target=exported(file,d,text,rx,symbol);
-                if (!target || !add(&skip,8)) return 0;
+                ExportAddress target;
+                if (lookup_export(library,symbol,&target)!=EXPORT_FOUND || !add(&skip,8))
+                    return 0;
                 u64 *slot=(u64 *)(base+(seg->vm-m->text_vm)+offset);
-                *slot=target;
+                *slot=target.address;
                 if (!add(&offset,skip)) return 0;
                 applied++;
                 break;
@@ -220,12 +286,6 @@ static int bind(const byte *base, const Image *m, Span file, const Image *d,
     return 0;
 }
 
-typedef struct {
-    Span file;
-    Image image;
-    const Segment *text;
-} Library;
-
 static void load_library(Span path, Library *out) {
     i64 fd=sc(SYS_OPEN,(u64)path.at,0,0);
     if (fd<0) STOP(71,"dependency unavailable");
@@ -236,42 +296,68 @@ static void load_library(Span path, Library *out) {
     Span file={(const byte *)file_addr,(u64)len};
     Image *d=&out->image;
     if (!parse(file,DYLIB,d) || d->libs || d->bindsize || d->chainsize) STOP(72,"unsupported library");
-    // This profile accepts PIC segments with identical file/VM offsets.
-    // Map the library once, then give text RX and data RW without ever using W+X.
+    if (d->has_exports && ((d->exportsize
+        && !linkedit_range(d,d->exportoff,d->exportsize)) || (d->exportoff && !d->exportsize)))
+        STOP(72,"invalid export trie extent");
     const Segment *text=0;
-    u64 previous_end=0;
-    for (unsigned i=0; i<d->count; i++) {
+    u64 previous_vm=0, previous_file=0;
+    int direct=1;
+    for (unsigned i=0;i<d->count;++i) {
         const Segment *segment=&d->seg[i];
-        if (segment->vm!=segment->off || segment->off<previous_end ||
-            segment->prot & ~(R|W|X) || !(segment->prot&R) ||
-            (segment->prot&(W|X))==(W|X) || segment->mem!=segment->len ||
-            !segment->len)
-            STOP(72,"unsupported library segment");
-        previous_end=segment->off+segment->len;
-        if (segment->prot & (W|X)) {
-            if (segment->off%PAGE || segment->len%PAGE)
-                STOP(72,"unaligned library protection");
-            if (sc(RT_SYS_MPROTECT,(u64)file_addr+segment->off,segment->len,segment->prot)<0)
-                STOP(73,"cannot protect dependency segment");
-        }
+        if (segment->vm<d->text_vm || !segment->mem || segment->mem>MAX_LIBRARY
+            || !(segment->prot&R) || segment->prot&~(R|W|X)
+            || (segment->prot&(W|X))==(W|X)) STOP(72,"unsupported library segment");
+        u64 va=segment->vm-d->text_vm;
+        u64 rounded=(segment->mem+PAGE-1)&~(u64)(PAGE-1);
+        if (va%PAGE || va<previous_vm || !fits(MAX_LIBRARY,va,rounded)
+            || (segment->len && segment->off<previous_file))
+            STOP(72,"invalid library layout");
+        previous_vm=va+rounded;
+        if (segment->len) previous_file=segment->off+segment->len;
+        if (segment->off!=va || segment->mem!=segment->len) direct=0;
         if (segment->prot&X) {
-            if (text || segment->off) STOP(72,"unsupported executable segment");
+            if (text || va || segment->off || segment->len<32) STOP(72,"unsupported executable segment");
             text=segment;
         }
     }
     if (!text) STOP(72,"missing library code");
+    u64 mapped=(u64)file_addr;
+    if (!direct) {
+        i64 anon=ksys(0,previous_vm,R|W,PRIVATE_MAP|ANON_MAP,(u64)-1,0,SYS_MMAP);
+        if (anon<=0) STOP(73,"cannot create library image");
+        mapped=(u64)anon;
+        for (unsigned i=0;i<d->count;++i) {
+            const Segment *segment=&d->seg[i];
+            byte *to=(byte *)(mapped+segment->vm-d->text_vm);
+            const byte *from=file.at+segment->off;
+            for (u64 j=0;j<segment->len;++j) to[j]=from[j];
+            // The anonymous mapping supplies zero-filled BSS before mprotect.
+        }
+    }
+    u64 end=0;
+    for (unsigned i=0;i<d->count;++i) {
+        const Segment *segment=&d->seg[i];
+        u64 va=segment->vm-d->text_vm;
+        u64 rounded=(segment->mem+PAGE-1)&~(u64)(PAGE-1);
+        if (!direct && va>end && sc(RT_SYS_MPROTECT,mapped+end,va-end,0)<0)
+            STOP(73,"cannot protect library gap");
+        if ((!direct || (segment->prot&(W|X)))
+            && sc(RT_SYS_MPROTECT,mapped+va,rounded,segment->prot)<0)
+            STOP(73,"cannot protect dependency segment");
+        end=va+rounded;
+    }
     if (sc(SYS_CLOSE,(u64)fd,0,0)<0) STOP(73,"cannot close dependency");
     out->file=file;
-    out->text=text;
+    out->mapped=mapped;
 }
 
 #ifdef KITSUNE_CHAINS
 static u64 chain_export(void *libraries, unsigned ordinal, const byte *name, u64 len, i64 addend) {
     const Library *lib=(const Library *)libraries + ordinal-1;
-    u64 rx=(u64)lib->file.at;
-    u64 v=exported(lib->file,&lib->image,lib->text,rx,(Span){name,len});
+    ExportAddress export;
+    if (lookup_export(lib,(Span){name,len},&export)!=EXPORT_FOUND) return 0;
+    u64 v=export.address;
     u64 to;
-    if (!v) return 0;
     if (addend<0) {
         u64 magnitude=0-(u64)addend;
         if (v<magnitude) return 0;
@@ -279,7 +365,8 @@ static u64 chain_export(void *libraries, unsigned ordinal, const byte *name, u64
     } else if (__builtin_add_overflow(v,(u64)addend,&to)) {
         return 0;
     }
-    return to>=rx && fits(lib->text->len,to-rx,1) ? to : 0;
+    const u64 start=lib->mapped+(export.segment->vm-lib->image.text_vm);
+    return to>=start && fits(export.segment->mem,to-start,1) ? to : 0;
 }
 
 extern int chain_sign_native(u64, u64, unsigned, u64 *);
@@ -329,6 +416,27 @@ static int bind_chains(const byte *base, const Image *m, Library *libraries, cha
 }
 #endif
 
+/* Only a staged Kitsune libSystem may opt into this project-private hook.
+ * Do not treat it as an Apple module initializer or run arbitrary exports. */
+static void start_libsystem(const Image *main, const Library *libraries, char **envp) {
+    static const byte path[]="/usr/lib/libSystem.B.dylib";
+    static const byte symbol[]="_kitsune_libc_startup";
+    for (unsigned i=0;i<main->libs;++i) {
+        if (!same(main->paths[i],(Span){path,sizeof path-1})) continue;
+        const Library *lib=&libraries[i];
+        ExportAddress hook={0};
+        enum ExportResult result=lookup_export(lib,(Span){symbol,sizeof symbol-1},&hook);
+        if (result==EXPORT_MISSING) continue;
+        if (result!=EXPORT_FOUND || !hook.segment || (hook.segment->prot&(R|W|X))!=(R|X)
+            || (hook.address&3)) STOP(78,"invalid Kitsune startup hook");
+        const u64 start=lib->mapped+(hook.segment->vm-lib->image.text_vm);
+        if (hook.address<start || !fits(hook.segment->mem,hook.address-start,4))
+            STOP(78,"invalid Kitsune startup hook address");
+        if (((int (*)(char **))hook.address)(envp)!=0)
+            STOP(78,"Kitsune startup hook failed");
+    }
+}
+
 __attribute__((noreturn))
 void bootstrap(const byte *base, unsigned argc, char **argv) {
     // The Kitsune launch ABI stores 32-bit argc in the word after the
@@ -361,8 +469,8 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
         (void)sc(SYS_WRITE,1,(u64)marker,sizeof(marker)-1);
     } else
 #endif
-    if (!bind(base,&m,libraries[0].file,&libraries[0].image,libraries[0].text,
-              (u64)libraries[0].file.at)) STOP(74,"unsupported or unresolved imports");
+    if (!bind(base,&m,&libraries[0])) STOP(74,"unsupported or unresolved imports");
+    start_libsystem(&m,libraries,envp);
     ((void (*)(int, char **, char **, char **))entry)((int)argc, argv, envp, apple);
     STOP(75,"main returned without exit");
 }

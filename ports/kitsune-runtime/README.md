@@ -216,3 +216,35 @@ It independently derives expected pointer results and compares the whole
 mapped extent after success or refusal, including the workspace canary. Its
 host signing callback traces requests only; QEMU validates native IA
 instructions separately.
+
+### Stripped direct export and BSS fixture
+
+The SDK-free loader reads either export-trie load command and resolves exact
+direct regular symbols from the selected dylib. If an image declares a trie,
+a missing, malformed or unsupported export does not fall back to stale symbol
+table data. Unstripped images with no trie can still use the bounded nlist
+path. Regular exports may address executable code or readable mapped data.
+
+Libraries with BSS or nonidentity file/VM layouts use a bounded anonymous
+mapped image: file-backed bytes are copied, BSS stays zero, holes become
+inaccessible and segment permissions are set before entry. No mapping needs
+simultaneous write and execute permission. Re-exports, dependency trees,
+resolvers, absolute and TLS exports, and the shared cache are not supported.
+
+    sh ports/kitsune-runtime/build-export-trie.sh kernel/target/export-trie
+    cc -std=c11 -O2 -fno-builtin -shared -fPIC -Ikernel/target/export-trie/obj \
+      ports/kitsune-runtime/src/export_trie_host.c -o kernel/target/export-trie/libtrie-test.so
+    python3 ports/kitsune-runtime/check_export_trie_host.py \
+      kernel/target/export-trie/libtrie-test.so kernel/target/export-trie
+
+For guest verification, stage that rootfs and boot
+`KITSUNE_PAYLOAD_MAIN=/usr/bin/trie-probe`. The probe calls two distinct
+prefix-sharing code exports, reads/writes a direct data export, and checks
+that direct BSS starts zero and stays writable across multiple pages.
+The modern/default and classic stripped dylib variants have their symbol
+table commands removed and symbol/string bytes erased. Success is
+`kitsune export trie: stripped code, writable data and BSS PASS`, exit 42.
+Replace `usr/lib/libTrie.dylib` in separate rootfs copies using the
+`variants/` names. Missing or malformed trie with valid stale nlist data
+must exit 74 without a commit or probe marker; no-trie nlist fallback must
+still pass. These are original fixtures, not evidence of native zsh startup.

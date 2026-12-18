@@ -1,0 +1,12 @@
+{
+  "provenance": [
+    "https://www.llvm.org/docs/doxygen/MachOObject_8h_source.html",
+    "https://www.llvm.org/doxygen/BinaryFormat_2MachO_8h.html",
+    "https://reviews.llvm.org/D137879"
+  ],
+  "commands": "LC_DYLD_EXPORTS_TRIE (0x80000033) is linkedit_data_command with LE file offset and length at bytes 8 and 12. In LC_DYLD_INFO or LC_DYLD_INFO_ONLY use export_off and export_size at bytes 40 and 44.",
+  "encoding": "Root node is at export blob offset zero. Each node has ULEB128 terminal byte count, terminal bytes, a one-byte child count, then each child has a nonempty NUL-terminated edge label followed by a ULEB128 offset from the start of the blob. A flags==0 direct regular terminal contains the ULEB128 image-relative content offset after its ULEB128 flags.",
+  "lookup": "Exact symbol byte match, no prefix results. If any export trie is declared, it is authoritative: missing and malformed entries never fall back to stale nlist records. The old direct nlist path remains for images without a trie. A regular symbol must address a readable mapped content segment; an optional initializer must additionally be aligned executable code.",
+  "mapping": "Controlled PIC per-segment mappings. File bytes copied when VM and file layout differ or zero-fill exists; anonymous mappings supply the zero bytes and start RW, never executable until final segment protections. Holes are inaccessible. The simpler identity file mapping is retained when no BSS/layout conversion is needed.",
+  "not_supported": ["reexports", "TLS", "weak definitions", "absolute exports", "stub-and-resolver entries", "dependent dylib graphs", "dyld shared cache", "arbitrary stripped Apple binaries"]
+}
