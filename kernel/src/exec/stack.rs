@@ -221,12 +221,18 @@ pub unsafe fn build(req: &StackRequest) -> Result<StackLayout, StackError> {
     let envp_bytes: u64 = req.envp[..envc].iter().map(|s| cstr_len(s.as_bytes())).sum();
     let apple_bytes: u64 = req.apple[..applec].iter().map(|s| cstr_len(s.as_bytes())).sum();
     let padded_exec = align8(exec_area);
-    let area_size = align8(padded_exec + argv_bytes + envp_bytes + apple_bytes);
+    let strings_size = align8(padded_exec + argv_bytes + envp_bytes + apple_bytes);
 
     let vector_slots =
         (argc as u64 + envc as u64 + apple_total as u64 + 3) * core::mem::size_of::<u64>() as u64;
     let mh_slot_bytes = if req.main_mach_header.is_some() { 8 } else { 0 };
-    let need = RESERVED_TOP_BYTES + area_size + vector_slots + 8 + mh_slot_bytes;
+    // Pad the string area above the vectors, not between the launch words.
+    // This keeps header/argc/argv contiguous while satisfying AArch64 SP
+    // alignment for either vector-count parity.
+    let stack_words_size = vector_slots + 8 + mh_slot_bytes;
+    let unaligned = RESERVED_TOP_BYTES + strings_size + stack_words_size;
+    let area_size = strings_size + ((16 - unaligned % 16) % 16);
+    let need = RESERVED_TOP_BYTES + area_size + stack_words_size;
     if base + need > top {
         return Err(StackError::Overflow);
     }

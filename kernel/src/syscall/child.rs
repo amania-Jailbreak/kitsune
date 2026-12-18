@@ -1,16 +1,15 @@
 //! First Darwin-shaped child lifecycle: one child of PID 1 at a time.
-//! Input: specs/56_darwin_child_lifecycle.jsonl. Licence: MIT OR Apache-2.0.
+//! Inputs: specs/56_darwin_child_lifecycle.jsonl and specs/57_darwin_process_control.jsonl. Licence: MIT OR Apache-2.0.
 //!
 //! The pending image owns an independent TTBR0 root. A blocking wait swaps the
 //! full saved CPU state at the ordinary EL0 exception-return boundary. There
 //! is no second kernel continuation, no preemption and no shared userspace
 //! memory. Completion restores the original saved trap and completes its wait.
 
-use crate::abi::{constants::MH_EXECUTE, contract::status_word, errno};
+use crate::abi::{contract::status_word, errno};
 use crate::arch::{self, cpu, saved_state::SimdState, ArmSavedState64};
-use crate::exec::{self, space, MAIN_BASE};
-use crate::macho::{fat, MachOImage};
-use crate::mm::{commpage, uaccess::{self, Access}, vm};
+use crate::exec::{process_image, space};
+use crate::mm::{uaccess::{self, Access}, vm};
 
 use super::{apply_result, proc, SyscallResult};
 
@@ -33,7 +32,7 @@ struct Wait {
 #[derive(Clone, Copy)]
 enum Phase {
     Empty,
-    Runnable { pid: i32, initial: ArmSavedState64 },
+    Runnable { pid: i32, initial: Context },
     Running { pid: i32, parent: Context, wait: Wait },
     Exited { pid: i32, word: u32 },
 }
@@ -42,6 +41,8 @@ struct State {
     phase: Phase,
     next_pid: i32,
     requested_wait: Option<Wait>,
+    fork_return: Option<i32>,
+    exec_return: Option<ArmSavedState64>,
     end: Option<u32>,
 }
 
@@ -49,6 +50,8 @@ static mut STATE: State = State {
     phase: Phase::Empty,
     next_pid: 2,
     requested_wait: None,
+    fork_return: None,
+    exec_return: None,
     end: None,
 };
 
@@ -88,6 +91,8 @@ pub(crate) unsafe fn clear_session() {
     st.phase = Phase::Empty;
     st.next_pid = 2;
     st.requested_wait = None;
+    st.fork_return = None;
+    st.exec_return = None;
     st.end = None;
 }
 
@@ -168,31 +173,8 @@ fn spawn_one(args: &[u64; 8]) -> Result<(), i32> {
         return Err(errno::EFAULT);
     }
     let mut path = [0; crate::vfs::spec::PATH_MAX];
-    let count = c_string(path_addr, &mut path, errno::ENAMETOOLONG)?;
-    if count == 0 {
-        return Err(errno::ENOENT);
-    }
-    if path[0] != b'/' {
-        return Err(errno::ENOTSUP);
-    }
-    let obj = crate::vfs::resolve(&path[..count], true)?;
-    if obj.kind != crate::vfs::Kind::File {
-        return Err(errno::EACCES);
-    }
-    // This checkpoint admits staged static images, not execution from KBLKFS1
-    // or an installed Apple loader. A directory must not become ENOENT.
-    let image = crate::vfs::tree::data(obj.loc).ok_or(errno::ENOTSUP)?;
-    let selected = fat::select_arm64_image(image).map_err(|_| errno::ENOEXEC)?;
-    let macho = MachOImage::parse(selected.bytes).map_err(|_| errno::ENOEXEC)?;
-    if macho.header.filetype != MH_EXECUTE {
-        return Err(errno::ENOEXEC);
-    }
-    if macho.dylinker().is_some() || macho.chained_fixups().is_some() {
-        return Err(errno::ENOTSUP);
-    }
-
-    // Take a kernel-owned copy before changing TTBR0; raw user addresses in
-    // args never carry across the switch.
+    let name = executable_path(path_addr, &mut path)?;
+    let executable = process_image::resolve(name)?;
     let av = Vector::read(argv)?;
     let ev = Vector::read(envp)?;
     if av.count == 0 {
@@ -200,41 +182,28 @@ fn spawn_one(args: &[u64; 8]) -> Result<(), i32> {
     }
     let av_text = av.strings();
     let ev_text = ev.strings();
-    let loaded = unsafe {
+    // Take a kernel-owned copy before changing TTBR0; raw user addresses in
+    // args never carry across the switch.
+    let initial_frame = unsafe {
         if !space::init_second() {
             return Err(errno::ENOMEM);
         }
-        let loaded = exec::load_at(selected.bytes, &av_text[..av.count], &ev_text[..ev.count], Some(MAIN_BASE))
-            .and_then(|image| {
-                let (_, ap, execute_never) = crate::mm::paging::user_page_bits(image.entry)
-                    .ok_or(exec::LoadError::BadAddr)?;
-                if execute_never || !matches!(ap, 1 | 3) {
-                    return Err(exec::LoadError::BadAddr);
-                }
-                commpage::install().ok_or(exec::LoadError::OutOfMemory)?;
-                Ok(image)
-            });
-        if loaded.is_err() {
+        let initial = process_image::prepare(&executable, &av_text[..av.count], &ev_text[..ev.count]);
+        if initial.is_err() {
             assert!(space::retire_second(), "failed child cleanup lost its root");
         } else {
             assert!(space::switch_to(0), "parent address space lost");
         }
-        loaded
-    }.map_err(|e| match e {
-        exec::LoadError::OutOfMemory => errno::ENOMEM,
-        _ => errno::ENOEXEC,
-    })?;
+        initial
+    }?;
     let pid = state().next_pid;
     if !write_word(pid_out, pid as u32) {
         unsafe { assert!(space::retire_second(), "failed publication lost child root"); }
         return Err(errno::EFAULT);
     }
-    let mut initial = ArmSavedState64::zeroed();
-    initial.pc = loaded.entry;
-    initial.sp = loaded.user_sp;
-    initial.x[0] = loaded.argc;
-    initial.x[1] = loaded.argv;
-    initial.x[2] = loaded.envp;
+    let initial = Context {
+        frame: initial_frame, simd: SimdState::zeroed(), read_only_tls: 0, writable_tls: 0,
+    };
     let st = state();
     st.next_pid = pid + 1;
     st.phase = Phase::Runnable { pid, initial };
@@ -245,6 +214,116 @@ pub fn spawn(args: &[u64; 8]) -> SyscallResult {
     match spawn_one(args) {
         Ok(()) => SyscallResult::ok(0),
         Err(e) => SyscallResult::err(e),
+    }
+}
+
+fn executable_path(addr: u64, out: &mut [u8]) -> Result<&str, i32> {
+    let count = c_string(addr, out, errno::ENAMETOOLONG)?;
+    if count == 0 {
+        return Err(errno::ENOENT);
+    }
+    if out[0] != b'/' {
+        return Err(errno::ENOTSUP);
+    }
+    core::str::from_utf8(&out[..count]).map_err(|_| errno::EINVAL)
+}
+
+/// Raw Darwin ARM64 fork: successful trap returns PID in x0 in both images,
+/// and x1 differentiates parent (0) and child (1). The libc API is separate.
+pub(super) fn fork(_args: &[u64; 8]) -> SyscallResult {
+    if !proc::is_system_initialization() || running_pid().is_some() || crate::thread::active() {
+        return SyscallResult::err(errno::ENOTSUP);
+    }
+    if !matches!(state().phase, Phase::Empty) || state().next_pid == i32::MAX {
+        return SyscallResult::err(errno::EAGAIN);
+    }
+    if crate::vfs::has_extra_descriptors() {
+        return SyscallResult::err(errno::ENOTSUP);
+    }
+    if !unsafe { space::fork_second() } {
+        return SyscallResult::err(errno::ENOMEM);
+    }
+    let st = state();
+    let pid = st.next_pid;
+    st.next_pid += 1;
+    st.fork_return = Some(pid);
+    SyscallResult::ok(pid as u64)
+}
+
+fn replace_image(args: &[u64; 8]) -> Result<(), i32> {
+    if running_pid().is_none() || crate::thread::active() {
+        return Err(errno::ENOTSUP);
+    }
+    let mut path = [0; crate::vfs::spec::PATH_MAX];
+    let name = executable_path(args[0], &mut path)?;
+    let executable = process_image::resolve(name)?;
+    let av = Vector::read(args[1])?;
+    let ev = Vector::read(args[2])?;
+    if av.count == 0 {
+        return Err(errno::EINVAL);
+    }
+    let initial = unsafe {
+        process_image::replace_child(&executable, &av.strings()[..av.count], &ev.strings()[..ev.count])
+    }?;
+    state().exec_return = Some(initial);
+    Ok(())
+}
+
+pub(super) fn execve(args: &[u64; 8]) -> SyscallResult {
+    match replace_image(args) {
+        Ok(()) => SyscallResult::ok(0),
+        Err(e) => SyscallResult::err(e),
+    }
+}
+
+/// Single-child signal subset. Zero queries; default TERM/KILL ends the
+/// published task and makes a signalled status available to its parent.
+pub(super) fn kill(pid: i32, signal: i32) -> SyscallResult {
+    if !(0..=31).contains(&signal) {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    if pid <= 0 {
+        return SyscallResult::err(errno::ENOTSUP);
+    }
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+    let owned_termination = signal == SIGTERM || signal == SIGKILL;
+    if let Some(running) = running_pid() {
+        if pid == 1 && signal == 0 {
+            return SyscallResult::ok(0);
+        }
+        if pid != running {
+            return SyscallResult::err(if pid == 1 { errno::ENOTSUP } else { errno::ESRCH });
+        }
+        if signal == 0 {
+            return SyscallResult::ok(0);
+        }
+        if owned_termination {
+            let word = proc::record_signal(signal);
+            unsafe { arch::request_user_exit(word as i32) };
+            return SyscallResult::ok(0);
+        }
+        return SyscallResult::err(errno::ENOTSUP);
+    }
+    if pid == 1 {
+        return if signal == 0 { SyscallResult::ok(0) } else { SyscallResult::err(errno::ENOTSUP) };
+    }
+    match state().phase {
+        Phase::Runnable { pid: target, .. } if target == pid => {
+            if signal == 0 {
+                return SyscallResult::ok(0);
+            }
+            if !owned_termination {
+                return SyscallResult::err(errno::ENOTSUP);
+            }
+            unsafe { assert!(space::retire_second(), "signalled child root lost"); }
+            let word = status_word::signalled(signal);
+            state().phase = Phase::Exited { pid, word };
+            crate::println!("[child] pid={} terminated before dispatch: status={:#06x}", pid, word);
+            SyscallResult::ok(0)
+        }
+        Phase::Exited { pid: target, .. } if target == pid => SyscallResult::ok(0),
+        _ => SyscallResult::err(errno::ESRCH),
     }
 }
 
@@ -289,6 +368,19 @@ fn log_wait(frame: &ArmSavedState64, result: SyscallResult) {
     }
 }
 
+fn capture(frame: &ArmSavedState64, simd: &SimdState) -> Context {
+    let tls: u64;
+    unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tls, options(nomem, nostack)); }
+    Context { frame: *frame, simd: *simd, read_only_tls: cpu::read_tpidrro_el0(), writable_tls: tls }
+}
+
+unsafe fn restore(context: Context, frame: &mut ArmSavedState64, simd: &mut SimdState) {
+    *frame = context.frame;
+    *simd = context.simd;
+    cpu::write_tpidrro_el0(context.read_only_tls);
+    core::arch::asm!("msr tpidr_el0, {}", in(reg) context.writable_tls, options(nomem, nostack));
+}
+
 /// Switch only after a real lower-EL trap has finished dispatching. IRQs have
 /// a different return path and cannot interrupt the switching transaction.
 pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut SimdState) {
@@ -300,15 +392,24 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
             assert!(space::retire_second(), "finished child address space lost");
             arch::clear_exit_request();
             state().phase = Phase::Exited { pid, word };
-            *frame = parent.frame;
-            *simd = parent.simd;
-            cpu::write_tpidrro_el0(parent.read_only_tls);
-            core::arch::asm!("msr tpidr_el0, {}", in(reg) parent.writable_tls, options(nomem, nostack));
+            restore(parent, frame, simd);
             let result = complete_wait(wait.status, pid, word);
             log_wait(frame, result);
             apply_result(frame, result);
             crate::println!("[child] pid={} completed status={:#06x} wait={}", pid, word, result.value);
         }
+        return;
+    }
+    if let Some(initial) = state().exec_return.take() {
+        restore(Context { frame: initial, simd: SimdState::zeroed(), read_only_tls: 0, writable_tls: 0 }, frame, simd);
+        return;
+    }
+    if let Some(pid) = state().fork_return.take() {
+        frame.x[1] = 0;
+        let mut initial = capture(frame, simd);
+        initial.frame.x[0] = pid as u64;
+        initial.frame.x[1] = 1;
+        state().phase = Phase::Runnable { pid, initial };
         return;
     }
     if let Some(wait) = state().requested_wait.take() {
@@ -318,15 +419,10 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
             apply_result(frame, res);
             return;
         };
-        let tls: u64;
-        core::arch::asm!("mrs {}, tpidr_el0", out(reg) tls, options(nomem, nostack));
-        let parent = Context { frame: *frame, simd: *simd, read_only_tls: cpu::read_tpidrro_el0(), writable_tls: tls };
+        let parent = capture(frame, simd);
         assert!(space::switch_to(1), "runnable child address space lost");
         state().phase = Phase::Running { pid, parent, wait };
-        *frame = initial;
-        *simd = SimdState::zeroed();
-        cpu::write_tpidrro_el0(0);
-        core::arch::asm!("msr tpidr_el0, xzr", options(nomem, nostack));
+        restore(initial, frame, simd);
         crate::println!("[child] entering pid={} ppid=1 on own address space", pid);
     }
 }
@@ -334,5 +430,5 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
 /// Until IDs, descriptor inheritance and Mach namespaces are fully modeled,
 /// no child operation may reach a global task object of another process.
 pub(super) fn allows_bsd(number: u32) -> bool {
-    matches!(number, 1 | 3..=7 | 20 | 24 | 25 | 39 | 43 | 47 | 58 | 188..=190 | 196 | 199 | 400)
+    matches!(number, 1 | 3..=7 | 20 | 24 | 25 | 37 | 39 | 43 | 47 | 58 | 59 | 74 | 188..=190 | 196 | 197 | 199 | 400)
 }

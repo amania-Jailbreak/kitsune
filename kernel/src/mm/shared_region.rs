@@ -126,6 +126,11 @@ pub enum State {
 static mut STATES: [State; crate::exec::space::COUNT] =
     [State::NotConfigured; crate::exec::space::COUNT];
 
+pub(crate) unsafe fn copy_slot(from: usize, into: usize) {
+    let states = &mut *core::ptr::addr_of_mut!(STATES);
+    states[into] = states[from];
+}
+
 /// The state the query answers from.
 pub fn state() -> State {
     unsafe { (*core::ptr::addr_of!(STATES))[crate::exec::space::current()] }

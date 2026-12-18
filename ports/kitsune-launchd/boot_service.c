@@ -21,13 +21,33 @@ static int equal(const char *a, const char *b) {
     return *a == *b;
 }
 
+static unsigned attempt_number(const char *value) {
+    const char prefix[] = "KITSUNE_ATTEMPT=";
+    if (!value)
+        return 0;
+    for (unsigned i = 0; i < sizeof(prefix) - 1; ++i)
+        if (value[i] != prefix[i])
+            return 0;
+    const char digit = value[sizeof(prefix) - 1];
+    return digit >= '1' && digit <= '4' && !value[sizeof(prefix)] ? (unsigned)(digit - '0') : 0;
+}
+
 __attribute__((noreturn)) void boot_service(u64 argc, const char *const *argv, const char *const *env) {
     static const char marker[] = "[boot-service] ran with separate pid, argv and environment\n";
+    const unsigned attempt = env && env[0] ? attempt_number(env[1]) : 0;
     const int valid = argc == 2 && argv && equal(argv[1], "boot") && !argv[2]
-        && env && equal(env[0], "KITSUNE_SERVICE=bootstrap") && !env[1]
+        && env && equal(env[0], "KITSUNE_SERVICE=bootstrap") && attempt && !env[2]
         && syscall(20, 0, 0, 0) > 1 && syscall(39, 0, 0, 0) == 1;
     if (valid)
         (void)syscall(4, 2, (u64)marker, sizeof(marker) - 1);
-    (void)syscall(1, valid ? 0 : 88, 0, 0);
+    unsigned code = valid ? 0 : 88;
+#ifdef ALWAYS_FAIL
+    if (valid)
+        code = 42;
+#elif defined(FAIL_FIRST)
+    if (valid && attempt == 1)
+        code = 42;
+#endif
+    (void)syscall(1, code, 0, 0);
     __builtin_trap();
 }

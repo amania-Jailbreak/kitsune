@@ -46,6 +46,7 @@ pub mod page_zero_run;
 pub mod pauth_lr_run;
 pub mod payload;
 pub mod payload_run;
+pub mod process_image;
 pub mod platform_run;
 pub mod report_run;
 pub mod space;
