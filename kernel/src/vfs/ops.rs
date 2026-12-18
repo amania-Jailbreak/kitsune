@@ -829,10 +829,10 @@ pub fn map_file(args: &[u64; 8]) -> SyscallResult {
 /// an access to it is a translation fault and not a read of zeros
 /// (`mmap_contract/read_only_backing.content.past_the_end`). The bytes between
 /// the object's last byte and the end of its final page are inside a mapped page
-/// and therefore read as zero: the granule this kernel maps with is a 4 KiB page
-/// and the record's alignment is the 16 KiB one, so no leaf descriptor can end the
-/// object inside that page. That limit is reported as a residual, not papered
-/// over with a value.
+/// and therefore read as zero. A file granule spans multiple hardware pages;
+/// retain all of those pages through the end of the file granule, not just the
+/// hardware page that holds the last byte. Past that granule, the current fault
+/// path still reports a translation fault rather than the required bus signal.
 unsafe fn map_place(addr: u64, len: u64, prot: i32, flags: i32, content: &[u8]) -> Result<u64, i32> {
     let placement = if flags & MAP_FIXED != 0 {
         Placement::Fixed {
@@ -845,7 +845,8 @@ unsafe fn map_place(addr: u64, len: u64, prot: i32, flags: i32, content: &[u8]) 
     // A mapped file's base is aligned to the record's page size, so that the
     // offset and the base agree on one granule.
     let align = spec::MMAP_OFFSET_ALIGN - 1;
-    let base = match vm::map_region(placement, len, prot, align, VmaKind::Anon, "mmap.file") {
+    let mapped_len = len.checked_add(align).ok_or(errno::EINVAL)? & !align;
+    let base = match vm::map_region(placement, mapped_len, prot, align, VmaKind::Anon, "mmap.file") {
         Ok(base) => base,
         Err(e) => return Err(e.errno),
     };
@@ -853,23 +854,24 @@ unsafe fn map_place(addr: u64, len: u64, prot: i32, flags: i32, content: &[u8]) 
     // no writable window of its own. Only what the mapping covers is copied: the
     // rest of the object is reachable through a longer request, not through this
     // one.
-    let to_copy = core::cmp::min(content.len(), len as usize);
+    let to_copy = core::cmp::min(content.len(), mapped_len as usize);
     let mut copied = 0usize;
     while copied < to_copy {
         let n = core::cmp::min(PAGE_SIZE, to_copy - copied);
         // SAFETY: the page was just mapped by this function, and the write goes
         // to the frame behind it, not to a caller-controlled address.
         if unsafe { vm::write_user(base + copied as u64, &content[copied..copied + n]) }.is_none() {
+            // SAFETY: discard only the fresh mapping owned by this operation.
+            let _ = unsafe { vm::unmap(base, mapped_len) };
             return Err(errno::EFAULT);
         }
         copied += n;
     }
     // The pages that lie entirely outside the object are not part of it: an
     // access to one of them is a translation fault, never a read of zeros.
-    let first_outside =
-        base + ((to_copy as u64 + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1));
-    let mut va = first_outside;
-    while va < base + len {
+    let backed_len = (to_copy as u64 + align) & !align;
+    let mut va = base + backed_len;
+    while va < base + mapped_len {
         // SAFETY: the address is inside the range this function placed, and the
         // frame behind it belongs to that placement.
         unsafe {

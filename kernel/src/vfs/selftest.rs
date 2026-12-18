@@ -16,22 +16,6 @@
 //! does not hold prints `FAIL premise '<name>'`, and the rows that depend on it
 //! are reported as not carried out — never as a pass.
 //!
-//! One reading of the record is a deviation and is reported as such: vector
-//! `root_and_relative_open` row `VF1-6` requires that a relative path answers 2
-//! "while the current directory is the root and F is not a name at the root", but
-//! the same vector's step S6 requires the descriptor form of that same name to
-//! succeed from a descriptor on the root, which is only possible when the name *is*
-//! at the root. The row keeps its claim — a relative name of the path form
-//! resolves from the current directory and nowhere else — with the current
-//! directory moved to a directory that does not hold the name.
-//!
-//! The same reading strengthens row `VF1-4`. Its mistake is "an openat that
-//! ignores its descriptor and resolves from the current directory", which from a
-//! current directory equal to the descriptor answers the same thing and so could
-//! not be detected at all; the check therefore moves the current directory away
-//! before the two descriptor-form steps run. A row that cannot fail measures
-//! nothing (`reading.order`, and the vector's own `detects`).
-//!
 //! Licence: MIT OR Apache-2.0.
 
 use crate::abi::errno;
@@ -55,7 +39,6 @@ const SYS_RENAME: u32 = 128;
 const SYS_MKDIR: u32 = 136;
 const SYS_UNLINK: u32 = 10;
 const SYS_FSYNC: u32 = 95;
-const SYS_PREAD: u32 = 153;
 const SYS_STAT: u32 = 188;
 const SYS_FSTAT: u32 = 189;
 const SYS_LSTAT: u32 = 190;
@@ -65,7 +48,6 @@ const SYS_LSEEK: u32 = 199;
 const SYS_SETXATTR: u32 = 236;
 const SYS_LISTXATTR: u32 = 240;
 const SYS_OPENAT: u32 = 463;
-const SYS_CHDIR: u32 = 12;
 
 /// `MAP_PRIVATE` of the platform's flag word.
 const MAP_PRIVATE: i32 = crate::abi::constants::mmap_flags::MAP_PRIVATE;
@@ -318,97 +300,104 @@ impl Set {
     }
 }
 
-/// One enumeration pass, as `enumeration_contract/directory_entries` states it.
+/// The count used by the ordinary pass of the enumeration vector.
+const DIRENT_COUNT: usize = 4096;
+const DIRENT_SENTINEL: u8 = 0xa5;
+const _: () = assert!(DIRENT_COUNT <= PAGE_SIZE);
+
 struct Pass {
-    /// Bytes the first call answered.
     first: u64,
-    /// Records seen in the whole pass.
     records: u64,
-    /// Bytes of the last non-zero call.
-    last: u64,
-    /// Whether every record was whole.
+    calls: u32,
+    largest: usize,
     whole: bool,
-    /// The error value, when the pass ended in one.
+    eof: bool,
+    untouched: usize,
+    wrote_past_end: bool,
     error: i32,
 }
 
-/// Enumerate `fd` into `buf` until the call answers 0, collecting the names.
-///
-/// `cap` bounds the number of calls: a pass that never ends is a failure and not
-/// a hang (`reading.no_verdict`).
+impl Pass {
+    fn complete(&self) -> bool {
+        self.eof && self.error == 0 && self.whole
+    }
+
+    fn exact(&self) -> bool {
+        self.complete() && self.untouched == 0 && !self.wrote_past_end
+    }
+}
+
 unsafe fn enumerate(fd: i32, buf: u64, cell: u64) -> Pass {
+    enumerate_count(fd, buf, cell, DIRENT_COUNT)
+}
+
+/// Fill before every call and inspect the returned bytes, including padding.
+/// A bounded number of calls turns an enumeration that never ends into FAIL.
+unsafe fn enumerate_count(fd: i32, buf: u64, cell: u64, count: usize) -> Pass {
     let mut pass = Pass {
-        first: 0,
-        records: 0,
-        last: 0,
-        whole: true,
-        error: 0,
+        first: 0, records: 0, calls: 0, largest: 0, whole: true,
+        eof: false, untouched: 0, wrote_past_end: false, error: 0,
     };
-    for step in 0..64 {
+    if count == 0 || count > DIRENT_COUNT {
+        pass.whole = false;
+        return pass;
+    }
+    for step in 0..=SET_CAPACITY {
         put_u64(cell, u64::MAX);
-        let answer = call(
-            SYS_GETDIRENTRIES,
-            &[fd as u64, buf, PAGE_SIZE as u64, cell],
-        );
+        let scratch = parse_dst(count);
+        scratch.fill(DIRENT_SENTINEL);
+        // SAFETY: 'buf' is the vector's writable page; count is bounded above.
+        if unsafe { vm::write_user(buf, scratch) }.is_none() {
+            pass.whole = false;
+            return pass;
+        }
+        let answer = call(SYS_GETDIRENTRIES, &[fd as u64, buf, count as u64, cell]);
         if !answer.ok() {
             pass.error = answer.errno();
             return pass;
         }
-        if answer.value == 0 {
+        if answer.value > count as u64 || !get(buf, parse_dst(count)) {
+            pass.whole = false;
             return pass;
         }
-        if answer.value > PAGE_SIZE as u64 {
-            // More bytes than the buffer holds: a defect of its own, and the pass
-            // cannot be stepped.
-            pass.whole = false;
+        let bytes = &parse_buf()[..count];
+        let used = answer.value as usize;
+        pass.untouched += bytes[..used].iter().filter(|&&b| b == DIRENT_SENTINEL).count();
+        pass.wrote_past_end |= bytes[used..].iter().any(|&b| b != DIRENT_SENTINEL);
+        if used == 0 {
+            pass.eof = true;
             return pass;
         }
         if step == 0 {
             pass.first = answer.value;
         }
-        pass.last = answer.value;
-        // Step the records by their own length, and check that they tile the
-        // returned byte count exactly.
-        let mut off = 0u64;
-        if !get(buf, parse_dst(answer.value as usize)) {
-            pass.whole = false;
-            return pass;
-        }
-        let bytes = parse_buf();
-        while off < answer.value {
-            if off + 21 > answer.value {
+        pass.calls += 1;
+        let mut off = 0usize;
+        while off < used {
+            if used - off < 22 {
                 pass.whole = false;
                 return pass;
             }
-            let base = off as usize;
-            let reclen = u16::from_le_bytes([bytes[base + 16], bytes[base + 17]]) as u64;
-            let namlen = u16::from_le_bytes([bytes[base + 18], bytes[base + 19]]) as usize;
-            if reclen < 22 || reclen > 512 || off + reclen > answer.value || namlen + 22 > reclen as usize
+            let reclen = u16::from_le_bytes([bytes[off + 16], bytes[off + 17]]) as usize;
+            let namlen = u16::from_le_bytes([bytes[off + 18], bytes[off + 19]]) as usize;
+            if reclen < 22 || reclen % 8 != 0 || reclen > used - off || namlen + 22 > reclen
+                || bytes[off + 21 + namlen] != 0
             {
                 pass.whole = false;
                 return pass;
             }
-            let dtype = bytes[base + 20];
-            let ino = u64::from_le_bytes([
-                bytes[base],
-                bytes[base + 1],
-                bytes[base + 2],
-                bytes[base + 3],
-                bytes[base + 4],
-                bytes[base + 5],
-                bytes[base + 6],
-                bytes[base + 7],
-            ]);
-            let name = &bytes[base + 21..base + 21 + namlen];
+            let dtype = bytes[off + 20];
+            let ino = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            let name = &bytes[off + 21..off + 21 + namlen];
             if !Set::push(name, dtype, ino) {
                 pass.whole = false;
                 return pass;
             }
             pass.records += 1;
+            pass.largest = pass.largest.max(reclen);
             off += reclen;
         }
     }
-    // The pass did not end within the number of calls this check allows.
     pass.whole = false;
     pass
 }
@@ -473,23 +462,29 @@ unsafe fn root_and_relative_open(data: u64, dirbuf: u64) -> bool {
     let cell = data + D_CELL;
     let stat = data + D_STAT;
 
-    // The premise: the placed tree holds a directory and a regular file directly
-    // below the root. The list is the build's own input, never a call.
-    let has_dir = spec::ROOT_NAMES
-        .iter()
-        .any(|n| n.dtype == spec::DT_DIR && n.name.as_bytes() != spec::VFS_ROOT_NAME);
-    let has_file = spec::ROOT_NAMES.iter().any(|n| n.dtype == spec::DT_REG);
+    // Pick D/F from the build's input, not from the syscall being tested.
+    // F must be a direct child of D and absent from the root.
+    let pair = spec::PLACED.iter().find_map(|node| {
+        if node.kind != spec::KIND_FILE {
+            return None;
+        }
+        let (dir, file) = node.path.strip_prefix('/')?.split_once('/')?;
+        if file.contains('/') || spec::ROOT_NAMES.iter().any(|n| n.name == file)
+            || !spec::ROOT_NAMES.iter().any(|n| n.name == dir && n.dtype == spec::DT_DIR)
+        {
+            return None;
+        }
+        Some((dir, file))
+    });
     if !premise!(
         ok,
-        "the placed tree holds a directory entry and a regular file",
-        has_dir && has_file,
-        "{} name(s) below the root, directory {} regular file {}",
-        spec::ROOT_NAMES.len(),
-        has_dir,
-        has_file
+        "the placed tree holds a directory at the root and, inside it, a regular file that is not a name at the root",
+        pair.is_some(),
+        "D/F from the placed paths: {:?}", pair
     ) {
         return ok;
     }
+    let (dir_name, file_name) = pair.unwrap();
     if !premise!(
         ok,
         "the observation cells are writable",
@@ -529,83 +524,56 @@ unsafe fn root_and_relative_open(data: u64, dirbuf: u64) -> bool {
         spec::S_IFDIR
     );
 
-    // S3: the first enumeration call.
-    put_u64(cell, u64::MAX);
-    let first = call(
-        SYS_GETDIRENTRIES,
-        &[root.value, dirbuf, PAGE_SIZE as u64, cell],
-    );
-    row!(
-        ok,
-        "VF1-3",
-        first.ok() && first.value > 0,
-        "the root enumerates something: value {} carry {}",
-        first.value as i64,
-        first.carry
-    );
-
-    // S4: the enumeration is restarted and read to its end, so that the identity
-    // it reports for the directory is the one S5 compares against.
-    let leaf_dir = path_at(data, D_PATH_B, spec::VEC_DIR_NAME.as_bytes());
-    // The current directory is moved to a directory of its own before the two
-    // descriptor-form steps run. It is what makes them able to detect the mistake
-    // they name — a descriptor form that resolves from the current directory
-    // instead of from the descriptor — because from the root a name at the root is
-    // in both places (see the module note).
-    let chdir = call(SYS_CHDIR, &[leaf_dir, 0, 0, 0, 0, 0, 0, 0]);
+    // S3 and S4: collect the first batch and all continuation batches, with
+    // no change of directory and no rewind.
     Set::reset();
-    let _ = call(SYS_LSEEK, &[root.value, 0, spec::SEEK_SET as u64, 0, 0, 0, 0, 0]);
     let pass = enumerate(root.value as i32, dirbuf, cell);
-    let listed = Set::find(spec::VEC_DIR_NAME.as_bytes());
-    // S5: openat from the descriptor of the root, then fstat, then the two
-    // identities.
-    let dir_fd = call(SYS_OPENAT, &[root.value, leaf_dir, 0, 0, 0, 0, 0, 0]);
+    let dir_present = matches!(Set::find(dir_name.as_bytes()), Some((1, kind)) if kind == spec::DT_DIR);
+    let listed_ino = Set::ino(dir_name.as_bytes());
+    row!(ok, "VF1-3", pass.first > 0, "the root enumerates something: {} byte(s)", pass.first);
+
+    // S5: open the listed directory relative to root, compare its identity,
+    // then enumerate it to find F before attempting the descriptor-relative open.
+    let leaf_dir = path_at(data, D_PATH_B, dir_name.as_bytes());
+    let dir_fd = call(SYS_OPENAT, &[root.value, leaf_dir, 0, 0]);
     put(stat + 8, &[0xff; 8]);
-    let dir_stat = call(SYS_FSTAT, &[dir_fd.value, stat, 0, 0, 0, 0, 0, 0]);
+    let dir_stat = call(SYS_FSTAT, &[dir_fd.value, stat]);
     let ino = get_u64(stat + 8);
-    let listed_ino = Set::ino(spec::VEC_DIR_NAME.as_bytes());
     row!(
-        ok,
-        "VF1-4",
-        dir_fd.ok() && dir_stat.ok() && listed.is_some() && listed_ino == Some(ino) && ino != 0,
-        "the relative form reaches the object the enumeration named: openat {} fstat {} inode {:#x} from the enumeration {:?} ({} record(s))",
-        dir_fd.value as i64,
-        dir_stat.value as i64,
-        ino,
-        listed_ino,
-        pass.records
+        ok, "VF1-4",
+        pass.complete() && dir_fd.ok() && dir_stat.ok() && dir_present
+            && listed_ino == Some(ino) && ino != 0,
+        "openat {} fstat {} inode {:#x} from enumeration {:?}",
+        dir_fd.value as i64, dir_stat.value as i64, ino, listed_ino
+    );
+    Set::reset();
+    let children = enumerate(dir_fd.value as i32, dirbuf, cell);
+    let child = matches!(Set::find(file_name.as_bytes()), Some((1, kind)) if kind == spec::DT_REG);
+
+    // S6 and S7: F exists only in D. An absolute path goes to the root.
+    let file_rel = path_at(data, D_PATH_E, file_name.as_bytes());
+    let s6 = call(SYS_OPENAT, &[dir_fd.value, file_rel, 0, 0]);
+    let s7 = call(SYS_OPENAT, &[root.value, slash, 0, 0]);
+    row!(
+        ok, "VF1-5", children.complete() && child && s6.ok() && s7.ok(),
+        "openat(D, {}) -> {} (listed {}); absolute '/' -> {}",
+        file_name, s6.value as i64, child, s7.value as i64
     );
 
-    // S6 and S7: the descriptor form works for a relative name, and an absolute
-    // path through it is not an error.
-    let file_rel = path_at(data, D_PATH_E, spec::VEC_FILE_NAME.as_bytes());
-    let s6 = call(SYS_OPENAT, &[root.value, file_rel, 0, 0, 0, 0, 0, 0]);
-    let s7 = call(SYS_OPENAT, &[root.value, slash, 0, 0, 0, 0, 0, 0]);
+    // S8: nothing changed the current directory. Relative D succeeds, while
+    // relative F cannot see into the directory the descriptor visited.
+    let d = call(SYS_OPEN, &[leaf_dir, 0, 0]);
+    let f = call(SYS_OPEN, &[file_rel, 0, 0]);
     row!(
-        ok,
-        "VF1-5",
-        s6.ok() && s7.ok(),
-        "the descriptor form takes a relative name ({}) and an absolute one ({})",
-        s6.value as i64,
-        s7.value as i64
+        ok, "VF1-6", d.ok() && f.failed_with(errno::ENOENT),
+        "open({}) -> {}; open({}) -> {} carry {}",
+        dir_name, d.value as i64, file_name, f.value as i64, f.carry
     );
 
-    // S8: the path form from the current directory, which is the directory S4
-    // moved to and does not hold the name.
-    let s8 = call(SYS_OPEN, &[file_rel, 0, 0, 0, 0, 0, 0, 0]);
-    let home = call(SYS_CHDIR, &[slash, 0, 0, 0, 0, 0, 0, 0]);
-    row!(
-        ok,
-        "VF1-6",
-        chdir.ok() && home.ok() && s8.failed_with(errno::ENOENT),
-        "the path form resolves from the current directory only: open(\"{}\") -> {} carry {}",
-        spec::VEC_FILE_NAME,
-        s8.value as i64,
-        s8.carry
-    );
-
-    for fd in [root.value, dir_fd.value, s6.value, s7.value] {
-        let _ = call(SYS_CLOSE, &[fd, 0, 0, 0, 0, 0, 0, 0]);
+    for fd in [root, dir_fd, s6, s7, d, f] {
+        if fd.ok() {
+            let _ = call(SYS_CLOSE, &[fd.value]);
+        }
     }
     ok
 }
@@ -689,17 +657,6 @@ unsafe fn enumeration_sets(data: u64, dirbuf: u64) -> bool {
         spec::ROOT_NAMES.len()
     );
 
-    // VF2-3: the end is 0 with no error, and every record was whole.
-    row!(
-        ok,
-        "VF2-3",
-        pass.error == 0 && pass.whole && pass.last > 0 && pass.last % 8 == 0,
-        "the pass ends at 0 (error {}), {} record(s), last call {} byte(s)",
-        pass.error,
-        pass.records,
-        pass.last
-    );
-
     // VF2-4: a seek to 0 restarts the pass.
     let rewind = call(SYS_LSEEK, &[root.value, 0, spec::SEEK_SET as u64, 0, 0, 0, 0, 0]);
     Set::reset();
@@ -707,7 +664,7 @@ unsafe fn enumeration_sets(data: u64, dirbuf: u64) -> bool {
     row!(
         ok,
         "VF2-4",
-        rewind.ok() && rewind.value == 0 && second.records == pass.records && second.error == 0,
+        rewind.ok() && rewind.value == 0 && second.complete() && Set::equals(&expected[..count]),
         "lseek(0) -> {} and the second pass holds {} record(s) (first {})",
         rewind.value as i64,
         second.records,
@@ -722,7 +679,7 @@ unsafe fn enumeration_sets(data: u64, dirbuf: u64) -> bool {
     row!(
         ok,
         "VF2-5",
-        vfs_fd.ok() && reserved_pass.error == 0 && reserved_pass.records > 0,
+        vfs_fd.ok() && reserved_pass.complete() && reserved_pass.records > 0,
         "the reserved name opens ({}) and enumerates {} record(s)",
         vfs_fd.value as i64,
         reserved_pass.records
@@ -739,10 +696,23 @@ unsafe fn enumeration_sets(data: u64, dirbuf: u64) -> bool {
     row!(
         ok,
         "VF2-6",
-        caps_fd.ok() && caps_pass.error == 0 && only_two,
+        caps_fd.ok() && caps_pass.complete() && only_two,
         "the capability directory opens ({}) and holds {} name(s)",
         caps_fd.value as i64,
         Set::len()
+    );
+
+    // S7: force continuation with the largest observed record as the count.
+    let rewind_small = call(SYS_LSEEK, &[root.value, 0, spec::SEEK_SET as u64]);
+    Set::reset();
+    let small = enumerate_count(root.value as i32, dirbuf, cell, pass.largest);
+    row!(
+        ok, "VF2-3",
+        pass.exact() && pass.records > 0 && rewind_small.ok()
+            && small.exact() && small.calls > 1 && Set::equals(&expected[..count]),
+        "full: EOF {} error {} untouched {} overrun {}; count {}: {} batch(es), EOF {} error {} untouched {} overrun {}",
+        pass.eof, pass.error, pass.untouched, pass.wrote_past_end, pass.largest,
+        small.calls, small.eof, small.error, small.untouched, small.wrote_past_end
     );
 
     let _ = call(SYS_CLOSE, &[root.value, 0, 0, 0, 0, 0, 0, 0]);
@@ -1377,12 +1347,14 @@ unsafe fn mapped_file(data: u64) -> bool {
     let mut ok = true;
     let readbuf = data + D_READ;
     let cell = data + D_CELL;
+    let compare = cell + 8;
     let big = path_at(data, D_PATH_A, spec::BIG_FILE.as_bytes());
 
     if !premise!(
         ok,
-        "a placed file of one page or more exists",
-        spec::BIG_LEN >= spec::MMAP_OFFSET_ALIGN,
+        "a placed file of one page or more exists whose last page is not full",
+        spec::BIG_LEN >= spec::MMAP_OFFSET_ALIGN && spec::BIG_LEN % spec::MMAP_OFFSET_ALIGN != 0
+            && spec::BIG_LAST != 0,
         "{} holds {} byte(s), the granularity is {}",
         spec::BIG_FILE,
         spec::BIG_LEN,
@@ -1395,7 +1367,8 @@ unsafe fn mapped_file(data: u64) -> bool {
         "the address cells are writable",
         {
             put_u64(cell, 0x1234_5678_9abc_def0);
-            get_u64(cell) == 0x1234_5678_9abc_def0
+            put_u64(compare, 0xfedc_ba98_7654_3210);
+            get_u64(cell) == 0x1234_5678_9abc_def0 && get_u64(compare) == 0xfedc_ba98_7654_3210
         },
         "a sentinel written to the cell and read back"
     ) {
@@ -1404,7 +1377,7 @@ unsafe fn mapped_file(data: u64) -> bool {
 
     // S1: the file's own bytes, read.
     let fd = call(SYS_OPEN, &[big, 0, 0, 0, 0, 0, 0, 0]);
-    let read = call(SYS_PREAD, &[fd.value, readbuf, 64, 0, 0, 0, 0, 0]);
+    let read = call(SYS_READ, &[fd.value, readbuf, 64]);
     let mut expected = [0u8; 64];
     let read_ok = read.ok() && read.value == 64 && get(readbuf, &mut expected);
     // The harness knows the content from its own input as well, so the comparison
@@ -1439,20 +1412,12 @@ unsafe fn mapped_file(data: u64) -> bool {
     // S3: the mapped bytes are the file's bytes.
     let mut mapped = [0u8; 64];
     let got = map.ok() && get(map.value, &mut mapped);
-    row!(
-        ok,
-        "VF8-2",
-        read_ok && got && mapped == expected && matches_input,
-        "the mapped bytes equal the read bytes and the build's own input: {} / {} / {}",
-        read_ok,
-        got,
-        matches_input
-    );
+    let head_agrees = read_ok && got && mapped == expected && matches_input;
 
     // S4: the mapping outlives the descriptor.
     let closed = call(SYS_CLOSE, &[fd.value, 0, 0, 0, 0, 0, 0, 0]);
     let mut after = [0u8; 64];
-    let survives = closed.ok() && get(map.value, &mut after) && after == expected;
+    let survives = closed.ok() && map.ok() && get(map.value, &mut after) && after == expected;
     row!(
         ok,
         "VF8-3",
@@ -1488,7 +1453,6 @@ unsafe fn mapped_file(data: u64) -> bool {
 
     // S6: an unaligned offset is refused, not rounded.
     let fd3 = call(SYS_OPEN, &[big, 0, 0, 0, 0, 0, 0, 0]);
-    put_u64(cell, 0xdead_beef_dead_beef);
     let unaligned = call(
         SYS_MMAP,
         &[
@@ -1505,15 +1469,43 @@ unsafe fn mapped_file(data: u64) -> bool {
     row!(
         ok,
         "VF8-5",
-        unaligned.failed_with(errno::EINVAL) && get_u64(cell) == 0xdead_beef_dead_beef,
+        fd3.ok() && unaligned.failed_with(errno::EINVAL),
         "an offset of 1 answers {} and nothing was rounded: {} carry {}",
         errno::EINVAL,
         unaligned.value as i64,
         unaligned.carry
     );
 
-    for fd in [fd2.value, fd3.value] {
-        let _ = call(SYS_CLOSE, &[fd, 0, 0, 0, 0, 0, 0, 0]);
+    // S7: the extent is the end of the *file* granule, independent of the
+    // hardware page containing its final byte. Both reads must translate.
+    let mask = spec::MMAP_OFFSET_ALIGN - 1;
+    let extent = (spec::BIG_LEN + mask) & !mask;
+    let fd4 = call(SYS_OPEN, &[big, 0, 0]);
+    let tail_map = call(SYS_MMAP, &[0, extent, PROT_READ as u64, MAP_PRIVATE as u64, fd4.value, 0]);
+    let mut last = [0u8; 1];
+    let mut tail = [0xffu8; 1];
+    let file_end = tail_map.ok() && get(tail_map.value + spec::BIG_LEN - 1, &mut last);
+    let tail_end = tail_map.ok() && get(tail_map.value + extent - 1, &mut tail);
+    row!(
+        ok, "VF8-2",
+        head_agrees && fd4.ok() && file_end && tail_end && last[0] == spec::BIG_LAST && tail[0] == 0,
+        "head matches {}; file end read {} byte {:#04x} (expected {:#04x}); tail read {} byte {:#04x}",
+        head_agrees, file_end, last[0], spec::BIG_LAST, tail_end, tail[0]
+    );
+
+    for fd in [fd2, fd3, fd4] {
+        if fd.ok() {
+            let _ = call(SYS_CLOSE, &[fd.value]);
+        }
+    }
+    // SAFETY: each cleanup is for a mapping owned by this vector, if accepted.
+    for (answer, len) in [
+        (map, spec::MMAP_OFFSET_ALIGN), (shared, spec::MMAP_OFFSET_ALIGN),
+        (unaligned, spec::MMAP_OFFSET_ALIGN), (tail_map, extent),
+    ] {
+        if answer.ok() {
+            let _ = unsafe { vm::unmap(answer.value, len) };
+        }
     }
     ok
 }

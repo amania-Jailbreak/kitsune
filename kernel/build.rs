@@ -14064,6 +14064,7 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
     ));
     out.push_str(&format!("pub const BIG_FILE: &str = \"{big_file}\";\n"));
     out.push_str(&format!("pub const BIG_LEN: u64 = {};\n", pattern.len()));
+    out.push_str(&format!("pub const BIG_LAST: u8 = {};\n", pattern.last().unwrap()));
     out.push_str("/// The first 64 bytes of that file, so a check compares a mapping with its own input.\npub const BIG_HEAD: [u8; 64] = [\n    ");
     out.push_str(
         &big_head
