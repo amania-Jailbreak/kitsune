@@ -6,7 +6,8 @@ use crate::exec::space;
 use crate::mm::{uaccess::{self, Access}, vm};
 
 const CAPACITY: usize = 4096;
-const SLOTS: usize = 4;
+const BASE_SLOTS: usize = 4;
+const SLOTS: usize = if crate::exec::payload::ORDINARY_SUPERVISOR { 8 } else { BASE_SLOTS };
 
 #[derive(Clone, Copy)]
 pub(super) struct End {
@@ -33,7 +34,8 @@ pub(super) fn allocate() -> Option<usize> {
     // Preserve the per-creator slot limit. An inherited endpoint may keep
     // its creator's slot occupied after the creator has closed its own fd.
     let start = space::current() * SLOTS;
-    let at = (start..start + SLOTS).find(|&i| !table()[i].reader && !table()[i].writer)?;
+    let limit = if crate::syscall::child::ordinary_profile() { SLOTS } else { BASE_SLOTS };
+    let at = (start..start + limit).find(|&i| !table()[i].reader && !table()[i].writer)?;
     let p = &mut table()[at];
     p.reader = true;
     p.writer = true;

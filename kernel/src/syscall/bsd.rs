@@ -290,8 +290,8 @@ fn h_kill(args: &[u64; 8]) -> SyscallResult {
     if pid <= 0 && super::child::ordinary_group().is_some() {
         return super::child::kill_ordinary_group(pid, sig);
     }
-    if super::child::ordinary_signal_slot().is_some() && pid == proc::current_pid() {
-        return super::signals::raise(pid, sig);
+    if pid > 0 && super::child::ordinary_group().is_some() {
+        return super::child::kill_ordinary_peer(pid, sig);
     }
     if proc::is_system_initialization() || super::child::running_pid().is_some() || super::child::has_child(pid) {
         return super::child::kill(pid, sig);

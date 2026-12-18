@@ -148,6 +148,15 @@ pub(super) fn park_for_signal() -> bool {
 
 pub(crate) fn supervising() -> bool { state().owner.is_some() }
 
+pub(crate) fn ordinary_profile() -> bool {
+    crate::exec::payload::ORDINARY_SUPERVISOR && state().owner.is_some_and(|owner| owner.ordinary)
+}
+
+pub(crate) fn child_capacity() -> usize {
+    let last = if ordinary_profile() { space::LAST_CHILD } else { space::BASE_LAST_CHILD };
+    last - space::FIRST_CHILD + 1
+}
+
 pub(super) fn owner_pid() -> Option<i32> { state().owner.map(|o| o.pid) }
 
 pub(super) fn has_child(pid: i32) -> bool {
@@ -201,6 +210,80 @@ pub(super) fn ordinary_signal_slot() -> Option<usize> {
 }
 
 fn live_job(j: &Job) -> bool { !matches!(j.phase, Phase::Empty | Phase::Exited(_)) }
+
+pub(super) const PROCESS_SNAPSHOT_BYTES: usize = (CHILDREN + 1) * 16;
+
+/// Snapshot one ordinary supervisor domain, including exited but unreaped
+/// children. Do not fabricate the synthetic parent identity as a process row.
+pub(super) fn process_snapshot(out: &mut [u8; PROCESS_SNAPSHOT_BYTES]) -> Option<usize> {
+    let st = state();
+    let owner = st.owner.filter(|o| o.ordinary)?;
+    let mut used = 0;
+    let mut row = |pid: i32, ppid: i32, pgid: i32, status: u32| {
+        out[used..used+4].copy_from_slice(&pid.to_le_bytes());
+        out[used+4..used+8].copy_from_slice(&ppid.to_le_bytes());
+        out[used+8..used+12].copy_from_slice(&pgid.to_le_bytes());
+        out[used+12..used+16].copy_from_slice(&status.to_le_bytes());
+        used += 16;
+    };
+    row(owner.pid, proc::ORDINARY_PARENT_PID, owner.pid, if st.parent.is_some() { 2 } else { 1 });
+    for job in &st.jobs {
+        let code = match job.phase {
+            Phase::Empty => continue,
+            Phase::Runnable(_) | Phase::Running => 1,
+            Phase::Sleeping(_, _) | Phase::Pipe(_, _) | Phase::Waiting(_, _) => 2,
+            Phase::Exited(_) => 3,
+        };
+        row(job.pid, job.parent_pid, job.pgid, code);
+    }
+    Some(used)
+}
+
+/// Positive-PID signals inside the caller's ordinary supervision domain.
+pub(super) fn kill_ordinary_peer(pid: i32, signal: i32) -> SyscallResult {
+    if !(0..=31).contains(&signal) { return SyscallResult::err(errno::EINVAL); }
+    let caller = proc::current_pid();
+    if pid == caller { return super::signals::raise(pid, signal); }
+    let st = state();
+    if st.owner.is_some_and(|o| o.pid == pid) {
+        return if signal == 0 && super::credentials::may_signal(0) {
+            SyscallResult::ok(0)
+        } else { SyscallResult::err(errno::EPERM) };
+    }
+    let caller_parent = proc::parent_pid();
+    let Some(at) = st.jobs.iter().position(|j| j.pid == pid && !matches!(j.phase,Phase::Empty)
+        && (j.parent_pid == caller || j.parent_pid == caller_parent)) else {
+        return SyscallResult::err(errno::ESRCH);
+    };
+    if !super::credentials::may_signal(slot(at)) { return SyscallResult::err(errno::EPERM); }
+    if signal == 0 || matches!(state().jobs[at].phase, Phase::Exited(_)) {
+        return SyscallResult::ok(0);
+    }
+    if !matches!(signal, 9 | 15) { return SyscallResult::err(errno::ENOTSUP); }
+    let (ready, default) = if signal == 9 { (true, true) }
+        else { super::signals::signal_ordinary_peer(at, signal as u32) };
+    if !ready { return SyscallResult::ok(0); } // accepted pending or ignored
+    if default {
+        unsafe { assert!(space::retire_child(slot(at)), "signalled ordinary peer lost its root") };
+        publish_exit(at, status_word::signalled(signal));
+    } else {
+        let phase = state().jobs[at].phase;
+        state().jobs[at].phase = match phase {
+            Phase::Sleeping(mut ctx, _) => {
+                ctx.frame.set_x0(14); // KERN_ABORTED
+                Phase::Runnable(ctx)
+            }
+            Phase::Pipe(mut ctx, _) | Phase::Waiting(mut ctx, _) => {
+                let result = SyscallResult::err(errno::EINTR);
+                log_wait(&ctx.frame, result);
+                apply_result(&mut ctx.frame, result);
+                Phase::Runnable(ctx)
+            }
+            _ => phase,
+        };
+    }
+    SyscallResult::ok(0)
+}
 
 pub(super) fn ordinary_group() -> Option<i32> {
     let st = state();
@@ -390,6 +473,7 @@ pub(super) fn park_pipe(pipe: crate::vfs::ParkedPipe, fd: i32, addr: u64, len: u
 }
 
 fn vacant() -> Result<(usize, i32), i32> {
+    let limit = child_capacity();
     let st = state();
     let owner = st.owner.ok_or(errno::ENOTSUP)?;
     // Preserve the owner kind for domains that carry ordinary signal state.
@@ -397,7 +481,7 @@ fn vacant() -> Result<(usize, i32), i32> {
     if st.next_pid == i32::MAX {
         return Err(errno::EAGAIN);
     }
-    st.jobs.iter().position(|j| matches!(j.phase, Phase::Empty))
+    st.jobs[..limit].iter().position(|j| matches!(j.phase, Phase::Empty))
         .map(|at| (at, st.next_pid)).ok_or(errno::EAGAIN)
 }
 
@@ -896,7 +980,15 @@ unsafe fn schedule(frame: &mut ArmSavedState64, simd: &mut SimdState) {
             st.cursor = (at + 1) % CHILDREN;
             return;
         }
-        if !earliest.is_some_and(crate::drivers::virt_irq::wait_until) {
+        let ordinary = ordinary_session().is_some();
+        let waited = earliest.is_some_and(|deadline| {
+            if ordinary { crate::drivers::virt_irq::wait_until_or_uart(deadline) }
+            else { crate::drivers::virt_irq::wait_until(deadline) }
+        });
+        if waited && ordinary {
+            crate::drivers::uart::defer_rx(super::tty::deferred_interrupt_byte);
+        }
+        if !waited {
             if matches!(parent.continuation, Continuation::Signal) { super::signals::cancel_suspend(); }
             let result = match parent.continuation {
                 Continuation::Clock(_) => SyscallResult::ok(crate::ipc::KERN_FAILURE as u64),
@@ -977,13 +1069,16 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
 /// Until IDs, descriptor inheritance and Mach namespaces are fully modeled,
 /// no child operation may reach a global task object of another process.
 pub(super) fn allows_bsd(number: u32) -> bool {
-    if number == 500 || crate::drivers::virtio_net::udp::allows(number)
+    if cfg!(feature="experimental-tmpfs") && matches!(number,10|15|60|124|128|138|139|153|200|201|338..=340|398|399|414|463|469|470) {
+        return true;
+    }
+    if matches!(number, 116 | 500) || crate::drivers::virtio_net::udp::allows(number)
         || crate::drivers::virtio_net::tcp::allows(number)
         || number == 274 && crate::drivers::virtio_net::admin::enabled()
     {
         return true;
     }
-    if ordinary_signal_slot().is_some() && matches!(number, 2 | 46 | 48 | 52 | 81 | 82 | 117 | 184) {
+    if ordinary_signal_slot().is_some() && matches!(number, 2 | 46 | 48 | 52 | 81 | 82 | 117 | 184 | 274) {
         return true;
     }
     matches!(number, 1 | 3..=7 | 12 | 13 | 20 | 23..=25 | 33 | 37 | 39 | 41 | 42 | 43 | 47 | 54 | 58 | 59 | 73 | 74 | 90 | 92 | 116 | 181..=183 | 188..=190 | super::limits::GETRLIMIT | 196 | 197 | 199 | 202 | 400 | 466)

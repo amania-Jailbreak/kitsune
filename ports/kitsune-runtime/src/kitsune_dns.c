@@ -111,8 +111,15 @@ static int read_answer(const B*p,unsigned n,unsigned id,const B*query,unsigned q
     if(rcode==3)return 3;
     return found?0:4;
 }
-static void address_line(const B a[4]) {
-    char text[16];unsigned at=0;
+static void address_line(const B a[4], const char *name) {
+    char text[288];unsigned at=0;
+#ifdef KITSUNE_HOST_COMMAND
+    while(*name)text[at++]=*name++;
+    const char *what=" has address ";
+    while(*what)text[at++]=*what++;
+#else
+    (void)name;
+#endif
     for(unsigned i=0;i<4;i++){
         unsigned n=a[i];
         if(n>=100)text[at++]='0'+n/100;
@@ -125,8 +132,15 @@ static void address_line(const B a[4]) {
 __attribute__((noreturn)) void probe(U argc,const char **argv) {
     B remote[16]={0}, local[16]={16,2}, packet[UDP_MAX]={0}, buf[1472],
         random[4], peer[16], answer[4];
-    if(argc!=3||!resolver(argv[1],remote)){print("usage: kitsune-dns SERVER_IPV4 NAME\n");done(64);}
-    unsigned qn=qname(argv[2],packet+12);
+#ifdef KITSUNE_HOST_COMMAND
+    const char *usage="usage: host NAME RESOLVER_IPV4\n";
+    const unsigned server_index=2, name_index=1;
+#else
+    const char *usage="usage: kitsune-dns SERVER_IPV4 NAME\n";
+    const unsigned server_index=1, name_index=2;
+#endif
+    if(argc!=3||!resolver(argv[server_index],remote)){print(usage);done(64);}
+    unsigned qn=qname(argv[name_index],packet+12);
     if(!qn)done(64);
     if(!ok(sys(500,PTR(random),4,0,0,0,0),0)){print("kitsune-dns: real entropy unavailable\n");done(7);}
     unsigned id=u16(random);
@@ -156,7 +170,7 @@ __attribute__((noreturn)) void probe(U argc,const char **argv) {
         }
     }
     sys(6,sock.n,0,0,0,0,0);
-    if(status==0){address_line(answer);done(0);}
+    if(status==0){address_line(answer,argv[name_index]);done(0);}
     if(status==3){print("kitsune-dns: NXDOMAIN\n");done(3);}
     if(status==4){print("kitsune-dns: no matching A answer\n");done(4);}
     if(status==6){print("kitsune-dns: truncated answer; TCP unavailable\n");done(6);}

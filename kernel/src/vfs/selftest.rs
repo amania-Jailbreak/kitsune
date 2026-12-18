@@ -629,7 +629,9 @@ unsafe fn enumeration_sets(data: u64, dirbuf: u64) -> bool {
     // VF2-2: the set equals the build's list, plus `.`, `..` and the reserved
     // name, with no name twice.
     let mut expected: [(&[u8], u8); 64] = [(&[], 0); 64];
-    if spec::ROOT_NAMES.len() + 3 > expected.len() {
+    let added_tmp=usize::from(cfg!(feature="experimental-tmpfs")
+        && !spec::ROOT_NAMES.iter().any(|n| n.name=="tmp"));
+    if spec::ROOT_NAMES.len() + 3 + added_tmp > expected.len() {
         crate::println!(
             "[vfs]   FAIL the root holds {} names, more than this check's table of {}",
             spec::ROOT_NAMES.len() + 3,
@@ -645,9 +647,13 @@ unsafe fn enumeration_sets(data: u64, dirbuf: u64) -> bool {
     expected[count] = (spec::VFS_ROOT_NAME, spec::DT_DIR);
     count += 1;
     for name in spec::ROOT_NAMES {
-        expected[count] = (name.name.as_bytes(), name.dtype);
+        let dtype=if cfg!(feature="experimental-tmpfs") && name.name=="tmp" {
+            spec::DT_DIR
+        } else {name.dtype};
+        expected[count] = (name.name.as_bytes(), dtype);
         count += 1;
     }
+    if added_tmp!=0 {expected[count]=(b"tmp",spec::DT_DIR);count+=1;}
     let pass = &first;
     row!(
         ok,
@@ -1262,9 +1268,14 @@ unsafe fn read_only_and_policy(data: u64, dirbuf: u64) -> bool {
     let root = call(SYS_OPEN, &[slash, 0, 0, 0, 0, 0, 0, 0]);
     Set::reset();
     let pass = enumerate(root.value as i32, dirbuf, cell);
-    let mut unchanged = pass.error == 0 && Set::len() == spec::ROOT_NAMES.len() + 3;
+    let added_tmp=usize::from(cfg!(feature="experimental-tmpfs")
+        && !spec::ROOT_NAMES.iter().any(|n| n.name=="tmp"));
+    let mut unchanged = pass.error == 0 && Set::len() == spec::ROOT_NAMES.len() + 3 + added_tmp;
     for name in spec::ROOT_NAMES {
         unchanged &= matches!(Set::find(name.name.as_bytes()), Some((1, _)));
+    }
+    if cfg!(feature="experimental-tmpfs") {
+        unchanged &= Set::find(b"tmp")==Some((1,spec::DT_DIR));
     }
     unchanged &= Set::find(b"/fresh").is_none() && Set::find(b"fresh").is_none();
     row!(

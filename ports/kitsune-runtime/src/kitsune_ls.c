@@ -21,6 +21,7 @@ static int write_text(unsigned fd,const char*s) {
     u64 n=length(s);
     while(n) {
         struct reply r=call(SYS_WRITE,fd,(u64)s,n,0);
+        if(r.error&&r.value==4)continue;
         if(r.error || !r.value || r.value>n)return 0;
         n-=r.value;s+=r.value;
     }
@@ -42,13 +43,49 @@ static const char *reason(u64 e) {
     if(e==20)return "Not a directory";
     return "filesystem error";
 }
-static int listing(const char *path,int show_all,int title) {
+static u64 le_word(const byte *p,unsigned n) {
+    u64 v=0;for(unsigned i=0;i<n;++i)v|=(u64)p[i]<<(8*i);return v;
+}
+static int decimal(u64 n) {
+    char b[21];unsigned i=20;b[20]=0;
+    do {b[--i]=(char)('0'+n%10);n/=10;}while(n);
+    return write_text(1,b+i);
+}
+/* Print actual metadata only. The initial read-only roots do not yet report
+ * meaningful timestamps; omit them instead of inventing a date. */
+static int detail(const byte *st) {
+    const unsigned mode=le16(st+4);
+    char fmt[12]="---------- ";
+    switch(mode&0170000) {
+    case 0040000:fmt[0]='d';break;
+    case 0120000:fmt[0]='l';break;
+    case 0020000:fmt[0]='c';break;
+    case 0060000:fmt[0]='b';break;
+    case 0010000:fmt[0]='p';break;
+    case 0140000:fmt[0]='s';break;
+    case 0100000:break;
+    default:fmt[0]='?';break;
+    }
+    const char access[]="rwx";
+    for(unsigned i=0;i<9;++i)if(mode&(1u<<(8-i)))fmt[1+i]=access[i%3];
+    if(mode&04000)fmt[3]=fmt[3]=='x'?'s':'S';
+    if(mode&02000)fmt[6]=fmt[6]=='x'?'s':'S';
+    if(mode&01000)fmt[9]=fmt[9]=='x'?'t':'T';
+    return write_text(1,fmt)&&decimal(le16(st+6))&&write_text(1," ")
+        &&decimal(le_word(st+16,4))&&write_text(1," ")
+        &&decimal(le_word(st+20,4))&&write_text(1," ")
+        &&decimal(le_word(st+96,8))&&write_text(1," ");
+}
+static int name_result(const char *label,const byte *st,int long_listing) {
+    return (!long_listing||detail(st))&&write_text(1,label)&&write_text(1,"\n");
+}
+static int listing(const char *path,int show_all,int title,int long_listing,int dir_as_file) {
     /* The negotiated stat mode is the u16 at byte 4. */
     byte data[1024];
     struct reply status=call(SYS_LSTAT,(u64)path,(u64)data,0,0);
     if(status.error)return problem(path,reason(status.value));
-    if((le16(data+4)&0170000)!=0040000)
-        return (write_text(1,path)&&write_text(1,"\n"))?0:problem(path,"write failed");
+    if(dir_as_file||(le16(data+4)&0170000)!=0040000)
+        return name_result(path,data,long_listing)?0:problem(path,"write failed");
     status=call(SYS_OPEN,(u64)path,0,0,0);
     if(status.error)return problem(path,reason(status.value));
     u64 fd=status.value,offset=0;
@@ -71,7 +108,8 @@ static int listing(const char *path,int show_all,int title) {
                 failure="invalid directory name";break;
             }
             if(failure)break;
-            if(show_all||p[21]!='.') {
+            const int dots=(n==1&&p[21]=='.')||(n==2&&p[21]=='.'&&p[22]=='.');
+            if(show_all==2||(show_all==1&&!dots)||p[21]!='.') {
                 if(total==MAX_NAMES){failure="directory exceeds this ls entry limit";break;}
                 for(unsigned j=0;j<n;++j)names[total][j]=(char)p[21+j];
                 names[total][n]=0;
@@ -89,25 +127,45 @@ static int listing(const char *path,int show_all,int title) {
     if(failure)return problem(path,failure);
     if(status.error)return problem(path,"close failed");
     if(title&&!(write_text(1,path)&&write_text(1,":\n")))return problem(path,"write failed");
-    for(unsigned i=0;i<total;++i)
-        if(!(write_text(1,names[order[i]])&&write_text(1,"\n")))return problem(path,"write failed");
-    return 0;
+    int result=0;
+    for(unsigned i=0;i<total;++i) {
+        const char *item=names[order[i]];
+        if(long_listing) {
+            char child[1024];
+            u64 plen=length(path),nlen=length(item);
+            const int slash=plen&&path[plen-1]!='/';
+            if(plen>=sizeof(child)||nlen>=sizeof(child)-plen-(u64)slash) {
+                result|=problem(path,"child path too long");continue;
+            }
+            for(u64 j=0;j<plen;++j)child[j]=path[j];
+            if(slash)child[plen++]='/';
+            for(u64 j=0;j<=nlen;++j)child[plen+j]=item[j];
+            const struct reply s=call(SYS_LSTAT,(u64)child,(u64)data,0,0);
+            if(s.error){result|=problem(child,reason(s.value));continue;}
+        }
+        if(!name_result(item,data,long_listing))return problem(path,"write failed");
+    }
+    return result;
 }
 __attribute__((noreturn)) void kitsune_ls(u64 argc,const char **argv) {
     u64 next=1;
-    int show_all=0, result=0;
+    int show_all=0, long_listing=0, dir_as_file=0, result=0;
     while(next<argc&&argv[next][0]=='-'&&argv[next][1]) {
         const char *opt=argv[next++];
         if(compare(opt,"--")==0)break;
         for(unsigned i=1;opt[i];++i) {
-            if(opt[i]=='a')show_all=1;
-            else {result=problem(opt,"unsupported option (use -a or --)");goto done;}
+            if(opt[i]=='a')show_all=2;
+            else if(opt[i]=='A'){if(show_all!=2)show_all=1;}
+            else if(opt[i]=='l'||opt[i]=='n')long_listing=1;
+            else if(opt[i]=='1')long_listing=0;
+            else if(opt[i]=='d')dir_as_file=1;
+            else {result=problem(opt,"unsupported option (use -aAldn1 or --)");goto done;}
         }
     }
-    if(next==argc)result=listing(".",show_all,0);
+    if(next==argc)result=listing(".",show_all,0,long_listing,dir_as_file);
     else {
         int title=argc-next>1;
-        for(;next<argc;++next)result|=listing(argv[next],show_all,title);
+        for(;next<argc;++next)result|=listing(argv[next],show_all,title,long_listing,dir_as_file);
     }
 done:
     (void)call(SYS_EXIT,(unsigned)result,0,0,0);

@@ -1,0 +1,10 @@
+# Native process tools in the ordinary supervisor
+
+Build with ports/kitsune-runtime/build-kitsune-process-tools.sh NEW_OUTPUT STAGED_ROOTFS. This stages original dynamically linked /usr/bin/ps and /usr/bin/kill and refuses to replace existing binaries.
+
+- ps without options lists the caller's ordinary supervision domain, including the supervisor, live children and unreaped children. The private, read-only kern.kitsune.processes.v1 named sysctl is not Darwin kinfo_proc. One little-endian 16-byte row consists of PID, PPID, PGID and state (u32 each). State 1 is running/runnable (R), 2 timer/pipe/supervisor wait (S), and 3 exited unreaped (Z). PPID 100 is the existing bootstrap parent identity; no row is emitted for it. There are no executable names, options, threads or system-wide process listing.
+- kill accepts positive decimal PIDs, signal names TERM and KILL, and numeric signals. It invokes the existing Darwin kill libc entry. Ordinary same-owner peers permit zero, TERM and KILL. TERM honors dispositions and masks; mutating the supervisory ancestor is denied. Unrelated/reaped PIDs return ESRCH and unsupported operations fail explicitly. Exit 0 indicates requests accepted, 1 a syscall failure, 2 a usage error. This is not a general credential or shell job-selector implementation.
+
+The original kernel/tests/process_cli_probe.c runs these exact executables. Compile it as freestanding AArch64 Mach-O with _probe entry, link with the standalone fixture flags and remove the unused dylinker load command using kernel/tests/make_rootfs_probe.py. Stage as /usr/bin/process-probe and build with KITSUNE_ORDINARY_SUPERVISOR=1 and KITSUNE_PAYLOAD_MAIN=/usr/bin/process-probe.
+
+The fixture observes an actual sleeping child in ps, sends existence check and TERM, sees that PID as a zombie before exact reap, and tests the ancestor, absent and invalid input errors. Actual upstream zsh can invoke ps directly; its background launch path currently reaches unresolved _nice before exec. Priority semantics remain a separate scheduling feature, not a no-op.

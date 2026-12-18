@@ -54,6 +54,7 @@ pub fn current_pid() -> i32 {
     }
 }
 
+pub(super) const ORDINARY_PARENT_PID: i32 = 100;
 pub fn parent_pid() -> i32 {
     if let Some(pid) = super::child::running_parent_pid() {
         return pid;
@@ -61,7 +62,7 @@ pub fn parent_pid() -> i32 {
     if is_system_initialization() {
         process_identity::KERNEL_OR_SELECTOR_PID
     } else {
-        100
+        ORDINARY_PARENT_PID
     }
 }
 

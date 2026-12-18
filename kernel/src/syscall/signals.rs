@@ -296,16 +296,20 @@ pub(super) fn terminal_interrupt_owner() {
     if rt.enabled { rt.state.queue(2); }
 }
 pub(super) fn terminal_interrupt_child(at: usize) -> (bool, bool) {
+    signal_ordinary_peer(at, 2)
+}
+pub(super) fn signal_ordinary_peer(at: usize, signal: u32) -> (bool, bool) {
     let rt = child_runtime(at);
-    const BIT: u32 = 1 << 1;
-    let disposition = rt.state.disposition(2);
+    let Some(bit) = Signals::bit(signal) else { return (false, false); };
+    let disposition = rt.state.disposition(signal);
     if !rt.enabled || disposition == Some(Disposition::Ignore) { return (false, false); }
-    let ready = rt.state.mask() & BIT == 0 && rt.saved.is_none();
-    rt.state.queue(2);
+    let ready = rt.state.mask() & bit == 0 && rt.saved.is_none();
+    rt.state.queue(signal);
     (ready, ready && disposition == Some(Disposition::Default))
 }
-pub(super) fn terminal_ttou_blocked() -> bool {
-    runtime().state.mask() & (1 << 21) != 0
+pub(super) fn terminal_ttou_suppressed() -> bool {
+    let rt = runtime();
+    rt.state.mask() & (1 << 21) != 0 || rt.state.disposition(22) == Some(Disposition::Ignore)
 }
 pub(super) fn alarm_expired() -> bool {
     queue_interrupting(14)
@@ -320,7 +324,6 @@ fn action(a:&[u64;8])->SyscallResult {
     result((||{
         allowed()?;
         let s=a[0] as u32;
-        if no_job_control(s) { return Err(errno::EOPNOTSUPP) }
         let rt=runtime();
         let old=rt.state.disposition(s).ok_or(errno::EINVAL)?;
         let update=if a[1]==0 { None } else {
@@ -330,6 +333,9 @@ fn action(a:&[u64;8])->SyscallResult {
             if f & !RESET != 0 { return Err(errno::EOPNOTSUPP) }
             if UNMASKABLE & Signals::bit(s).unwrap()!=0 { return Err(errno::EINVAL) }
             let h=get64(&p,0); let t=get64(&p,8);
+            // Record genuine DFL/IGN dispositions for terminal job control,
+            // without advertising stop/continue transitions or handlers.
+            if no_job_control(s) && h > 1 { return Err(errno::EOPNOTSUPP); }
             let d=match h {
                 0=>Disposition::Default, 1=>Disposition::Ignore,
                 _ if executable(h)&&executable(t)=>Disposition::Handler {entry:h,mask:get32(&p,16)},

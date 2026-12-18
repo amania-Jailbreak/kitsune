@@ -27,6 +27,8 @@ pub mod ops;
 mod pipe;
 pub mod selftest;
 pub mod tree;
+#[cfg(feature="experimental-tmpfs")]
+mod tmpfs;
 
 /// The values `build.rs` generates from the records, and the tree this build
 /// places (`backend_contract/staging_tree`).
@@ -86,6 +88,14 @@ static mut FILES: [Open; DESCRIPTIONS] = [VACANT; DESCRIPTIONS];
 static mut FDS: [[Descriptor; FDS_PER_SPACE]; space::COUNT] = [[CLOSED; FDS_PER_SPACE]; space::COUNT];
 static mut WORKING_DIRS: [Loc; space::COUNT] = [tree::ROOT; space::COUNT];
 
+#[cfg(feature="experimental-tmpfs")]
+static mut UMASKS:[u16;space::COUNT]=[0o022;space::COUNT];
+
+#[cfg(feature="experimental-tmpfs")]
+fn umask_slot()->&'static mut u16 {
+    unsafe { &mut (*core::ptr::addr_of_mut!(UMASKS))[space::current()] }
+}
+
 fn table() -> &'static mut [Open; DESCRIPTIONS] {
     unsafe { &mut *core::ptr::addr_of_mut!(FILES) }
 }
@@ -141,6 +151,11 @@ pub(crate) unsafe fn inherit_descriptors(from: usize, into: usize) {
 pub(crate) unsafe fn copy_cwd(from: usize, into: usize) {
     let dirs = &mut *core::ptr::addr_of_mut!(WORKING_DIRS);
     dirs[into] = dirs[from];
+    #[cfg(feature="experimental-tmpfs")]
+    {
+        let masks=&mut *core::ptr::addr_of_mut!(UMASKS);
+        masks[into]=masks[from];
+    }
 }
 
 /// The current directory (`path_grammar.current_directory`).
@@ -185,6 +200,8 @@ pub fn open_obj(obj: Obj) -> Result<i32, i32> {
 pub fn open_with_flags(obj: Obj, status: u32, flags: u32) -> Result<i32, i32> {
     let fd = fds().iter().position(|d| d.description.is_none()).ok_or(errno::EMFILE)?;
     let i = table().iter().position(|o| o.refs == 0).ok_or(errno::EMFILE)?;
+    #[cfg(feature="experimental-tmpfs")]
+    if let Loc::TmpFile(id)=obj.loc { tmpfs::retain(id)?; }
     table()[i] = Open { refs: 1, obj, pos: 0, index: 0, status, pipe: None, udp: None, tcp: false, console: false };
     fds()[fd] = Descriptor { description: Some(i), flags };
     Ok(number_of(fd))
@@ -219,6 +236,8 @@ pub fn close(fd: i32) -> Result<(), i32> {
     fds()[slot] = CLOSED;
     table()[i].refs -= 1;
     if table()[i].refs == 0 {
+        #[cfg(feature="experimental-tmpfs")]
+        if let Loc::TmpFile(id)=table()[i].obj.loc { tmpfs::release(id); }
         if let Some(end) = table()[i].pipe { pipe::close(end); }
         if let Some(slot) = table()[i].udp { crate::drivers::virtio_net::udp::release(slot); }
         if table()[i].tcp { crate::drivers::virtio_net::tcp::release(); }
@@ -311,6 +330,8 @@ pub fn close_all() -> usize {
     }
     unsafe { (*core::ptr::addr_of_mut!(FD_INITIALIZED))[space::current()] = false; }
     set_cwd(tree::ROOT);
+    #[cfg(feature="experimental-tmpfs")]
+    { *umask_slot()=0o022; }
     n
 }
 
@@ -408,6 +429,10 @@ pub fn size(fd: i32) -> Result<u64, i32> {
 /// Read at an absolute offset without moving the descriptor's position.
 pub fn read_at(fd: i32, off: u64, out: &mut [u8]) -> Result<usize, i32> {
     let obj = object(fd).ok_or(errno::EBADF)?;
+    #[cfg(feature="experimental-tmpfs")]
+    if matches!(obj.loc,Loc::TmpFile(_)) && status_flags(fd)?&spec::O_ACCMODE==spec::O_WRONLY {
+        return Err(errno::EBADF);
+    }
     if obj.kind == Kind::Dir {
         return Err(errno::EISDIR);
     }
@@ -423,6 +448,10 @@ pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
     if udp_endpoint(fd).is_some() || tcp_endpoint(fd) { return Err(errno::EOPNOTSUPP); }
     let i = index_of(fd).ok_or(errno::EBADF)?;
     let obj = table()[i].obj;
+    #[cfg(feature="experimental-tmpfs")]
+    if matches!(obj.loc,Loc::TmpFile(_)) && table()[i].status&spec::O_ACCMODE==spec::O_WRONLY {
+        return Err(errno::EBADF);
+    }
     if obj.kind == Kind::Dir {
         return Err(errno::EISDIR);
     }
@@ -430,6 +459,19 @@ pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
     let n = tree::read_content(obj.loc, pos, out)?;
     table()[i].pos = pos + n as u64;
     Ok(n)
+}
+
+#[cfg(feature="experimental-tmpfs")]
+pub(super) fn tmp_write(fd:i32,buf:u64,count:u64)->Option<Result<u64,i32>>{
+    let at=index_of(fd)?;
+    let ofd=table()[at];
+    let Loc::TmpFile(id)=ofd.obj.loc else{return None};
+    if ofd.status&spec::O_ACCMODE==spec::O_RDONLY {return Some(Err(errno::EBADF));}
+    if count==0 {return Some(Ok(0));}
+    let pos=if ofd.status&crate::abi::constants::open_flags::O_APPEND as u32!=0 {
+        tmpfs::len(id)
+    } else { ofd.pos };
+    Some(tmpfs::write_user(id,pos,buf,count).map(|end|{table()[at].pos=end;count}))
 }
 
 /// Move the descriptor's position (`seek_whence`).

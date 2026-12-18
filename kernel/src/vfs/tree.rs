@@ -91,6 +91,10 @@ pub enum Loc {
     Volumes,
     DiskRoot,
     DiskFile(u8),
+    #[cfg(feature="experimental-tmpfs")]
+    TmpRoot,
+    #[cfg(feature="experimental-tmpfs")]
+    TmpFile(u8),
     /// A node of the reserved surface.
     Reserved(Res),
 }
@@ -233,6 +237,13 @@ pub fn path_of(loc: Loc, out: &mut [u8; spec::PATH_MAX]) -> Option<usize> {
         true
     };
     match loc {
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpRoot => { if !put(b"/tmp",&mut n) { return None; } }
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpFile(id) => {
+            let name=super::tmpfs::name(id)?;
+            if !put(b"/tmp/",&mut n)||!put(name.as_bytes(),&mut n){return None;}
+        }
         Loc::Dir { lodestar, depth } => {
             let node = spec::PLACED.get(lodestar as usize)?;
             for (i, part) in components(node.path).enumerate() {
@@ -327,6 +338,12 @@ pub fn path_of(loc: Loc, out: &mut [u8; spec::PATH_MAX]) -> Option<usize> {
 /// that reported it, and this backend is the mount at index 0, so the path alone
 /// decides it.
 pub fn identity(loc: Loc) -> u64 {
+    #[cfg(feature="experimental-tmpfs")]
+    match loc {
+        Loc::TmpRoot => return 1,
+        Loc::TmpFile(id) => return super::tmpfs::inode(id),
+        _ => {}
+    }
     let mut path = [0u8; spec::PATH_MAX];
     let n = path_of(loc, &mut path).unwrap_or(0);
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -342,6 +359,10 @@ pub fn kind_of(loc: Loc) -> Kind {
     match loc {
         Loc::Dir { .. } | Loc::Volumes | Loc::DiskRoot => Kind::Dir,
         Loc::DiskFile(_) => Kind::File,
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpRoot => Kind::Dir,
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpFile(_) => Kind::File,
         Loc::Placed(index) => {
             if matches!(spec::PLACED[index as usize].path, "/dev/null" | "/dev/tty") {
                 Kind::Char
@@ -393,6 +414,10 @@ pub fn parent(dir: Loc) -> Loc {
                 }
             }
         }
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpRoot => ROOT,
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpFile(_) => Loc::TmpRoot,
         Loc::Volumes => ROOT,
         Loc::DiskRoot => Loc::Volumes,
         Loc::DiskFile(_) => Loc::DiskRoot,
@@ -472,11 +497,15 @@ pub fn data(loc: Loc) -> Option<&'static [u8]> {
 }
 
 pub(super) fn content_size(loc: Loc) -> u64 {
+    #[cfg(feature="experimental-tmpfs")]
+    if let Loc::TmpFile(id)=loc { return super::tmpfs::len(id); }
     if let Loc::DiskFile(slot) = loc { return disk::size(slot).unwrap_or(0); }
     data(loc).map_or(0, |d| d.len() as u64)
 }
 
 pub(super) fn read_content(loc: Loc, off: u64, out: &mut [u8]) -> Result<usize, i32> {
+    #[cfg(feature="experimental-tmpfs")]
+    if let Loc::TmpFile(id)=loc { return super::tmpfs::read(id,off,out); }
     if let Loc::DiskFile(slot) = loc { return disk::read(slot, off, out); }
     let bytes = data(loc).unwrap_or(&[]);
     if off >= bytes.len() as u64 { return Ok(0); }
@@ -509,6 +538,8 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
     match dir {
         Loc::Dir { lodestar, depth } => {
             let depth = depth as usize;
+            #[cfg(feature="experimental-tmpfs")]
+            if depth==0 && name==super::tmpfs::NAME { return Found::Obj(Obj::at(Loc::TmpRoot)); }
             if depth == 0 && disk::mounted() && name == disk::VOLUMES {
                 return Found::Obj(Obj::at(Loc::Volumes));
             }
@@ -546,6 +577,10 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
         Loc::DiskRoot => {
             disk::find(name).map_or(Found::Missing, |slot| Found::Obj(Obj::at(Loc::DiskFile(slot))))
         }
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpRoot => super::tmpfs::find(name).map_or(Found::Missing,|id|Found::Obj(Obj::at(Loc::TmpFile(id)))),
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpFile(_) => Found::Missing,
         Loc::DiskFile(_) => Found::Missing,
         Loc::Reserved(Res::Root) => {
             if name == spec::CAPABILITIES_NAME {
@@ -666,6 +701,8 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
                     } else {
                         Loc::Placed(index as u16)
                     };
+                    #[cfg(feature="experimental-tmpfs")]
+                    let loc = if depth==0 && part.as_bytes()==super::tmpfs::NAME { Loc::TmpRoot } else { loc };
                     return Some(Entry {
                         name,
                         obj: Obj::at(loc),
@@ -673,6 +710,14 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
                     });
                 }
                 seen += 1;
+            }
+            #[cfg(feature="experimental-tmpfs")]
+            if depth==0 && !spec::PLACED.iter().any(|p|component(p.path,0)==Some("tmp")) {
+                if seen==want {
+                    name.set(super::tmpfs::NAME);
+                    return Some(Entry{name,obj:Obj::at(Loc::TmpRoot),ino:1});
+                }
+                seen+=1;
             }
             if depth == 0 && disk::mounted()
                 && !spec::PLACED.iter().any(|p| component(p.path, 0) == Some("Volumes"))
@@ -723,6 +768,13 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
             let loc = Loc::DiskFile(slot);
             Some(Entry { name, obj: Obj::at(loc), ino: identity(loc) })
         }
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpRoot => super::tmpfs::nth(want).map(|(id,name)|{
+            let loc=Loc::TmpFile(id);
+            Entry{name,obj:Obj::at(loc),ino:identity(loc)}
+        }),
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpFile(_) => None,
         Loc::DiskFile(_) => None,
         Loc::Reserved(Res::Root) => {
             let (leaf, res) = if want == 0 {
@@ -791,6 +843,8 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
 /// — plus one per directory below it. A file and a link report 1: this tree has
 /// no second name for either.
 pub fn nlink(loc: Loc) -> u16 {
+    #[cfg(feature="experimental-tmpfs")]
+    if let Loc::TmpFile(id)=loc { return super::tmpfs::links(id); }
     if !is_dir(loc) {
         return 1;
     }

@@ -11,6 +11,13 @@ _open:
     cbnz w1, unsupported_flags
 #endif
     mov x2, #0
+#ifdef KITSUNE_TARGET_IO_FLAGS
+    // Darwin AArch64 passes the first variadic argument at SP.
+    // Read the creation permissions only when O_CREAT (bit 9) is set.
+    tbz w1, #9, 1f
+    ldr w2, [sp]
+1:
+#endif
     mov x16, #RT_SYS_OPEN
     b io_trap
 .globl _read

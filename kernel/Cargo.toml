@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 
 [features]
+experimental-tmpfs = []
 quiet-payload = []
 
 [profile.dev]

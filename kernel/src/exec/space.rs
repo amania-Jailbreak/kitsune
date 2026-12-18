@@ -1,4 +1,4 @@
-//! Address spaces for resident init and up to two supervised children.
+//! Address spaces for resident init and bounded supervised children.
 //! Task/exception-frame state lives in the lifecycle code, not in the MMU.
 //! Licence: MIT OR Apache-2.0.
 
@@ -7,11 +7,12 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use crate::mm::{page_zero, paging};
 use crate::vfs;
 
-pub(crate) const COUNT: usize = 4;
+pub(crate) const COUNT: usize = STAGED_EXEC + 1;
 const PARENT: usize = 0;
 pub const FIRST_CHILD: usize = 1;
-pub const LAST_CHILD: usize = 2;
-const STAGED_EXEC: usize = 3;
+pub(crate) const BASE_LAST_CHILD: usize = 2;
+pub const LAST_CHILD: usize = if super::payload::ORDINARY_SUPERVISOR { 3 } else { BASE_LAST_CHILD };
+const STAGED_EXEC: usize = LAST_CHILD + 1;
 const NO_EXEC: usize = COUNT;
 
 pub const fn is_child_slot(slot: usize) -> bool {
