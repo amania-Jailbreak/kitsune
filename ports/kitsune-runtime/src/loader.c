@@ -638,23 +638,22 @@ static int bind_chains(const byte *base, const Image *m, Library *libraries, cha
 
 /* Only a staged Kitsune libSystem may opt into this project-private hook.
  * Do not treat it as an Apple module initializer or run arbitrary exports. */
-static void start_libsystem(const Image *main, const Library *libraries, char **envp) {
+static u64 libc_hook(const Image *main, const Library *libraries, Span symbol) {
     static const byte path[]="/usr/lib/libSystem.B.dylib";
-    static const byte symbol[]="_kitsune_libc_startup";
     for (unsigned i=0;i<main->libs;++i) {
         if (!same(main->paths[i],(Span){path,sizeof path-1})) continue;
         const Library *lib=&libraries[i];
         ExportAddress hook={0};
-        enum ExportResult result=lookup_export(lib,(Span){symbol,sizeof symbol-1},&hook);
+        enum ExportResult result=lookup_export(lib,symbol,&hook);
         if (result==EXPORT_MISSING) continue;
         if (result!=EXPORT_FOUND || !hook.segment || (hook.segment->prot&(R|W|X))!=(R|X)
-            || (hook.address&3)) STOP(78,"invalid Kitsune startup hook");
+            || (hook.address&3)) STOP(78,"invalid Kitsune libc hook");
         const u64 start=lib->mapped+(hook.segment->vm-lib->image.text_vm);
         if (hook.address<start || !fits(hook.segment->mem,hook.address-start,4))
-            STOP(78,"invalid Kitsune startup hook address");
-        if (((int (*)(char **))hook.address)(envp)!=0)
-            STOP(78,"Kitsune startup hook failed");
+            STOP(78,"invalid Kitsune libc hook address");
+        return hook.address;
     }
+    return 0;
 }
 
 __attribute__((noreturn))
@@ -690,7 +689,13 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
     } else
 #endif
     bind_classic(base,&m,&libraries[0]);
-    start_libsystem(&m,libraries,envp);
-    ((void (*)(int, char **, char **, char **))entry)((int)argc, argv, envp, apple);
+    static const byte startup[]="_kitsune_libc_startup";
+    static const byte main_return[]="_kitsune_libc_main_return";
+    const u64 start=libc_hook(&m,libraries,(Span){startup,sizeof(startup)-1});
+    const u64 finish=libc_hook(&m,libraries,(Span){main_return,sizeof(main_return)-1});
+    if (start && ((int (*)(char **))start)(envp)!=0)
+        STOP(78,"Kitsune startup hook failed");
+    const int status=((int (*)(int, char **, char **, char **))entry)((int)argc, argv, envp, apple);
+    if (finish) ((void (*)(int))finish)(status);
     STOP(75,"main returned without exit");
 }
