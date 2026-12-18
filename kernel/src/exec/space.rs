@@ -64,7 +64,7 @@ pub unsafe fn init_child(slot: usize) -> bool {
 pub unsafe fn fork_child(slot: usize) -> bool {
     if !is_child_slot(slot) || current() != PARENT
         || (*core::ptr::addr_of!(ROOTS))[slot] != 0
-        || vfs::has_extra_descriptors()
+        || !vfs::descriptor_slot_empty(slot)
     {
         return false;
     }
@@ -74,6 +74,7 @@ pub unsafe fn fork_child(slot: usize) -> bool {
     };
     copy_memory_metadata(PARENT, slot);
     vfs::copy_cwd(PARENT, slot);
+    vfs::inherit_descriptors(PARENT, slot);
     (*core::ptr::addr_of_mut!(ROOTS))[PARENT] = parent_root;
     (*core::ptr::addr_of_mut!(ROOTS))[slot] = child_root;
     true
