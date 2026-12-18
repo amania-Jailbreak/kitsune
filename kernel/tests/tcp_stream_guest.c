@@ -18,6 +18,11 @@ __attribute__((noreturn)) static void done(unsigned n){s(1,n,0,0,0,0,0);for(;;){
 static int ok(struct Ret r,U n){return !r.c&&r.n==n;}
 static int err(struct Ret r,U n){return r.c&&r.n==n;}
 static void need(int x,unsigned v){if(!x){say("tcp fixture FAIL\n");done(v);}}
+struct Pollfd { int fd; short events,revents; };
+static int readiness(U fd,short events,short wanted){
+    struct Pollfd p={(int)fd,events,-1};
+    return ok(s(230,P(&p),1,0,0,0,0),wanted?1:0)&&p.revents==wanted;
+}
 static int equal(const B *x,const char *p,unsigned n){for(unsigned i=0;i<n;i++)if(x[i]!=(B)p[i])return 0;return 1;}
 #ifdef TCP_BOOT
 __attribute__((noreturn)) void probe(void) {
@@ -37,8 +42,10 @@ __attribute__((noreturn)) void probe(void) {
     struct Ret fd=s(97,2,1,6,0,0,0);
     need(!fd.c&&err(s(97,2,1,6,0,0,0),55),50);
     need(err(s(3,fd.n,P(data),1,0,0,0),57),51);
+    need(readiness(fd.n,5,0),65);
     struct Ret open=s(98,fd.n,P(target),sizeof(target),0,0,0);
     if(err(open,19)||err(open,61)||err(open,60)){
+        if(open.n!=19)need(readiness(fd.n,0,8),66);
         need(err(s(4,fd.n,P(msg),sizeof(msg)-1,0,0,0),57)&&ok(s(6,fd.n,0,0,0,0,0),0),52);
         if(open.n==19)say("tcp: no trusted entropy, no wire fallback PASS\n");
         if(open.n==61)say("tcp: matching SYN reset refused connect PASS\n");
@@ -46,26 +53,32 @@ __attribute__((noreturn)) void probe(void) {
         done(0);
     }
     need(ok(open,0)&&err(s(98,fd.n,P(target),sizeof(target),0,0,0),56),53);
+    need(readiness(fd.n,5,4),67);
     need(err(s(4,fd.n,1,4,0,0,0),14),54);
     need(ok(s(4,fd.n,P(msg),sizeof(msg)-1,0,0,0),sizeof(msg)-1),55);
     need(err(s(3,fd.n,1,4,0,0,0),14),56);
     need(ok(s(3,fd.n,P(data),5,0,0,0),5)&&equal(data,expected,5),57);
+    need(readiness(fd.n,5,1),68);
     need(ok(s(3,fd.n,P(data),sizeof(data),0,0,0),sizeof(expected)-1-5)&&
          equal(data,expected+5,sizeof(expected)-1-5),58);
+    need(readiness(fd.n,5,0),69);
     struct Ret dup=s(41,fd.n,0,0,0,0,0);
     need(!dup.c&&ok(s(6,fd.n,0,0,0,0,0),0),59);
     struct Ret shut=s(134,dup.n,1,0,0,0,0);
     if(err(shut,54)){
         need(err(s(3,dup.n,P(data),sizeof(data),0,0,0),54),60);
+        need(readiness(dup.n,0,8),70);
         say("tcp: in-sequence reset ended the stream; stale reset was ignored PASS\n");
     } else {
         need(ok(shut,0)&&ok(s(3,dup.n,P(data),sizeof(data),0,0,0),0)&&
              err(s(4,dup.n,P(msg),1,0,0,0),32),61);
+        need(readiness(dup.n,5,0x11),71);
         say("tcp: handshake, ordered stream, independent reads, FIN and EOF PASS\n");
     }
     need(ok(s(6,dup.n,0,0,0,0,0),0),62);
     struct Ret next=s(97,2,1,6,0,0,0);
     need(!next.c&&ok(s(6,next.n,0,0,0,0,0),0),63);
+    say("tcp-poll: genuine readiness transitions PASS\n");
     done(0);
 }
 #endif

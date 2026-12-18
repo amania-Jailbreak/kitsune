@@ -15,8 +15,8 @@ const RST: u8 = 4;
 const PSH: u8 = 8;
 const FIN: u8 = 1;
 
-struct Slot { held: bool, flow: Option<Flow>, failure: Option<i32> }
-static mut SLOT: Slot = Slot { held: false, flow: None, failure: None };
+struct Slot { held: bool, flow: Option<Flow>, failure: Option<i32>, connect_error: bool }
+static mut SLOT: Slot = Slot { held: false, flow: None, failure: None, connect_error:false };
 fn slot() -> &'static mut Slot {
     // Networking and descriptor operations are serialized by the single boot
     // CPU's syscall path. No timer/packet IRQ manipulates this state.
@@ -55,7 +55,7 @@ pub(crate) fn release() {
             });
         }
     }
-    *s=Slot { held:false,flow:None,failure:None };
+    *s=Slot { held:false,flow:None,failure:None, connect_error:false };
 }
 
 struct Flow {
@@ -224,8 +224,14 @@ fn connect(a:&[u64;8])->SyscallResult {
             f.route(d)?;
             f.emit(&mut d.nic,ACK,f.nxt,&[])?;
             Ok(f)
-        })?;
-        slot().flow=Some(flow);
+        });
+        match flow {
+            Ok(flow)=>{slot().flow=Some(flow);slot().connect_error=false;}
+            Err(error)=>{
+                slot().connect_error=true;
+                return Err(error);
+            }
+        }
         Ok(0)
     })())
 }
@@ -285,4 +291,22 @@ fn shutdown(a:&[u64;8])->SyscallResult {
             Ok(0)
         })
     })())
+}
+
+// Scan a bounded batch already available to the polled virtio device. This
+// shares the receive/ACK path with read/write; it never waits for a datagram.
+pub(crate) fn poll(events:u16)->Result<u16,i32>{
+    if !enabled() || !slot().held {return Err(errno::ENOTSUP)}
+    if slot().failure.is_some(){return Ok(0x8)} // POLLERR
+    if slot().flow.is_none(){return Ok(if slot().connect_error {0x8} else {0})}
+    let result=use_flow(|f,d| {
+        let mut frame=[0;FRAME];
+        for _ in 0..8 { f.pump(&mut d.nic,&mut frame)?; }
+        let mut ready=0;
+        if f.count!=0||f.peer_fin {ready|=events&0x41;} // data or read EOF
+        if !f.write_fin && f.una==f.nxt && f.win!=0 {ready|=events&0x4;}
+        if f.peer_fin&&f.write_fin&&f.una==f.nxt{ready|=0x10;}
+        Ok(ready)
+    });
+    if slot().failure.is_some(){Ok(0x8)}else{result}
 }
