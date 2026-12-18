@@ -129,6 +129,7 @@ fn owner_mode(obj: Obj) -> OwnerMode {
     #[cfg(feature="experimental-tmpfs")]
     match obj.loc {
         Loc::TmpRoot => return OwnerMode{uid:0,gid:0,bits:super::tmpfs::ROOT_MODE},
+        Loc::TmpPrefix => return OwnerMode{uid:super::tmpfs::PREFIX_OWNER,gid:super::tmpfs::PREFIX_GROUP,bits:super::tmpfs::PREFIX_MODE},
         Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id) => {
             let (uid,gid,bits)=super::tmpfs::owner_mode(id).expect("live tmpfs object");
             return OwnerMode{uid,gid,bits};
@@ -175,7 +176,7 @@ fn stat_times(_obj:Obj)->Result<StatTimes,i32>{
     #[cfg(feature="experimental-tmpfs")]
     {
         let times=match _obj.loc {
-            Loc::TmpRoot=>super::tmpfs::mount_times()?,
+            Loc::TmpRoot|Loc::TmpPrefix=>super::tmpfs::mount_times()?,
             Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id)=>super::tmpfs::times(id)?,
             _=>return Ok(UNKNOWN_TIMES),
         };
@@ -190,7 +191,7 @@ fn publish(addr: u64, obj: Obj) -> SyscallResult {
     let size = if obj.kind == Kind::Dir { PAGE_SIZE as i64 } else { tree::content_size(obj.loc) as i64 };
     let dev = if matches!(obj.loc, Loc::DiskRoot | Loc::DiskFile(_)) { 2 } else { 1 };
     #[cfg(feature="experimental-tmpfs")]
-    let dev = if matches!(obj.loc,Loc::TmpRoot|Loc::TmpFile(_)|Loc::TmpLink(_)|Loc::TmpDir(_)) { 4 } else { dev };
+    let dev=match super::tmpfs::mount_of(obj.loc){Some(Loc::TmpRoot)=>4,Some(Loc::TmpPrefix)=>5,_=>dev};
     let rdev = if tree::is_tty(obj.loc) { 2 } else if obj.kind == Kind::Char { 1 } else { 0 };
     let times=match stat_times(obj){Ok(times)=>times,Err(error)=>return SyscallResult::err(error)};
     let blocks = (size + 511) / 512;
@@ -322,7 +323,7 @@ fn try_tmp_create(path:&[u8],base:Loc,flags:i32,mode:u16)->Option<SyscallResult>
     use crate::abi::constants::open_flags::*;
     if flags&O_CREAT==0||path.last()==Some(&b'/') {return None;}
     let (parent,name)=vfs::tmp_create_leaf(base,path).ok()?;
-    if !matches!(parent,Loc::TmpRoot|Loc::TmpDir(_)) {return None;}
+    if !matches!(parent,Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpDir(_)) {return None;}
     if let Err(err)=tmp_parent_write(parent){return Some(SyscallResult::err(err));}
     if flags&O_DIRECTORY!=0 {return Some(SyscallResult::err(errno::ENOTDIR));}
     let c=crate::syscall::credentials::current();
@@ -362,7 +363,7 @@ fn open_path_mode(path: &[u8], base: Loc, flags: i32, mode:u16) -> SyscallResult
         }
     };
     #[cfg(feature="experimental-tmpfs")]
-    if matches!(obj.loc,Loc::TmpRoot|Loc::TmpFile(_)|Loc::TmpDir(_)) { return tmp_open(obj,flags,false); }
+    if matches!(obj.loc,Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpFile(_)|Loc::TmpDir(_)) { return tmp_open(obj,flags,false); }
     use crate::abi::constants::open_flags::{O_CLOEXEC, O_DIRECTORY};
     if flags & O_DIRECTORY != 0 && obj.kind != Kind::Dir {
         return SyscallResult::err(errno::ENOTDIR);
@@ -445,7 +446,7 @@ fn access_path(dirfd: i32, address: u64, mode: u32, flags: i32) -> SyscallResult
         Err(error) => return SyscallResult::err(error),
     };
     #[cfg(feature="experimental-tmpfs")]
-    let writable=matches!(obj.loc,Loc::TmpRoot|Loc::TmpFile(_)|Loc::TmpDir(_));
+    let writable=matches!(obj.loc,Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpFile(_)|Loc::TmpDir(_));
     #[cfg(not(feature="experimental-tmpfs"))]
     let writable=false;
     if mode & 2 != 0 && obj.kind != Kind::Char && !writable {
@@ -1322,7 +1323,7 @@ fn tmp_path(addr:u64,follow:bool)->Result<Obj,i32>{
 #[cfg(feature="experimental-tmpfs")]
 fn tmp_unlink(obj:Obj)->Option<SyscallResult>{
     let id=match obj.loc{
-        Loc::TmpRoot=>return Some(SyscallResult::err(errno::EBUSY)),
+        Loc::TmpRoot|Loc::TmpPrefix=>return Some(SyscallResult::err(errno::EBUSY)),
         Loc::TmpDir(_)=>return Some(SyscallResult::err(errno::EISDIR)),
         Loc::TmpFile(id)|Loc::TmpLink(id)=>id,
         _=>return None,
@@ -1353,7 +1354,7 @@ fn h_unlinkat(args:&[u64;8])->SyscallResult{
 
 #[cfg(feature="experimental-tmpfs")]
 fn tmp_parent_write(parent:Loc)->Result<(),i32>{
-    if !matches!(parent,Loc::TmpRoot|Loc::TmpDir(_)){return Err(errno::EROFS);}
+    if !matches!(parent,Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpDir(_)){return Err(errno::EROFS);}
     if !super::tmpfs::linked_dir(parent){return Err(errno::ENOENT);}
     if !may_access(Obj::at(parent),3,false){return Err(errno::EACCES);}
     Ok(())
@@ -1380,7 +1381,7 @@ fn tmp_rmdir(base:Loc,path:&[u8])->SyscallResult{
     if matches!(leaf,b"."|b".."){return SyscallResult::err(errno::EINVAL);}
     let obj=match vfs::resolve_at(base,path,false){Ok(obj)=>obj,Err(err)=>return SyscallResult::err(err)};
     match obj.loc{
-        Loc::TmpRoot=>SyscallResult::err(errno::EBUSY),
+        Loc::TmpRoot|Loc::TmpPrefix=>SyscallResult::err(errno::EBUSY),
         Loc::TmpDir(id)=>{
             if let Err(err)=tmp_can_remove(obj){return SyscallResult::err(err);}
             if vfs::any_cwd_is(obj.loc){return SyscallResult::err(errno::EBUSY);}
@@ -1405,7 +1406,7 @@ fn h_rmdir(args: &[u64; 8]) -> SyscallResult {
 #[cfg(feature="experimental-tmpfs")]
 fn tmp_chmod(obj:Obj,mode:u64)->Option<SyscallResult>{
     let id=match obj.loc{
-        Loc::TmpRoot=>return Some(SyscallResult::err(errno::EPERM)), // sticky mount root is protected
+        Loc::TmpRoot|Loc::TmpPrefix=>return Some(SyscallResult::err(errno::EPERM)), // sticky mount root is protected
         Loc::TmpFile(id)|Loc::TmpDir(id)=>id,
         _=>return None,
     };
@@ -1448,7 +1449,7 @@ fn requested_times(addr:u64)->Result<Option<(Timespec,Timespec)>,i32>{
 #[cfg(feature="experimental-tmpfs")]
 fn tmp_utimes(obj:Obj,addr:u64)->Option<SyscallResult>{
     let id=match obj.loc{
-        Loc::TmpRoot=>return Some(SyscallResult::err(errno::EPERM)),
+        Loc::TmpRoot|Loc::TmpPrefix=>return Some(SyscallResult::err(errno::EPERM)),
         Loc::TmpFile(id)|Loc::TmpDir(id)=>id,
         _=>return None,
     };
@@ -1481,7 +1482,7 @@ fn h_truncate(args: &[u64; 8]) -> SyscallResult {
     {
         let obj=match tmp_path(args[0],true){Ok(obj)=>obj,Err(e)=>return SyscallResult::err(e)};
         match obj.loc {
-            Loc::TmpRoot|Loc::TmpDir(_)=>return SyscallResult::err(errno::EISDIR),
+            Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpDir(_)=>return SyscallResult::err(errno::EISDIR),
             Loc::TmpFile(id)=>{
                 if !may_access(obj,2,false) {return SyscallResult::err(errno::EACCES);}
                 return tmp_truncate(id,args[1]);
@@ -1504,7 +1505,7 @@ fn h_rename(args: &[u64; 8]) -> SyscallResult {
     #[cfg(feature="experimental-tmpfs")]
     {
         let source=match tmp_path(args[0],false){Ok(obj)=>obj,Err(error)=>return SyscallResult::err(error)};
-        if source.loc==Loc::TmpRoot {return SyscallResult::err(errno::EBUSY);}
+        if matches!(source.loc,Loc::TmpRoot|Loc::TmpPrefix) {return SyscallResult::err(errno::EBUSY);}
         if let Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id)=source.loc {
             let mut target=[0;PATH_BUF];
             let size=match path_from_user(args[1],&mut target){
@@ -1515,7 +1516,7 @@ fn h_rename(args: &[u64; 8]) -> SyscallResult {
                 Ok(pair)=>pair,
                 Err(error)=>return SyscallResult::err(error),
             };
-            if !matches!(parent,Loc::TmpRoot|Loc::TmpDir(_)) {return SyscallResult::err(errno::EXDEV);}
+            if !matches!(parent,Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpDir(_)) {return SyscallResult::err(errno::EXDEV);}
             if let Err(err)=tmp_parent_write(parent){return SyscallResult::err(err);}
             if let Err(err)=tmp_can_remove(source){return SyscallResult::err(err);}
             return fd_result(super::tmpfs::rename(id,parent,name).map(|_|0));
@@ -1544,7 +1545,7 @@ fn h_ftruncate(args: &[u64; 8]) -> SyscallResult {
     #[cfg(feature="experimental-tmpfs")]
     if let Some(obj)=vfs::object(args[0] as i32) {
         match obj.loc {
-            Loc::TmpRoot|Loc::TmpDir(_)=>return SyscallResult::err(errno::EISDIR),
+            Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpDir(_)=>return SyscallResult::err(errno::EISDIR),
             Loc::TmpFile(id)=>{
                 if vfs::status_flags(args[0] as i32).is_ok_and(|s|s&spec::O_ACCMODE==spec::O_RDONLY) {
                     return SyscallResult::err(errno::EINVAL);

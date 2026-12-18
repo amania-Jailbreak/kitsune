@@ -94,6 +94,8 @@ pub enum Loc {
     #[cfg(feature="experimental-tmpfs")]
     TmpRoot,
     #[cfg(feature="experimental-tmpfs")]
+    TmpPrefix,
+    #[cfg(feature="experimental-tmpfs")]
     TmpFile(u8),
     #[cfg(feature="experimental-tmpfs")]
     TmpDir(u8),
@@ -244,20 +246,23 @@ pub fn path_of(loc: Loc, out: &mut [u8; spec::PATH_MAX]) -> Option<usize> {
         #[cfg(feature="experimental-tmpfs")]
         Loc::TmpRoot => { if !put(b"/tmp",&mut n) { return None; } }
         #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpPrefix => { if !put(b"/opt/homebrew",&mut n) { return None; } }
+        #[cfg(feature="experimental-tmpfs")]
         Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id) => {
             let mut parts=[0u8;super::tmpfs::FILES];
             let mut used=0;
             let mut current=id;
-            loop {
+            let root=loop {
                 *parts.get_mut(used)?=current;
                 used+=1;
                 match super::tmpfs::parent_of(current) {
-                    Loc::TmpRoot=>break,
+                    root @ (Loc::TmpRoot|Loc::TmpPrefix)=>break root,
                     Loc::TmpDir(parent)=>current=parent,
                     _=>return None,
                 }
-            }
-            if !put(b"/tmp",&mut n){return None;}
+            };
+            let prefix:&[u8]=if root==Loc::TmpPrefix{b"/opt/homebrew"}else{b"/tmp"};
+            if !put(prefix,&mut n){return None;}
             for &part in parts[..used].iter().rev(){
                 let name=super::tmpfs::name(part)?;
                 if !put(b"/",&mut n)||!put(name.as_bytes(),&mut n){return None;}
@@ -359,7 +364,7 @@ pub fn path_of(loc: Loc, out: &mut [u8; spec::PATH_MAX]) -> Option<usize> {
 pub fn identity(loc: Loc) -> u64 {
     #[cfg(feature="experimental-tmpfs")]
     match loc {
-        Loc::TmpRoot => return 1,
+        Loc::TmpRoot|Loc::TmpPrefix => return 1,
         Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id) => return super::tmpfs::inode(id),
         _ => {}
     }
@@ -379,7 +384,7 @@ pub fn kind_of(loc: Loc) -> Kind {
         Loc::Dir { .. } | Loc::Volumes | Loc::DiskRoot => Kind::Dir,
         Loc::DiskFile(_) => Kind::File,
         #[cfg(feature="experimental-tmpfs")]
-        Loc::TmpRoot|Loc::TmpDir(_) => Kind::Dir,
+        Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpDir(_) => Kind::Dir,
         #[cfg(feature="experimental-tmpfs")]
         Loc::TmpFile(_) => Kind::File,
         #[cfg(feature="experimental-tmpfs")]
@@ -437,6 +442,8 @@ pub fn parent(dir: Loc) -> Loc {
         }
         #[cfg(feature="experimental-tmpfs")]
         Loc::TmpRoot => ROOT,
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpPrefix => prefix_point().map_or(ROOT,|idx|Loc::Dir{lodestar:idx,depth:1}),
         #[cfg(feature="experimental-tmpfs")]
         Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id) => super::tmpfs::parent_of(id),
         Loc::Volumes => ROOT,
@@ -557,6 +564,22 @@ fn staged_volumes() -> Option<Loc> {
     })
 }
 
+/// An explicit staged directory is the mount point. A missing path or a
+/// symlink with the same name is deliberately not substituted.
+#[cfg(feature="experimental-tmpfs")]
+fn prefix_point()->Option<u16>{
+    if !super::tmpfs::PREFIX_ENABLED{return None;}
+    spec::PLACED.iter().position(|node|node.path=="/opt/homebrew"&&node.kind==spec::KIND_DIR)
+        .and_then(|i|u16::try_from(i).ok())
+}
+
+#[cfg(feature="experimental-tmpfs")]
+fn is_prefix_child(depth:usize,lodestar:u16,name:&[u8])->bool{
+    depth==1&&name==b"homebrew"
+        &&component(spec::PLACED[lodestar as usize].path,0)==Some("opt")
+        &&prefix_point().is_some()
+}
+
 fn mount_count() -> usize { spec::MOUNTS.len() + usize::from(disk::mounted()) }
 
 /// Look one name up in one directory.
@@ -573,6 +596,8 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
             let depth = depth as usize;
             #[cfg(feature="experimental-tmpfs")]
             if depth==0 && name==super::tmpfs::NAME { return Found::Obj(Obj::at(Loc::TmpRoot)); }
+            #[cfg(feature="experimental-tmpfs")]
+            if is_prefix_child(depth,lodestar,name){return Found::Obj(Obj::at(Loc::TmpPrefix));}
             if depth == 0 && disk::mounted() && name == disk::VOLUMES {
                 return Found::Obj(Obj::at(Loc::Volumes));
             }
@@ -611,7 +636,7 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
             disk::find(name).map_or(Found::Missing, |slot| Found::Obj(Obj::at(Loc::DiskFile(slot))))
         }
         #[cfg(feature="experimental-tmpfs")]
-        Loc::TmpRoot|Loc::TmpDir(_) => super::tmpfs::find(dir,name).map_or(Found::Missing,|id|Found::Obj(Obj::at(super::tmpfs::location(id)))),
+        Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpDir(_) => super::tmpfs::find(dir,name).map_or(Found::Missing,|id|Found::Obj(Obj::at(super::tmpfs::location(id)))),
         #[cfg(feature="experimental-tmpfs")]
         Loc::TmpFile(_)|Loc::TmpLink(_) => Found::Missing,
         Loc::DiskFile(_) => Found::Missing,
@@ -735,7 +760,9 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
                         Loc::Placed(index as u16)
                     };
                     #[cfg(feature="experimental-tmpfs")]
-                    let loc = if depth==0 && part.as_bytes()==super::tmpfs::NAME { Loc::TmpRoot } else { loc };
+                    let loc = if depth==0 && part.as_bytes()==super::tmpfs::NAME { Loc::TmpRoot }
+                        else if is_prefix_child(depth,lodestar,part.as_bytes()) {Loc::TmpPrefix}
+                        else {loc};
                     return Some(Entry {
                         name,
                         obj: Obj::at(loc),
@@ -802,7 +829,7 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
             Some(Entry { name, obj: Obj::at(loc), ino: identity(loc) })
         }
         #[cfg(feature="experimental-tmpfs")]
-        Loc::TmpRoot|Loc::TmpDir(_) => super::tmpfs::nth(dir,want).map(|(id,name)|{
+        Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpDir(_) => super::tmpfs::nth(dir,want).map(|(id,name)|{
             let loc=super::tmpfs::location(id);
             Entry{name,obj:Obj::at(loc),ino:identity(loc)}
         }),
