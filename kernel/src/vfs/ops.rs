@@ -126,6 +126,8 @@ fn mount_is_read_only(index: u8) -> bool {
 struct OwnerMode { uid: u32, gid: u32, bits: u16 }
 
 fn owner_mode(obj: Obj) -> OwnerMode {
+    #[cfg(feature="experimental-bottle-deposit")]
+    if let Loc::Deposit(id)=obj.loc{return OwnerMode{uid:0,gid:0,bits:super::deposit::mode(id)}}
     let bits = match obj.kind {
         Kind::Dir => 0o755,
         Kind::File => match obj.loc {
@@ -160,6 +162,8 @@ pub(crate) fn check_exec(obj: Obj) -> Result<(), i32> {
 fn publish(addr: u64, obj: Obj) -> SyscallResult {
     let size = if obj.kind == Kind::Dir { PAGE_SIZE as i64 } else { tree::content_size(obj.loc) as i64 };
     let dev = if matches!(obj.loc, Loc::DiskRoot | Loc::DiskFile(_)) { 2 } else { 1 };
+    #[cfg(feature="experimental-bottle-deposit")]
+    let dev = if matches!(obj.loc,Loc::Deposit(_)) {3} else {dev};
     let rdev = if tree::is_tty(obj.loc) { 2 } else if obj.kind == Kind::Char { 1 } else { 0 };
     publish_stat(addr, dev, obj.kind.file_type(), owner_mode(obj), tree::nlink(obj.loc),
                  tree::identity(obj.loc), rdev, size)
@@ -237,12 +241,26 @@ fn refuses_change() -> SyscallResult {
 /// The order is the decision order: the name resolves first (2, 20, 62, 63), then
 /// the object's kind (21 EISDIR for a directory opened for writing), then the
 /// mount (30 for a write open of a file of a read-only tree).
-fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
+fn open_path(path: &[u8], base: Loc, flags: i32, _mode:u16) -> SyscallResult {
     let wrote = wants_write(flags);
     let obj = match vfs::resolve_at(base, path, true) {
         Ok(obj) => obj,
-        Err(e) => return SyscallResult::err(e),
+        Err(e) => {
+            #[cfg(feature="experimental-bottle-deposit")]
+            if e==errno::ENOENT && flags&0x200!=0 && path.last()!=Some(&b'/') {
+                match deposit_parent(base,path) {
+                    Ok((dir,name))=>return fd_result(deposit_open(dir,name,flags,_mode)),
+                    Err(errno::EROFS)=>(),
+                    Err(e)=>return SyscallResult::err(e),
+                }
+            }
+            return SyscallResult::err(e)
+        }
     };
+    #[cfg(feature="experimental-bottle-deposit")]
+    if let Loc::Deposit(id)=obj.loc {
+        return fd_result(deposit_existing(id,flags));
+    }
     use crate::abi::constants::open_flags::{O_CLOEXEC, O_DIRECTORY};
     if flags & O_DIRECTORY != 0 && obj.kind != Kind::Dir {
         return SyscallResult::err(errno::ENOTDIR);
@@ -310,6 +328,8 @@ fn h_access(args: &[u64; 8]) -> SyscallResult {
         Ok(obj) => obj,
         Err(error) => return SyscallResult::err(error),
     };
+    #[cfg(feature="experimental-bottle-deposit")]
+    if matches!(obj.loc,Loc::Deposit(_)){return if may_access(obj,mode,true){SyscallResult::ok(0)}else{SyscallResult::err(errno::EACCES)};}
     if mode & 2 != 0 && obj.kind != Kind::Char {
         return refuses_change();
     }
@@ -328,7 +348,7 @@ fn h_open(args: &[u64; 8]) -> SyscallResult {
         Ok(n) => n,
         Err(e) => return SyscallResult::err(e),
     };
-    let res = open_path(&buf[..n], vfs::cwd(), args[1] as i32);
+    let res = open_path(&buf[..n], vfs::cwd(), args[1] as i32,args[2] as u16);
     trace_open("open", &buf[..n], args[1] as i32, res);
     res
 }
@@ -351,7 +371,7 @@ fn h_openat(args: &[u64; 8]) -> SyscallResult {
     if dir.kind != Kind::Dir {
         return SyscallResult::err(errno::ENOTDIR);
     }
-    let res = open_path(&buf[..n], dir.loc, args[2] as i32);
+    let res = open_path(&buf[..n], dir.loc, args[2] as i32,args[3] as u16);
     trace_open("openat", &buf[..n], args[2] as i32, res);
     res
 }
@@ -486,6 +506,13 @@ fn h_dup2(args: &[u64; 8]) -> SyscallResult {
 /// A directory is refused with `EISDIR` and the enumeration position is left
 /// alone; a regular file is read at the descriptor's position, which advances.
 pub fn read_file(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
+    #[cfg(feature="experimental-bottle-deposit")]
+    { 
+        if vfs::object(fd).is_some_and(|o|matches!(o.loc,Loc::Deposit(_)))
+            && vfs::status_flags(fd).is_ok_and(|f|f&spec::O_ACCMODE==spec::O_WRONLY){
+            return SyscallResult::err(errno::EBADF);
+        }
+    }
     if let Some(result) = vfs::read_pipe(fd, buf, nbyte) { return fd_result(result); }
     if vfs::object(fd).is_some_and(|o| o.kind == Kind::Char) {
         if vfs::object(fd).is_some_and(|o| tree::is_tty(o.loc)) {
@@ -529,6 +556,14 @@ pub fn read_file(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
 }
 
 fn h_pread(args: &[u64; 8]) -> SyscallResult {
+    #[cfg(feature="experimental-bottle-deposit")]
+    {
+    let fd=args[0] as i32; 
+        if vfs::object(fd).is_some_and(|o|matches!(o.loc,Loc::Deposit(_)))
+            && vfs::status_flags(fd).is_ok_and(|f|f&spec::O_ACCMODE==spec::O_WRONLY){
+            return SyscallResult::err(errno::EBADF);
+        }
+    }
     let fd = args[0] as i32;
     let buf = args[1];
     let nbyte = args[2];
@@ -588,6 +623,8 @@ fn h_pread(args: &[u64; 8]) -> SyscallResult {
 /// third that this table does not hold arrives here and answers 9.
 pub fn write_file(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
     if let Some(result) = vfs::write_pipe(fd, buf, nbyte) { return fd_result(result); }
+    #[cfg(feature="experimental-bottle-deposit")]
+    if vfs::object(fd).is_some_and(|o|matches!(o.loc,Loc::Deposit(_))){return fd_result(vfs::deposit_write(fd,buf,nbyte));}
     if nbyte > crate::abi::contract::write_entry::MAX_LENGTH {
         return SyscallResult::err(errno::EINVAL);
     }
@@ -1131,6 +1168,10 @@ fn h_rename(args: &[u64; 8]) -> SyscallResult {
 }
 
 fn h_fchmod(args: &[u64; 8]) -> SyscallResult {
+    #[cfg(feature="experimental-bottle-deposit")]
+    if let Some(Obj{loc:Loc::Deposit(id),..})=vfs::object(args[0] as i32){
+        return fd_result(super::deposit::chmod(id,args[1] as u16).map(|_|0));
+    }
     refuse_fd(args[0] as i32)
 }
 
@@ -1226,7 +1267,7 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 10, handler: h_unlink },
     Binding { number: 137, handler: h_rmdir },
     Binding { number: 128, handler: h_rename },
-    Binding { number: 136, handler: h_creates },
+    Binding { number: 136, handler: h_mkdir },
     Binding { number: 57, handler: h_creates },
     Binding { number: 9, handler: h_creates },
     Binding { number: 15, handler: h_chmod },
@@ -1393,4 +1434,59 @@ pub fn install() {
     // record's own: the build emits it, and a build-time check refuses an answer
     // that is not an error value of the table.
     const _: () = assert!(spec::DECISION_STEPS == 6);
+}
+
+fn h_mkdir(args:&[u64;8])->SyscallResult {
+    #[cfg(feature="experimental-bottle-deposit")]
+    {
+        let mut buf=[0;PATH_BUF];
+        let n=match path_from_user(args[0],&mut buf){Ok(n)=>n,Err(e)=>return SyscallResult::err(e)};
+        return match deposit_parent(vfs::cwd(),&buf[..n]){
+            Ok((id,name))=>fd_result(super::deposit::create(id,name,Kind::Dir,args[1] as u16).map(|_|0)),
+            Err(errno::EROFS)=>refuses_change(),
+            Err(e)=>SyscallResult::err(e),
+        };
+    }
+    #[cfg(not(feature="experimental-bottle-deposit"))]
+    h_creates(args)
+}
+#[cfg(feature="experimental-bottle-deposit")]
+fn deposit_parent(base:Loc,path:&[u8])->Result<(u8,&[u8]),i32>{
+    let end=path.iter().rposition(|&b|b!=b'/').ok_or(errno::EROFS)?+1;
+    let path=&path[..end];
+    let (dir,name)=match path.iter().rposition(|&b|b==b'/'){
+        Some(i)=>(vfs::resolve_at(base,&path[..(i+1)],true)?.loc,&path[i+1..]),
+        None=>(base,path),
+    };
+    if !tree::is_dir(dir){return Err(errno::ENOTDIR)}
+    match dir {Loc::Deposit(id)=>Ok((id,name)),_=>Err(errno::EROFS)}
+}
+#[cfg(feature="experimental-bottle-deposit")]
+fn deposit_existing(id:u8,flags:i32)->Result<u64,i32>{
+    if crate::syscall::credentials::current().user.effective!=0{return Err(errno::EACCES)}
+    use crate::abi::constants::open_flags::{O_DIRECTORY,O_CLOEXEC};
+    let access=flags as u32&spec::O_ACCMODE;
+    let trunc=flags&0x400!=0;
+    if access==3 || flags&!(3|0x200|0x400|0x800|O_DIRECTORY|O_CLOEXEC)!=0
+        || flags&0x800!=0 && flags&0x200==0 || trunc && access==0 {return Err(errno::EINVAL)}
+    if flags&0xa00==0xa00{return Err(errno::EEXIST)}
+    let obj=Obj::at(Loc::Deposit(id));
+    if flags&O_DIRECTORY!=0 && obj.kind!=Kind::Dir{return Err(errno::ENOTDIR)}
+    if obj.kind==Kind::Dir && access!=0{return Err(errno::EISDIR)}
+    let need=if access==0{4}else if access==1{2}else{6};
+    if !may_access(obj,need,false){return Err(errno::EACCES)}
+    let fd=vfs::open_with_flags(obj,access,u32::from(flags&O_CLOEXEC!=0))?;
+    if trunc{super::deposit::truncate(id);}
+    Ok(fd as u64)
+}
+#[cfg(feature="experimental-bottle-deposit")]
+fn deposit_open(dir:u8,name:&[u8],flags:i32,mode:u16)->Result<u64,i32>{
+    use crate::abi::constants::open_flags::{O_DIRECTORY,O_CLOEXEC};
+    let access=flags as u32&spec::O_ACCMODE;
+    if access==3 || flags&!(3|0x200|0x400|0x800|O_CLOEXEC|O_DIRECTORY)!=0
+        || flags&0x400!=0 && access==0 {return Err(errno::EINVAL)}
+    if flags&O_DIRECTORY!=0{return Err(errno::ENOENT)}
+    vfs::ensure_available_open()?;
+    let obj=super::deposit::create(dir,name,Kind::File,mode)?;
+    vfs::open_with_flags(obj,access,u32::from(flags&O_CLOEXEC!=0)).map(|fd|fd as u64)
 }

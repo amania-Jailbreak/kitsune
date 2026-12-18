@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [features]
 quiet-payload = []
+experimental-bottle-deposit = []
 
 [profile.dev]
 panic = "abort"
