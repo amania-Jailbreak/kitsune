@@ -287,22 +287,27 @@ Stream *fdopen(int fd, const char *mode) {
 }
 
 Stream *fopen(const char *path, const char *mode) {
-    if (!mode || mode[0] != 'r'
+    if (!mode || (mode[0] != 'r' && mode[0] != 'w')
         || (mode[1] && (mode[1] != 'b' || mode[2]))) {
         *__error() = RT_EINVAL;
         return 0;
     }
     Stream *s = vacant_stream();
     if (!s) return 0;
-    const int fd = open(path,0);
+    const unsigned access = mode[0]=='r' ? READ : WRITE;
+    /* Darwin O_WRONLY|O_CREAT|O_TRUNC. The kernel applies umask and
+     * checks whether the backing store can perform the write. */
+    enum { DARWIN_WRITE_CREATE_TRUNCATE = 1 | 0x200 | 0x400 };
+    const int fd = access==READ ? open(path,0)
+                                : open(path,DARWIN_WRITE_CREATE_TRUNCATE,0666);
     if (fd<0) return 0;
     if (fd>32767) { (void)close(fd); *__error()=RT_EOVERFLOW; return 0; }
-    return attach_stream(s,fd,READ);
+    return attach_stream(s,fd,access);
 }
 
 #ifdef __APPLE__
 /* The extension-name import shares the C prototype. Its file-open support
- * is the same read-only subset as this runtime's ordinary fopen. */
+ * is the same r/rb and w/wb subset as ordinary fopen. */
 Stream *kitsune_fopen_ext(const char *, const char *) __asm__("_fopen$DARWIN_EXTSN");
 Stream *kitsune_fopen_ext(const char *path,const char *mode) {
     return fopen(path,mode);

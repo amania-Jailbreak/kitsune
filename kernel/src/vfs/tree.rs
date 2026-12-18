@@ -95,6 +95,10 @@ pub enum Loc {
     TmpRoot,
     #[cfg(feature="experimental-tmpfs")]
     TmpFile(u8),
+    #[cfg(feature="experimental-tmpfs")]
+    TmpDir(u8),
+    #[cfg(feature="experimental-tmpfs")]
+    TmpLink(u8),
     /// A node of the reserved surface.
     Reserved(Res),
 }
@@ -240,9 +244,24 @@ pub fn path_of(loc: Loc, out: &mut [u8; spec::PATH_MAX]) -> Option<usize> {
         #[cfg(feature="experimental-tmpfs")]
         Loc::TmpRoot => { if !put(b"/tmp",&mut n) { return None; } }
         #[cfg(feature="experimental-tmpfs")]
-        Loc::TmpFile(id) => {
-            let name=super::tmpfs::name(id)?;
-            if !put(b"/tmp/",&mut n)||!put(name.as_bytes(),&mut n){return None;}
+        Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id) => {
+            let mut parts=[0u8;super::tmpfs::FILES];
+            let mut used=0;
+            let mut current=id;
+            loop {
+                *parts.get_mut(used)?=current;
+                used+=1;
+                match super::tmpfs::parent_of(current) {
+                    Loc::TmpRoot=>break,
+                    Loc::TmpDir(parent)=>current=parent,
+                    _=>return None,
+                }
+            }
+            if !put(b"/tmp",&mut n){return None;}
+            for &part in parts[..used].iter().rev(){
+                let name=super::tmpfs::name(part)?;
+                if !put(b"/",&mut n)||!put(name.as_bytes(),&mut n){return None;}
+            }
         }
         Loc::Dir { lodestar, depth } => {
             let node = spec::PLACED.get(lodestar as usize)?;
@@ -341,7 +360,7 @@ pub fn identity(loc: Loc) -> u64 {
     #[cfg(feature="experimental-tmpfs")]
     match loc {
         Loc::TmpRoot => return 1,
-        Loc::TmpFile(id) => return super::tmpfs::inode(id),
+        Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id) => return super::tmpfs::inode(id),
         _ => {}
     }
     let mut path = [0u8; spec::PATH_MAX];
@@ -360,9 +379,11 @@ pub fn kind_of(loc: Loc) -> Kind {
         Loc::Dir { .. } | Loc::Volumes | Loc::DiskRoot => Kind::Dir,
         Loc::DiskFile(_) => Kind::File,
         #[cfg(feature="experimental-tmpfs")]
-        Loc::TmpRoot => Kind::Dir,
+        Loc::TmpRoot|Loc::TmpDir(_) => Kind::Dir,
         #[cfg(feature="experimental-tmpfs")]
         Loc::TmpFile(_) => Kind::File,
+        #[cfg(feature="experimental-tmpfs")]
+        Loc::TmpLink(_) => Kind::Link,
         Loc::Placed(index) => {
             if matches!(spec::PLACED[index as usize].path, "/dev/null" | "/dev/tty") {
                 Kind::Char
@@ -417,7 +438,7 @@ pub fn parent(dir: Loc) -> Loc {
         #[cfg(feature="experimental-tmpfs")]
         Loc::TmpRoot => ROOT,
         #[cfg(feature="experimental-tmpfs")]
-        Loc::TmpFile(_) => Loc::TmpRoot,
+        Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id) => super::tmpfs::parent_of(id),
         Loc::Volumes => ROOT,
         Loc::DiskRoot => Loc::Volumes,
         Loc::DiskFile(_) => Loc::DiskRoot,
@@ -496,9 +517,21 @@ pub fn data(loc: Loc) -> Option<&'static [u8]> {
     }
 }
 
+pub(super) fn with_link_target<R>(loc:Loc,visit:impl FnOnce(&[u8])->R)->Option<R>{
+    #[cfg(feature="experimental-tmpfs")]
+    if let Loc::TmpLink(id)=loc {return super::tmpfs::with_target(id,visit);}
+    data(loc).map(visit)
+}
+pub(super) fn is_tmp_link(_loc:Loc)->bool{
+    #[cfg(feature="experimental-tmpfs")]
+    {matches!(_loc,Loc::TmpLink(_))}
+    #[cfg(not(feature="experimental-tmpfs"))]
+    false
+}
+
 pub(super) fn content_size(loc: Loc) -> u64 {
     #[cfg(feature="experimental-tmpfs")]
-    if let Loc::TmpFile(id)=loc { return super::tmpfs::len(id); }
+    if let Loc::TmpFile(id)|Loc::TmpLink(id)=loc { return super::tmpfs::len(id); }
     if let Loc::DiskFile(slot) = loc { return disk::size(slot).unwrap_or(0); }
     data(loc).map_or(0, |d| d.len() as u64)
 }
@@ -578,9 +611,9 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
             disk::find(name).map_or(Found::Missing, |slot| Found::Obj(Obj::at(Loc::DiskFile(slot))))
         }
         #[cfg(feature="experimental-tmpfs")]
-        Loc::TmpRoot => super::tmpfs::find(name).map_or(Found::Missing,|id|Found::Obj(Obj::at(Loc::TmpFile(id)))),
+        Loc::TmpRoot|Loc::TmpDir(_) => super::tmpfs::find(dir,name).map_or(Found::Missing,|id|Found::Obj(Obj::at(super::tmpfs::location(id)))),
         #[cfg(feature="experimental-tmpfs")]
-        Loc::TmpFile(_) => Found::Missing,
+        Loc::TmpFile(_)|Loc::TmpLink(_) => Found::Missing,
         Loc::DiskFile(_) => Found::Missing,
         Loc::Reserved(Res::Root) => {
             if name == spec::CAPABILITIES_NAME {
@@ -769,12 +802,12 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
             Some(Entry { name, obj: Obj::at(loc), ino: identity(loc) })
         }
         #[cfg(feature="experimental-tmpfs")]
-        Loc::TmpRoot => super::tmpfs::nth(want).map(|(id,name)|{
-            let loc=Loc::TmpFile(id);
+        Loc::TmpRoot|Loc::TmpDir(_) => super::tmpfs::nth(dir,want).map(|(id,name)|{
+            let loc=super::tmpfs::location(id);
             Entry{name,obj:Obj::at(loc),ino:identity(loc)}
         }),
         #[cfg(feature="experimental-tmpfs")]
-        Loc::TmpFile(_) => None,
+        Loc::TmpFile(_)|Loc::TmpLink(_) => None,
         Loc::DiskFile(_) => None,
         Loc::Reserved(Res::Root) => {
             let (leaf, res) = if want == 0 {
@@ -844,7 +877,9 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
 /// no second name for either.
 pub fn nlink(loc: Loc) -> u16 {
     #[cfg(feature="experimental-tmpfs")]
-    if let Loc::TmpFile(id)=loc { return super::tmpfs::links(id); }
+    if let Loc::TmpFile(id)|Loc::TmpLink(id)=loc { return super::tmpfs::links(id); }
+    #[cfg(feature="experimental-tmpfs")]
+    if matches!(loc,Loc::TmpDir(_)) && !super::tmpfs::linked_dir(loc) { return 0; }
     if !is_dir(loc) {
         return 1;
     }

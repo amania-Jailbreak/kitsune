@@ -74,7 +74,7 @@ int main(void) {
     p_clearerr(f);
     CHECK(p_close(p_fileno(f)) == 0 && p_fgetc(f) == -1
         && p_ferror(f) && !p_feof(f) && *e == RT_EBADF && p_fclose(f) == -1, 46);
-    CHECK(!p_fopen(path, "w") && *e == RT_EINVAL, 46);
+    CHECK(!p_fopen(path, "a+") && *e == RT_EINVAL, 46);
     CHECK(p_fread(got, (size)-1, 2, in) == 0 && *e == RT_EOVERFLOW && p_ferror(in), 47);
     p_clearerr(in);
     CHECK(p_fputs("kitsune stdio: INPUT PASS\n", out) >= 0, 48);
