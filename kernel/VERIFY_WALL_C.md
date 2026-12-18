@@ -906,12 +906,12 @@ the required behaviour (`reading.premise`), not a missing line.
 | VF1-1 | `the root opens by name: value N carry false`, `N >= 0` | `vfs/ops.rs`, `open_path`: answer `ENOENT` when `path == b"/"` |
 | VF1-2 | `mode` masked `0x4000` | `vfs/ops.rs`, `publish`: `st_mode: spec::S_IFREG \| permissions(..)` |
 | VF1-3 | `value` greater than 0 | `vfs/ops.rs`, `h_getdirentries`: answer `ok(0)` for the first call |
-| VF1-4 | `inode 0x…` equal to `from the enumeration Some(0x…)` | `vfs/ops.rs`, `h_openat`: use `vfs::cwd()` instead of `dir.loc` |
-| VF1-5 | both values `>= 0` | `vfs/ops.rs`, `open_path`: refuse when `path[0] != b'/'` |
-| VF1-6 | `-> 2 carry true` | `vfs/mod.rs`, `resolve`: resolve a relative path from `tree::ROOT` |
+| VF1-4 | the inode of D obtained by openat + fstat equals the inode from enumeration | return the base directory itself instead of the named directory |
+| VF1-5 | openat(D, F) succeeds for a listed file absent at root; openat with an absolute path succeeds | use the current directory instead of the supplied descriptor in h_openat |
+| VF1-6 | relative open(D) succeeds, relative open(F) answers ENOENT; no chdir occurred | resolve the path-form open from the most recently visited directory instead of cwd |
 | VF2-1 | `'.' Some((1, 4)) '..' Some((1, 4)) '.vfs' Some((1, 4))` | `vfs/tree.rs`, `entry_at`: return `None` for ordinals 0 and 1 |
 | VF2-2 | `the set of 8 name(s) equals the 5 the build placed plus …` | `vfs/tree.rs`, `entry_at`: skip the dedupe of a repeated component |
-| VF2-3 | `error 0`, `last call N byte(s)` with `N % 8 == 0` | `vfs/ops.rs`, `h_getdirentries`: write `reclen - 1` bytes for the last record |
+| VF2-3 | ordinary and small-buffer passes reach EOF without error; both write only whole, initialized records; the small pass takes multiple calls and returns the whole set | write one byte less than the record length, or return EINVAL instead of ending a nonempty batch |
 | VF2-4 | `lseek(0) -> 0` and equal record counts | `vfs/mod.rs`, `seek`: ignore a directory descriptor's `0`/`SEEK_SET` |
 | VF2-5 | the reserved name opens and enumerates 4 records | `vfs/tree.rs`, `lookup`: return `Missing` for `VFS_ROOT_NAME` |
 | VF2-6 | the capability directory holds 2 names | `vfs/tree.rs`, `lookup` (`Res::Root`): answer `Missing` for `CAPABILITIES_NAME` |
@@ -940,10 +940,10 @@ the required behaviour (`reading.premise`), not a missing line.
 | VF7-4 | `a flush of an unchanged object answers 0: 0` | `vfs/ops.rs`, `h_fsync`: answer `EROFS` |
 | VF7-5 | `answers 2 (-1), and the file states "1"` | `vfs/tree.rs`, `lookup`: compare names case-insensitively |
 | VF8-1 | `value 0x…` a multiple of `0x4000`, `carry false` | `vfs/ops.rs`, `map_place`: pass `align = 0` to `vm::map_region` |
-| VF8-2 | `true / true / true` | `vfs/ops.rs`, `map_place`: skip the copy of the content |
+| VF8-2 | the head agrees with read; the byte at EOF−1 equals the build input and the last byte of the file granule is readable and zero | unback pages after rounding EOF to a hardware granule rather than the file granule |
 | VF8-3 | `the mapping survives close (0) and still reads the same bytes` | `vfs/ops.rs`, `h_close`: `vm::unmap` the frames the descriptor backed |
 | VF8-4 | `answers 13` | `vfs/ops.rs`, `map_file`: drop the `PROT_WRITE`/`MAP_SHARED` check |
-| VF8-5 | `an offset of 1 answers 22 and nothing was rounded` | `vfs/ops.rs`, `map_file`: `pos & !(MMAP_OFFSET_ALIGN - 1)` instead of a refusal |
+| VF8-5 | a fresh valid descriptor with offset 1 answers EINVAL | round the offset down and map the wrong bytes |
 
 ### 8.3 The premises, and the exact wording of a failed one
 
