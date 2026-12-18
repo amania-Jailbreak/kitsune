@@ -65,7 +65,7 @@ fn h_write(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     if !crate::vfs::is_open(fd) { return SyscallResult::err(errno::EBADF); }
     if crate::vfs::tcp_endpoint(fd) {
-        return crate::drivers::virtio_net::tcp::write(args[1], args[2]);
+        return crate::drivers::virtio_net::tcp::write(args[1], args[2], crate::vfs::tcp_nonblocking(fd));
     }
     if crate::vfs::is_console_endpoint(fd) {
         return if crate::vfs::tty_writable(fd) {
@@ -139,7 +139,7 @@ fn h_read(args: &[u64; 8]) -> SyscallResult {
     let nbyte = args[2];
     if !crate::vfs::is_open(fd) { return SyscallResult::err(errno::EBADF); }
     if crate::vfs::tcp_endpoint(fd) {
-        return crate::drivers::virtio_net::tcp::read(args[1], args[2]);
+        return crate::drivers::virtio_net::tcp::read(args[1], args[2], crate::vfs::tcp_nonblocking(fd));
     }
     if crate::vfs::is_console_endpoint(fd) {
         return if crate::vfs::tty_readable(fd) {

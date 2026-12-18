@@ -353,14 +353,18 @@ pub fn create_pipe() -> Result<(i32, i32), i32> {
 
 const PIPE_NONBLOCK: u32 = crate::abi::constants::open_flags::O_NONBLOCK as u32;
 
+pub(crate) fn tcp_nonblocking(fd:i32)->bool {
+    tcp_endpoint(fd) && pipe_nonblocking(fd)
+}
+
 pub(crate) fn pipe_nonblocking(fd: i32) -> bool {
     status_flags(fd).is_ok_and(|flags| flags & PIPE_NONBLOCK != 0)
 }
 
-fn set_pipe_status(fd: i32, flags: u64) -> Result<(), i32> {
+fn set_pollable_status(fd: i32, flags: u64) -> Result<(), i32> {
     let id = index_of(fd).ok_or(errno::EBADF)?;
     let file = &mut table()[id];
-    if file.pipe.is_none() || flags & !u64::from(PIPE_NONBLOCK | spec::O_ACCMODE) != 0 {
+    if (file.pipe.is_none() && !file.tcp) || flags & !u64::from(PIPE_NONBLOCK | spec::O_ACCMODE) != 0 {
         return Err(errno::ENOTSUP);
     }
     file.status = (file.status & !PIPE_NONBLOCK) | (flags as u32 & PIPE_NONBLOCK);

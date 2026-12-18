@@ -15,19 +15,20 @@ const RST: u8 = 4;
 const PSH: u8 = 8;
 const FIN: u8 = 1;
 
-struct Slot { held: bool, flow: Option<Flow>, failure: Option<i32>, connect_error: bool }
-static mut SLOT: Slot = Slot { held: false, flow: None, failure: None, connect_error:false };
+struct Slot { held: bool, flow: Option<Flow>, failure: Option<i32>, connect_error: bool, pending: Option<Pending>, socket_error: Option<i32>, connect_ready: bool }
+static mut SLOT: Slot = Slot { held: false, flow: None, failure: None, connect_error:false, pending:None, socket_error:None, connect_ready:false };
 fn slot() -> &'static mut Slot {
     // Networking and descriptor operations are serialized by the single boot
     // CPU's syscall path. No timer/packet IRQ manipulates this state.
     unsafe { &mut *core::ptr::addr_of_mut!(SLOT) }
 }
 pub(super) fn enabled() -> bool { admin::enabled() && option_env!("KITSUNE_TCP_ACTIVE") == Some("1") }
-pub(crate) fn allows(n: u32) -> bool { enabled() && matches!(n,98|134) }
+pub(crate) fn allows(n: u32) -> bool { enabled() && matches!(n,98|118|134) }
 pub(crate) fn install() {
     if enabled() {
         assert!(!has_bsd(98) && !has_bsd(134));
         register_bsd(98,connect);
+        register_bsd(118,getsockopt);
         register_bsd(134,shutdown);
     }
 }
@@ -55,7 +56,7 @@ pub(crate) fn release() {
             });
         }
     }
-    *s=Slot { held:false,flow:None,failure:None, connect_error:false };
+    *s=Slot { held:false,flow:None,failure:None, connect_error:false, pending:None, socket_error:None, connect_ready:false };
 }
 
 struct Flow {
@@ -72,6 +73,7 @@ struct Flow {
     peer_fin: bool,
     data: [u8;MAX],
     count: usize,
+    flight_started: Option<u64>,
 }
 struct Segment<'a> { seq:u32, ack:u32, flags:u8, window:u16, mss:Option<u16>, body:&'a [u8] }
 fn dword(d:&[u8],i:usize)->u32 { u32::from_be_bytes(d[i..i+4].try_into().expect("TCP bounds checked")) }
@@ -146,6 +148,7 @@ impl Flow {
            self.peer_fin && (!s.body.is_empty()||s.flags&FIN!=0)
         {return Ok(());}
         self.una=s.ack;
+        if self.una==self.nxt{self.flight_started=None;}
         self.win=s.window as usize;
         let n=s.body.len();
         if n!=0 {
@@ -166,6 +169,12 @@ impl Flow {
         }
         Ok(())
     }
+    fn scan(&mut self,nic:&mut Nic)->Result<(),i32>{
+        let mut frame=[0;FRAME];
+        for _ in 0..8{self.pump(nic,&mut frame)?;}
+        if self.flight_started.is_some_and(expired){return Err(errno::ETIMEDOUT)}
+        Ok(())
+    }
     fn wait(&mut self,nic:&mut Nic,ready:impl Fn(&Self)->bool)->Result<bool,i32>{
         if ready(self) {return Ok(true);}
         let mut error=None; let mut frame=[0;FRAME];
@@ -181,6 +190,7 @@ impl Flow {
 fn connect(a:&[u64;8])->SyscallResult {
     udp::done((|| {
         fd_ok(a[0])?;
+        if slot().pending.is_some(){return Err(errno::EALREADY)}
         if slot().flow.is_some() {return Err(errno::EISCONN);}
         let remote=udp::address(a[1],a[2])?;
         if remote.port==0 {return Err(errno::EINVAL);}
@@ -190,13 +200,27 @@ fn connect(a:&[u64;8])->SyscallResult {
         let port=49152+(get16(&random,4)&16383);
         let isn=dword(&random,0);
         virtio_rng::erase(&mut random);
+        if vfs::tcp_nonblocking(a[0] as i32) {
+            let pending=admin::with_interface(|d|{
+                let (ip,hop)=d.next_hop(remote.ip)?;
+                d.link()?;
+                d.arp_start(hop)?;
+                Ok(Pending{flow:Flow{local:Address{ip,port},remote,next_hop:hop,remote_mac:[0;6],
+                    una:isn,nxt:isn.wrapping_add(1),rcv:0,win:0,peer_mss:536,
+                    write_fin:false,peer_fin:false,data:[0;MAX],count:0,flight_started:None},
+                    syn:false,start:crate::arch::cpu::cntpct_el0()})
+            })?;
+            let s=slot();
+            s.pending=Some(pending);s.connect_error=false;s.socket_error=None;s.connect_ready=false;
+            return Err(errno::EINPROGRESS)
+        }
         let flow=admin::with_interface(|d| {
             let (ip,hop)=d.next_hop(remote.ip)?;
             let mac=d.resolve(hop).map_err(|e|if e==errno::ETIMEDOUT{errno::EHOSTUNREACH}else{e})?;
             d.link()?;
             let mut f=Flow { local:Address{ip,port},remote,next_hop:hop,remote_mac:mac,
                 una:isn,nxt:isn.wrapping_add(1),rcv:0,win:0,peer_mss:536,
-                write_fin:false,peer_fin:false,data:[0;MAX],count:0 };
+                write_fin:false,peer_fin:false,data:[0;MAX],count:0,flight_started:None };
             f.emit(&mut d.nic,SYN,isn,&[])?;
             let mut frame=[0;FRAME];let mut failure=None;let mut accepted=false;
             bounded(||{
@@ -226,9 +250,9 @@ fn connect(a:&[u64;8])->SyscallResult {
             Ok(f)
         });
         match flow {
-            Ok(flow)=>{slot().flow=Some(flow);slot().connect_error=false;}
+            Ok(flow)=>{slot().flow=Some(flow);slot().connect_error=false;slot().socket_error=None;}
             Err(error)=>{
-                slot().connect_error=true;
+                slot().connect_error=true;slot().socket_error=Some(error);
                 return Err(error);
             }
         }
@@ -238,17 +262,24 @@ fn connect(a:&[u64;8])->SyscallResult {
 fn use_flow<T>(handle:impl FnOnce(&mut Flow,&mut Interface)->Result<T,i32>)->Result<T,i32>{
     let s=slot();
     if let Some(e)=s.failure {return Err(e);}
+    if s.pending.is_some(){return Err(errno::EAGAIN)}
     let f=s.flow.as_mut().ok_or(errno::ENOTCONN)?;
     let r=admin::with_interface(|d|{f.route(d)?;handle(f,d)});
     if matches!(r,Err(errno::ECONNRESET|errno::ENETRESET|errno::EIO|errno::ETIMEDOUT)){
-        s.failure=r.as_ref().err().copied();
+        s.failure=r.as_ref().err().copied();s.socket_error=s.failure;
     }
     r
 }
-pub(crate) fn write(addr:u64,count:u64)->SyscallResult {
+pub(crate) fn write(addr:u64,count:u64,nonblock:bool)->SyscallResult {
     udp::done(use_flow(|f,d| {
         if f.write_fin {return Err(errno::EPIPE);}
         if count==0 {return Ok(0);}
+        if nonblock {
+            f.scan(&mut d.nic)?;
+            if f.una!=f.nxt||f.win==0{return Err(errno::EAGAIN)}
+        } else if f.una!=f.nxt && !f.wait(&mut d.nic,|f|f.una==f.nxt)?{
+            return Err(errno::ETIMEDOUT)
+        }
         if f.win==0&&!f.wait(&mut d.nic,|f|f.win!=0)?{return Err(errno::EAGAIN);}
         let n=count.min(MAX.min(f.win).min(f.peer_mss) as u64) as usize;
         let mut data=[0;MAX];
@@ -256,16 +287,21 @@ pub(crate) fn write(addr:u64,count:u64)->SyscallResult {
         f.route(d)?;
         let start=f.nxt;f.nxt=f.nxt.wrapping_add(n as u32);
         f.emit(&mut d.nic,ACK|PSH,start,&data[..n])?;
-        if !f.wait(&mut d.nic,|f|f.una==f.nxt)?{return Err(errno::ETIMEDOUT);}
+        if nonblock {
+            f.flight_started=Some(crate::arch::cpu::cntpct_el0());
+        } else if !f.wait(&mut d.nic,|f|f.una==f.nxt)? {return Err(errno::ETIMEDOUT);}
         Ok(n as u64)
     }))
 }
-pub(crate) fn read(addr:u64,count:u64)->SyscallResult {
+pub(crate) fn read(addr:u64,count:u64,nonblock:bool)->SyscallResult {
     udp::done(use_flow(|f,d| {
         if count==0 {return Ok(0);}
         let cap=count.min(MAX as u64);
         if !range_has(addr,cap,Access::ReadWrite){return Err(errno::EFAULT);}
-        if !f.wait(&mut d.nic,|f|f.count!=0||f.peer_fin)?{return Err(errno::EAGAIN);}
+        if nonblock{
+            f.scan(&mut d.nic)?;
+            if f.count==0&&!f.peer_fin{return Err(errno::EAGAIN)}
+        } else if !f.wait(&mut d.nic,|f|f.count!=0||f.peer_fin)?{return Err(errno::EAGAIN);}
         f.route(d)?;
         let n=f.count.min(cap as usize);
         if n==0 {return Ok(0);}
@@ -282,6 +318,9 @@ fn shutdown(a:&[u64;8])->SyscallResult {
         fd_ok(a[0])?;
         if a[1] as i32!=1{return Err(errno::EOPNOTSUPP);}
         use_flow(|f,d| {
+            if !f.write_fin && f.una!=f.nxt && !f.wait(&mut d.nic,|f|f.una==f.nxt)? {
+                return Err(errno::ETIMEDOUT);
+            }
             if !f.write_fin {
                 f.write_fin=true;
                 let seq=f.nxt;f.nxt=f.nxt.wrapping_add(1);
@@ -297,16 +336,82 @@ fn shutdown(a:&[u64;8])->SyscallResult {
 // shares the receive/ACK path with read/write; it never waits for a datagram.
 pub(crate) fn poll(events:u16)->Result<u16,i32>{
     if !enabled() || !slot().held {return Err(errno::ENOTSUP)}
+    drive_pending();
     if slot().failure.is_some(){return Ok(0x8)} // POLLERR
     if slot().flow.is_none(){return Ok(if slot().connect_error {0x8} else {0})}
+    let connect_ready=slot().connect_ready;
     let result=use_flow(|f,d| {
-        let mut frame=[0;FRAME];
-        for _ in 0..8 { f.pump(&mut d.nic,&mut frame)?; }
+        f.scan(&mut d.nic)?;
         let mut ready=0;
         if f.count!=0||f.peer_fin {ready|=events&0x41;} // data or read EOF
-        if !f.write_fin && f.una==f.nxt && f.win!=0 {ready|=events&0x4;}
+        if connect_ready || !f.write_fin && f.una==f.nxt && f.win!=0 {ready|=events&0x4;}
         if f.peer_fin&&f.write_fin&&f.una==f.nxt{ready|=0x10;}
         Ok(ready)
     });
     if slot().failure.is_some(){Ok(0x8)}else{result}
+}
+
+struct Pending { flow:Flow, syn:bool, start:u64 }
+fn expired(start:u64)->bool{
+    crate::arch::cpu::cntpct_el0().wrapping_sub(start)>=crate::arch::cpu::ticks_per_ms().saturating_mul(500)
+}
+// The application drives readiness with poll; a single call scans a bounded
+// batch of device completions and never waits on a peer.
+fn drive_pending(){
+    let Some(mut p)=slot().pending.take() else{return};
+    let r=admin::with_interface(|d| {
+        p.flow.route(d)?;
+        if expired(p.start){return Err(if p.syn{errno::ETIMEDOUT}else{errno::EHOSTUNREACH})}
+        if !p.syn {
+            for _ in 0..8 {
+                if let Some(mac)=d.arp_step(p.flow.next_hop)? {
+                    p.flow.remote_mac=mac;
+                    p.flow.emit(&mut d.nic,SYN,p.flow.una,&[])?;
+                    p.syn=true;p.start=crate::arch::cpu::cntpct_el0();
+                    break;
+                }
+            }
+            return Ok(false)
+        }
+        let mut frame=[0;FRAME];
+        for _ in 0..8{
+            let Some(n)=d.nic.rx(&mut frame).map_err(admin::device_error)? else{break};
+            let Some(seg)=p.flow.segment(&d.nic,&frame[..n]) else{
+                udp::ingest(p.flow.local.ip,d.nic.mac,&frame[..n]);continue
+            };
+            if seg.ack!=p.flow.nxt||!seg.body.is_empty(){continue}
+            if seg.flags==RST|ACK{return Err(errno::ECONNREFUSED)}
+            if seg.flags!=SYN|ACK{continue}
+            p.flow.rcv=seg.seq.wrapping_add(1);p.flow.una=p.flow.nxt;
+            p.flow.win=seg.window as usize;p.flow.peer_mss=seg.mss.unwrap_or(536) as usize;
+            p.flow.emit(&mut d.nic,ACK,p.flow.nxt,&[])?;
+            return Ok(true)
+        }
+        Ok(false)
+    });
+    let s=slot();
+    match r {
+        Ok(true)=>{s.flow=Some(p.flow);s.connect_ready=true;}
+        Ok(false)=>s.pending=Some(p),
+        Err(e)=>{s.connect_error=true;s.socket_error=Some(e)}
+    }
+}
+// Darwin SOL_SOCKET/SO_ERROR publishes an int with a 32-bit socklen_t.
+fn getsockopt(a:&[u64;8])->SyscallResult{
+    udp::done((||{
+        fd_ok(a[0])?;
+        if a[1] as i32!=0xffff || a[2] as i32!=0x1007{return Err(errno::ENOPROTOOPT)}
+        let mut size=[0;4];
+        if !range_has(a[4],4,Access::ReadWrite) || !admin::read(a[4],&mut size) ||
+           !range_has(a[3],4,Access::ReadWrite){return Err(errno::EFAULT)}
+        if u32::from_le_bytes(size)<4 || a[3].abs_diff(a[4])<4{return Err(errno::EINVAL)}
+        drive_pending();
+        if slot().pending.is_some(){return Err(errno::EINPROGRESS)}
+        let error=slot().socket_error.unwrap_or(0);
+        if !admin::write(a[3],&error.to_le_bytes())||!admin::write(a[4],&4u32.to_le_bytes()){
+            return Err(errno::EFAULT)
+        }
+        slot().socket_error=None;slot().connect_ready=false;
+        Ok(0)
+    })())
 }

@@ -13,7 +13,7 @@ for fixture, path in ((True, "sbin/launchd"), (False, "usr/libexec/tcp-stream-gu
     src = Path(__file__).with_name("tcp_stream_guest.c")
     cmd = [os.getenv("CLANG", "clang"), "--target=arm64-apple-macos11", "-march=armv8-a",
            "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector"]
-    subprocess.run(cmd + (["-DTCP_BOOT"] if fixture else []) + ["-c", src, "-o", obj], check=True)
+    subprocess.run(cmd + (["-DTCP_BOOT"] if fixture else (["-DTCP_NONBLOCK"] if os.getenv("TCP_NONBLOCK")=="1" else [])) + ["-c", src, "-o", obj], check=True)
     elf = root / "rootfs" / path
     elf.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([os.getenv("LD64", "ld64.lld"), "-arch", "arm64", "-platform_version", "macos",

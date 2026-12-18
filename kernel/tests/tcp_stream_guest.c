@@ -24,6 +24,22 @@ static int readiness(U fd,short events,short wanted){
     return ok(s(230,P(&p),1,0,0,0,0),wanted?1:0)&&p.revents==wanted;
 }
 static int equal(const B *x,const char *p,unsigned n){for(unsigned i=0;i<n;i++)if(x[i]!=(B)p[i])return 0;return 1;}
+#ifdef TCP_NONBLOCK
+static short await_events(U fd,short mask){
+    struct Pollfd p={(int)fd,mask,0};
+    for(unsigned i=0;i<100000;i++){
+        struct Ret r=s(230,P(&p),1,0,0,0,0);
+        if(r.c)return -1;
+        if(r.n==1)return p.revents;
+        for(unsigned j=0;j<1500;j++) __asm__ volatile("yield");
+    }
+    return -2;
+}
+static int so_error(U fd){
+    int value=-1;unsigned len=4;
+    return ok(s(118,fd,0xffff,0x1007,P(&value),P(&len),0),0)&&len==4?value:-1;
+}
+#endif
 #ifdef TCP_BOOT
 __attribute__((noreturn)) void probe(void) {
     B cfg[8]={1,1,24,0,192,0,2,2};
@@ -43,7 +59,27 @@ __attribute__((noreturn)) void probe(void) {
     need(!fd.c&&err(s(97,2,1,6,0,0,0),55),50);
     need(err(s(3,fd.n,P(data),1,0,0,0),57),51);
     need(readiness(fd.n,5,0),65);
+#ifdef TCP_NONBLOCK
+    struct Ret fl=s(92,fd.n,3,0,0,0,0);
+    need(!fl.c&&ok(s(92,fd.n,4,fl.n|4,0,0,0),0)&&ok(s(92,fd.n,3,0,0,0,0),fl.n|4),72);
+#endif
     struct Ret open=s(98,fd.n,P(target),sizeof(target),0,0,0);
+#ifdef TCP_NONBLOCK
+    if(err(open,36)){
+        need(err(s(98,fd.n,P(target),sizeof(target),0,0,0),37),73);
+        need(err(s(3,fd.n,P(data),1,0,0,0),35),74);
+        short events=await_events(fd.n,4);
+        need(events==4||events==8,75);
+        unsigned no_consume=4;
+        need(err(s(118,fd.n,0xffff,0x1007,1,P(&no_consume),0),14),80);
+        int result=so_error(fd.n);
+        need(result>=0&&so_error(fd.n)==0,76);
+        need((events==4)==(result==0),77);
+        open=(struct Ret){.c=result!=0,.n=(U)result};
+        if(!result) need(err(s(3,fd.n,P(data),1,0,0,0),35),78);
+        say("tcp-nonblock: EINPROGRESS, EALREADY, EAGAIN and SO_ERROR PASS\n");
+    }
+#endif
     if(err(open,19)||err(open,61)||err(open,60)){
         if(open.n!=19)need(readiness(fd.n,0,8),66);
         need(err(s(4,fd.n,P(msg),sizeof(msg)-1,0,0,0),57)&&ok(s(6,fd.n,0,0,0,0,0),0),52);
@@ -56,7 +92,13 @@ __attribute__((noreturn)) void probe(void) {
     need(readiness(fd.n,5,4),67);
     need(err(s(4,fd.n,1,4,0,0,0),14),54);
     need(ok(s(4,fd.n,P(msg),sizeof(msg)-1,0,0,0),sizeof(msg)-1),55);
+#ifdef TCP_NONBLOCK
+    need(err(s(4,fd.n,P(msg),1,0,0,0),35),81);
+#endif
     need(err(s(3,fd.n,1,4,0,0,0),14),56);
+#ifdef TCP_NONBLOCK
+    need(await_events(fd.n,1)==1,79);
+#endif
     need(ok(s(3,fd.n,P(data),5,0,0,0),5)&&equal(data,expected,5),57);
     need(readiness(fd.n,5,1),68);
     need(ok(s(3,fd.n,P(data),sizeof(data),0,0,0),sizeof(expected)-1-5)&&
@@ -64,6 +106,10 @@ __attribute__((noreturn)) void probe(void) {
     need(readiness(fd.n,5,0),69);
     struct Ret dup=s(41,fd.n,0,0,0,0,0);
     need(!dup.c&&ok(s(6,fd.n,0,0,0,0,0),0),59);
+#ifdef TCP_NONBLOCK
+    struct Ret inherited=s(92,dup.n,3,0,0,0,0);
+    need(!inherited.c&&(inherited.n&4),82);
+#endif
     struct Ret shut=s(134,dup.n,1,0,0,0,0);
     if(err(shut,54)){
         need(err(s(3,dup.n,P(data),sizeof(data),0,0,0),54),60);
