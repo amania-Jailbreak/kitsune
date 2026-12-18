@@ -13,7 +13,9 @@ from make_hfs_el0_probe import SECTOR, be16, be32, record, blocks
 TOTAL = 512
 
 
-def make_volume(seed, files, no_execute=0):
+def make_volume(seed, files, no_execute=(), directories=None):
+    if directories is None:
+        directories = ((17, 2, "usr"), (18, 17, "lib"))
     b = bytearray(TOTAL * SECTOR)
     b[:len(seed)] = seed
     leaf = memoryview(b)[12 * SECTOR:20 * SECTOR]
@@ -28,7 +30,7 @@ def make_volume(seed, files, no_execute=0):
     # The original sentinel uses blocks 24 and 30; catalog/allocation metadata
     # occupies 0..20. Discard the seed's alternate volume header in this copy.
     b[126*SECTOR:128*SECTOR] = bytes(2*SECTOR)
-    nodes = [(17, 2, "usr", True, b""), (18, 17, "lib", True, b"")]
+    nodes = [(cnid, parent, name, True, b"") for cnid, parent, name in directories]
     nodes.extend(files)
     count = sum(not directory for _,_,_,directory,_ in nodes) + 1
     valence = {2: 1}
@@ -46,7 +48,7 @@ def make_volume(seed, files, no_execute=0):
             be16(data,42,0o40755)
         else:
             be16(data,2,2)
-            be16(data,42,0o100644 if cnid==no_execute else 0o100755)
+            be16(data,42,0o100644 if cnid in no_execute else 0o100755)
             n = blocks(contents)
             if not n or next_block+n>=TOTAL-2:
                 raise ValueError("bad synthetic file extent")
@@ -75,7 +77,7 @@ def make_volume(seed, files, no_execute=0):
         b[3*SECTOR+block//8] |= 0x80>>(block%8)
     h=2*SECTOR
     be32(b,h+32,count)
-    be32(b,h+36,2)
+    be32(b,h+36,len(directories))
     be32(b,h+44,TOTAL)
     be32(b,h+48,TOTAL-len(used))
     be32(b,h+64,max(n[0] for n in nodes)+1)
@@ -110,7 +112,7 @@ def main():
         ("bad-dyld", [main,corrupt,system]), ("missing-libsystem", [main,dyld]),
     ):
         (out/(name+".hfsplus")).write_bytes(make_volume(seed,entries))
-    (out/"nonexec-dyld.hfsplus").write_bytes(make_volume(seed,[main,dyld,system],no_execute=20))
+    (out/"nonexec-dyld.hfsplus").write_bytes(make_volume(seed,[main,dyld,system],no_execute=(20,)))
 
 
 if __name__ == "__main__":

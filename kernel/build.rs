@@ -4593,6 +4593,21 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
         Some(_) => panic!("{HFS_DYNAMIC_ENV}, if specified, must be 1"),
     };
     assert!(!hfs_dynamic || hfs_main.is_some(), "{HFS_DYNAMIC_ENV} requires {HFS_MAIN_ENV}");
+    const HFS_INIT_ENV: &str = "KITSUNE_HFSPLUS_INIT";
+    println!("cargo:rerun-if-env-changed={HFS_INIT_ENV}");
+    let hfs_init = match env::var_os(HFS_INIT_ENV).as_deref() {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(_) => panic!("{HFS_INIT_ENV}, if specified, must be 1"),
+    };
+    if hfs_init {
+        assert!(env::var_os("CARGO_FEATURE_EXPERIMENTAL_HFSPLUS_ROOT").is_some(),
+            "{HFS_INIT_ENV} requires experimental-hfsplus-root");
+        assert!(!hfs_dynamic && hfs_main.is_none() && main.is_none()
+                && staged.is_empty() && !boot_init && !ordinary_supervisor,
+            "{HFS_INIT_ENV} is exclusive with every staged and ordinary HFS launch mode");
+    }
+    out.push_str(&format!("pub const HFSPLUS_INIT: bool = {hfs_init};\n"));
     out.push_str(&format!("pub const HFSPLUS_DYNAMIC: bool = {hfs_dynamic};\n"));
     out.push_str(&format!("pub const HFSPLUS_MAIN: Option<&str> = {hfs_main:?};\n"));
     out.push_str(&format!("pub const PAYLOAD_MAIN: Option<&str> = {main:?};\n"));

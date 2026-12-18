@@ -206,11 +206,21 @@ pub fn mount_at_boot(mut disk:Disk){
     let directory=super::ops::open_path(b"/",tree::root(),0);
     if !directory.error {
         let fd=directory.value as i32;
-        let listed=super::next_entry(fd).ok().flatten().is_some_and(|x|x.name.as_bytes()==b".")
-            && super::next_entry(fd).ok().flatten().is_some_and(|x|x.name.as_bytes()==b"..")
-            && (!empty_added||super::next_entry(fd).ok().flatten().is_some_and(|x|x.name.as_bytes()==b"empty.txt"))
-            && super::next_entry(fd).ok().flatten().is_some_and(|x|x.name.as_bytes()==&ordinary_name[1..])
-            && matches!(super::next_entry(fd),Ok(None));
+        let dots=super::next_entry(fd).ok().flatten().is_some_and(|x|x.name.as_bytes()==b".")
+            && super::next_entry(fd).ok().flatten().is_some_and(|x|x.name.as_bytes()==b"..");
+        // A bootable root also has /etc and /sbin, not just fixture files.
+        let (mut sentinel_count,mut empty_count,mut eof)=(0,0,false);
+        for _ in 0..=MAX {
+            match super::next_entry(fd) {
+                Ok(Some(entry)) => {
+                    sentinel_count += usize::from(entry.name.as_bytes()==&ordinary_name[1..]);
+                    empty_count += usize::from(entry.name.as_bytes()==b"empty.txt");
+                }
+                Ok(None) => {eof=true;break;}
+                Err(_) => break,
+            }
+        }
+        let listed=dots&&eof&&sentinel_count==1&&(!empty_added||empty_count==1);
         crate::println!("[hfs-root] VFS-DIR: {}",if listed {"PASS"} else {"FAIL"});
         let _=super::close(fd);
     }

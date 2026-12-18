@@ -637,3 +637,6 @@ fn write_hfs_fd(fd:i32,data:&[u8])->Result<usize,i32>{
 
 #[cfg(feature="experimental-hfsplus-journal-audit")]
 pub(crate) mod hfsplus_journal_probe;
+
+#[cfg(feature="experimental-hfsplus-journal-replay-test")]
+pub(crate) mod hfsplus_journal_replay_probe;

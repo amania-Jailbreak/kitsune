@@ -345,3 +345,38 @@ opted-in writer for verified mutations and recovery, and crash/reorder/torn
 write tests with replay idempotence, writeback failure handling and independent
 disk-checker validation. This milestone starts that path without applying a
 plan or enabling mounting of dirty media.
+
+## Enrolled one-transaction replay after full post-image validation
+
+The separate `experimental-hfsplus-journal-replay-test` feature demonstrates
+durable replay only on exact byte references for one original BE fixture:
+pending (old home), home already flushed (same active journal), and finished
+(no pending journal entries, primary still dirty). Other images, including
+valid wrapped legacy fixtures, are ineligible. The ordering audit feature
+without this replay feature still has no write path.
+
+A replay source must first match a full independent enrollment and the audit
+must return exactly one metadata sector in one complete block list. An
+in-memory read-only overlay replaces the home sector and proposed journal
+header, then compares all 64 KiB against the independent expected final image.
+The overlay must itself audit with no pending transactions and still-dirty
+volume state **before any write is submitted**. Thereafter write the home
+sector, wait for acknowledged virtio FLUSH, write the journal checkpoint
+(start advanced to end and header checksum updated), then FLUSH again. Do not
+clear the volume dirty bit or install a mount. A subsequent run on the
+independently enrolled finished state returns already-checkpointed without
+writing. Torn or out-of-order hybrid images are rejected with no writes.
+
+Use `tests/make_hfsplus_replay_reference.py <journal-fixture-dir>` to produce
+independent raw home-only/finished references, based on the already separate
+clean-after metadata fixture. Write tests only on disposable copies. Check
+a first run and a simulated stable-home restart against the full independent
+finished image, then run the replay kernel again and verify hashes stay
+unchanged. A separately built read-only audit guest must report zero pending
+transactions but still refuse mounting. Host failure injection covers failure
+before every write and FLUSH: the visible persistent snapshot is the original
+or exact home-only state, so restart can reapply safely. This is not a
+physical power-cut simulation or native crash repair: broader formats,
+arbitrary transactions, device failure models and production mount policy
+remain unsupported. Replay does not validate and clear the filesystem's
+global dirty state.
