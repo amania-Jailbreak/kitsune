@@ -232,6 +232,15 @@ impl Interface {
         }
     }
     pub(super) fn resolve(&mut self, target: [u8; 4]) -> Result<[u8; 6], i32> {
+        self.arp_start(target)?;
+        let mut result=Ok(None);
+        super::bounded(|| {
+            result=self.arp_step(target);
+            !matches!(result,Ok(None))
+        });
+        result?.ok_or(errno::ETIMEDOUT)
+    }
+    pub(super) fn arp_start(&mut self,target:[u8;4])->Result<(),i32>{
         let local = self.neighbor(target)?;
         let mac = self.nic.mac;
         let mut arp = [0; 60];
@@ -242,20 +251,18 @@ impl Interface {
         arp[28..32].copy_from_slice(&local);
         arp[38..42].copy_from_slice(&target);
         self.nic.tx(&arp).map_err(device_error)?;
-        let mut frame = [0; FRAME];
-        let mut result = Ok(None);
-        super::bounded(|| {
-            result = self.nic.rx(&mut frame).map(|len| {
-                let len = len?;
-                if super::udp::ingest(local, mac, &frame[..len]) { return None; }
-                (len >= 42 && frame[..6] == mac && frame[12..22] == [8, 6, 0, 1, 8, 0, 6, 4, 0, 2] &&
-                    frame[28..32] == target && frame[32..38] == mac && frame[38..42] == local &&
-                    frame[6..12] == frame[22..28] && frame[6..12] != [0; 6] && frame[6] & 1 == 0)
-                    .then(|| <[u8; 6]>::try_from(&frame[6..12]).unwrap())
-            });
-            !matches!(result, Ok(None))
-        });
-        result.map_err(device_error)?.ok_or(errno::ETIMEDOUT)
+        Ok(())
+    }
+    pub(super) fn arp_step(&mut self,target:[u8;4])->Result<Option<[u8;6]>,i32>{
+        let local=self.neighbor(target)?;
+        let mac=self.nic.mac;
+        let mut frame=[0;FRAME];
+        let Some(len)=self.nic.rx(&mut frame).map_err(device_error)? else{return Ok(None)};
+        if super::udp::ingest(local,mac,&frame[..len]){return Ok(None)}
+        Ok((len>=42&&frame[..6]==mac&&frame[12..22]==[8,6,0,1,8,0,6,4,0,2]&&
+            frame[28..32]==target&&frame[32..38]==mac&&frame[38..42]==local&&
+            frame[6..12]==frame[22..28]&&frame[6..12]!=[0;6]&&frame[6]&1==0)
+            .then(|| <[u8;6]>::try_from(&frame[6..12]).unwrap()))
     }
 }
 

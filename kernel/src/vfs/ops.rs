@@ -592,7 +592,7 @@ fn h_fcntl(args: &[u64; 8]) -> SyscallResult {
         1 => vfs::descriptor_flags(fd).map(u64::from),
         2 => vfs::set_descriptor_flags(fd, args[2] as u32).map(|()| 0),
         3 => vfs::status_flags(fd).map(u64::from),
-        4 => vfs::set_pipe_status(fd, args[2]).map(|()| 0),
+        4 => vfs::set_pollable_status(fd, args[2]).map(|()| 0),
         _ => match vfs::descriptor_flags(fd) {
             Ok(_) => Err(errno::ENOTSUP),
             Err(e) => Err(e),
