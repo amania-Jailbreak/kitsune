@@ -1425,8 +1425,42 @@ fn h_chmod(args: &[u64; 8]) -> SyscallResult {
     refuse_path(args[0])
 }
 
+#[cfg(feature="experimental-tmpfs")]
+fn tmp_chown(obj:Obj,uid:u32,gid:u32)->Option<SyscallResult>{
+    let id=match obj.loc{
+        Loc::TmpRoot|Loc::TmpPrefix=>return Some(SyscallResult::err(errno::EPERM)),
+        Loc::TmpFile(id)|Loc::TmpDir(id)=>id,
+        _=>return None,
+    };
+    let old=owner_mode(obj);
+    let who=crate::syscall::credentials::current();
+    let owner=if uid==u32::MAX{old.uid}else{uid};
+    let group=if gid==u32::MAX{old.gid}else{gid};
+    // This profile supports only effective group membership in DAC.
+    // Never treat membership in the read-only /etc/group database as
+    // kernel-granted group authority.
+    if who.user.effective!=0 && (who.user.effective!=old.uid || owner!=old.uid
+        || (group!=old.gid&&group!=who.group.effective)) {
+        return Some(SyscallResult::err(errno::EPERM));
+    }
+    Some(fd_result(super::tmpfs::set_owner(id,owner,group).map(|()|0)))
+}
+
 fn h_chown(args: &[u64; 8]) -> SyscallResult {
+    #[cfg(feature="experimental-tmpfs")]
+    match tmp_path(args[0],true) {
+        Ok(obj)=>if let Some(result)=tmp_chown(obj,args[1] as u32,args[2] as u32){return result;},
+        Err(err)=>return SyscallResult::err(err),
+    }
     refuse_path(args[0])
+}
+
+#[cfg(feature="experimental-tmpfs")]
+fn h_fchown(args:&[u64;8])->SyscallResult{
+    match vfs::object(args[0] as i32) {
+        Some(obj)=>tmp_chown(obj,args[1] as u32,args[2] as u32).unwrap_or_else(refuses_change),
+        None=>SyscallResult::err(errno::EBADF),
+    }
 }
 
 #[cfg(feature="experimental-tmpfs")]
@@ -1693,6 +1727,8 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 9, handler: h_creates },
     Binding { number: 15, handler: h_chmod },
     Binding { number: 16, handler: h_chown },
+    #[cfg(feature="experimental-tmpfs")]
+    Binding { number: 123, handler: h_fchown },
     Binding { number: 124, handler: h_fchmod },
     Binding { number: 138, handler: h_utimes },
     Binding { number: 139, handler: h_futimes },

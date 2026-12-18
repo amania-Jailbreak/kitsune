@@ -285,6 +285,17 @@ pub(super) fn rename(id:u8,parent:Loc,target:&[u8])->Result<(),i32>{
     Ok(())
 }
 
+pub(super) fn set_owner(id:u8,uid:u32,gid:u32)->Result<(),i32>{
+    let n=node(id)?;
+    n.times.ctime=clock()?;
+    n.uid=uid;
+    n.gid=gid;
+    // Currently no tmpfs path can set these, but never preserve privilege
+    // bits if another profile later enables them.
+    n.mode&=!0o6000;
+    Ok(())
+}
+
 pub(super) fn mode(id:u8,bits:u16)->Result<(),i32>{
     let n=node(id)?;
     n.times.ctime=clock()?;
