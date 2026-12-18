@@ -5,6 +5,9 @@ typedef __SIZE_TYPE__ Size;
 extern void *malloc(Size);
 extern void free(void *);
 extern int *__error(void);
+#ifdef KITSUNE_RUNTIME_SSP
+extern __attribute__((visibility("hidden"))) int kitsune_seed_stack_guard(void);
+#endif
 #ifdef KITSUNE_STDIO_AUTO_ATTACH
 extern void kitsune_stdio_attach(void);
 #endif
@@ -54,6 +57,9 @@ int kitsune_libc_startup(char **envp) {
         ++n;
     }
     if (environ) return failure(RT_EINVAL); // once per image
+#ifdef KITSUNE_RUNTIME_SSP
+    if (kitsune_seed_stack_guard()) return -1;
+#endif
     for (Size i=0; i<n; ++i) entries[i]=envp[i];
     used=n;
     entries[n]=0;
