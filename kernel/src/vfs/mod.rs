@@ -23,6 +23,8 @@
 //! Licence: MIT OR Apache-2.0.
 
 pub(crate) mod disk;
+#[cfg(feature="experimental-bottle-deposit")]
+mod deposit;
 pub mod ops;
 mod pipe;
 pub mod selftest;
@@ -546,6 +548,10 @@ fn walk(base: Loc, path: &[u8], follow_last: bool, depth: u32) -> Result<Obj, i3
         if component.len() > spec::NAME_MAX {
             return Err(errno::ENAMETOOLONG);
         }
+        #[cfg(feature="experimental-bottle-deposit")]
+        if matches!(cur,Loc::Deposit(_)) && crate::syscall::credentials::current().user.effective!=0{
+            return Err(errno::EACCES);
+        }
         let last = !path[i..].iter().any(|b| *b != b'/');
         if component == b"." {
             // `.` names the directory the walk has reached.
@@ -634,4 +640,21 @@ pub fn lookup(path: &str) -> Option<&'static [u8]> {
         return None;
     }
     tree::data(obj.loc)
+}
+
+#[cfg(feature="experimental-bottle-deposit")]
+fn deposit_write(fd:i32,buf:u64,len:u64)->Result<u64,i32>{
+    let i=index_of(fd).ok_or(errno::EBADF)?;
+    let Loc::Deposit(id)=table()[i].obj.loc else {return Err(errno::EROFS)};
+    if table()[i].status & spec::O_ACCMODE == spec::O_RDONLY{return Err(errno::EBADF)}
+    let pos=table()[i].pos;
+    let n=deposit::write(id,pos,buf,len)?;
+    table()[i].pos=pos+n;
+    Ok(n)
+}
+#[cfg(feature="experimental-bottle-deposit")]
+fn ensure_available_open()->Result<(),i32>{
+    if !fds().iter().any(|d|d.description.is_none()) {return Err(errno::EMFILE)}
+    if !table().iter().any(|d|d.refs==0) {return Err(errno::ENFILE)}
+    Ok(())
 }

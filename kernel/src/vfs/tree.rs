@@ -91,6 +91,8 @@ pub enum Loc {
     Volumes,
     DiskRoot,
     DiskFile(u8),
+    #[cfg(feature="experimental-bottle-deposit")]
+    Deposit(u8),
     /// A node of the reserved surface.
     Reserved(Res),
 }
@@ -233,6 +235,8 @@ pub fn path_of(loc: Loc, out: &mut [u8; spec::PATH_MAX]) -> Option<usize> {
         true
     };
     match loc {
+        #[cfg(feature="experimental-bottle-deposit")]
+        Loc::Deposit(id) => return super::deposit::path(id,out),
         Loc::Dir { lodestar, depth } => {
             let node = spec::PLACED.get(lodestar as usize)?;
             for (i, part) in components(node.path).enumerate() {
@@ -342,6 +346,8 @@ pub fn kind_of(loc: Loc) -> Kind {
     match loc {
         Loc::Dir { .. } | Loc::Volumes | Loc::DiskRoot => Kind::Dir,
         Loc::DiskFile(_) => Kind::File,
+        #[cfg(feature="experimental-bottle-deposit")]
+        Loc::Deposit(id) => super::deposit::kind(id),
         Loc::Placed(index) => {
             if matches!(spec::PLACED[index as usize].path, "/dev/null" | "/dev/tty") {
                 Kind::Char
@@ -396,6 +402,8 @@ pub fn parent(dir: Loc) -> Loc {
         Loc::Volumes => ROOT,
         Loc::DiskRoot => Loc::Volumes,
         Loc::DiskFile(_) => Loc::DiskRoot,
+        #[cfg(feature="experimental-bottle-deposit")]
+        Loc::Deposit(id) => super::deposit::parent(id),
         Loc::Reserved(Res::Root) | Loc::Reserved(Res::Mounts) => ROOT,
         Loc::Reserved(Res::Caps) => Loc::Reserved(Res::Root),
         Loc::Reserved(Res::Cap(_)) => Loc::Reserved(Res::Caps),
@@ -472,11 +480,15 @@ pub fn data(loc: Loc) -> Option<&'static [u8]> {
 }
 
 pub(super) fn content_size(loc: Loc) -> u64 {
+    #[cfg(feature="experimental-bottle-deposit")]
+    if let Loc::Deposit(id) = loc { return super::deposit::size(id); }
     if let Loc::DiskFile(slot) = loc { return disk::size(slot).unwrap_or(0); }
     data(loc).map_or(0, |d| d.len() as u64)
 }
 
 pub(super) fn read_content(loc: Loc, off: u64, out: &mut [u8]) -> Result<usize, i32> {
+    #[cfg(feature="experimental-bottle-deposit")]
+    if let Loc::Deposit(id) = loc { return super::deposit::read(id,off,out); }
     if let Loc::DiskFile(slot) = loc { return disk::read(slot, off, out); }
     let bytes = data(loc).unwrap_or(&[]);
     if off >= bytes.len() as u64 { return Ok(0); }
@@ -509,6 +521,8 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
     match dir {
         Loc::Dir { lodestar, depth } => {
             let depth = depth as usize;
+            #[cfg(feature="experimental-bottle-deposit")]
+            if depth == 0 && name == super::deposit::NAME { return Found::Obj(Obj::at(Loc::Deposit(0))); }
             if depth == 0 && disk::mounted() && name == disk::VOLUMES {
                 return Found::Obj(Obj::at(Loc::Volumes));
             }
@@ -547,6 +561,8 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
             disk::find(name).map_or(Found::Missing, |slot| Found::Obj(Obj::at(Loc::DiskFile(slot))))
         }
         Loc::DiskFile(_) => Found::Missing,
+        #[cfg(feature="experimental-bottle-deposit")]
+        Loc::Deposit(id) => super::deposit::find(id,name).map_or(Found::Missing, |i|Found::Obj(Obj::at(Loc::Deposit(i)))),
         Loc::Reserved(Res::Root) => {
             if name == spec::CAPABILITIES_NAME {
                 Found::Obj(Obj::at(Loc::Reserved(Res::Caps)))
@@ -647,6 +663,8 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
                 let Some(part) = component(node.path, depth) else {
                     continue;
                 };
+                #[cfg(feature="experimental-bottle-deposit")]
+                if depth == 0 && part.as_bytes() == super::deposit::NAME { continue }
                 // A name appears once, however many paths continue below it.
                 if spec::PLACED[..index].iter().any(|earlier| {
                     shares_prefix(earlier.path, node.path, depth)
@@ -683,6 +701,11 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
                     return Some(Entry { name, obj: Obj::at(loc), ino: identity(loc) });
                 }
                 seen += 1;
+            }
+            #[cfg(feature="experimental-bottle-deposit")]
+            if depth==0 {
+                if seen==want {name.set(super::deposit::NAME);let loc=Loc::Deposit(0);return Some(Entry{name,obj:Obj::at(loc),ino:identity(loc)});}
+                seen+=1;
             }
             // A mounted tree always enumerates the reserved name in the
             // enumeration of its root (`constant/reserved_names.rules[1]`).
@@ -724,6 +747,8 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
             Some(Entry { name, obj: Obj::at(loc), ino: identity(loc) })
         }
         Loc::DiskFile(_) => None,
+        #[cfg(feature="experimental-bottle-deposit")]
+        Loc::Deposit(id) => super::deposit::entry(id,want),
         Loc::Reserved(Res::Root) => {
             let (leaf, res) = if want == 0 {
                 (spec::CAPABILITIES_NAME, Res::Caps)

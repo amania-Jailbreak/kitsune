@@ -629,10 +629,10 @@ unsafe fn enumeration_sets(data: u64, dirbuf: u64) -> bool {
     // VF2-2: the set equals the build's list, plus `.`, `..` and the reserved
     // name, with no name twice.
     let mut expected: [(&[u8], u8); 64] = [(&[], 0); 64];
-    if spec::ROOT_NAMES.len() + 3 > expected.len() {
+    if spec::ROOT_NAMES.len() + root_extra_names() > expected.len() {
         crate::println!(
             "[vfs]   FAIL the root holds {} names, more than this check's table of {}",
-            spec::ROOT_NAMES.len() + 3,
+            spec::ROOT_NAMES.len() + root_extra_names(),
             expected.len()
         );
         return false;
@@ -644,7 +644,14 @@ unsafe fn enumeration_sets(data: u64, dirbuf: u64) -> bool {
     count += 1;
     expected[count] = (spec::VFS_ROOT_NAME, spec::DT_DIR);
     count += 1;
+    #[cfg(feature="experimental-bottle-deposit")]
+    {
+        expected[count]=(super::deposit::NAME,spec::DT_DIR);
+        count+=1;
+    }
     for name in spec::ROOT_NAMES {
+        #[cfg(feature="experimental-bottle-deposit")]
+        if name.name.as_bytes()==super::deposit::NAME { continue; }
         expected[count] = (name.name.as_bytes(), name.dtype);
         count += 1;
     }
@@ -1262,10 +1269,12 @@ unsafe fn read_only_and_policy(data: u64, dirbuf: u64) -> bool {
     let root = call(SYS_OPEN, &[slash, 0, 0, 0, 0, 0, 0, 0]);
     Set::reset();
     let pass = enumerate(root.value as i32, dirbuf, cell);
-    let mut unchanged = pass.error == 0 && Set::len() == spec::ROOT_NAMES.len() + 3;
+    let mut unchanged = pass.error == 0 && Set::len() == spec::ROOT_NAMES.len() + root_extra_names();
     for name in spec::ROOT_NAMES {
         unchanged &= matches!(Set::find(name.name.as_bytes()), Some((1, _)));
     }
+    #[cfg(feature="experimental-bottle-deposit")]
+    { unchanged &= matches!(Set::find(super::deposit::NAME),Some((1,spec::DT_DIR))); }
     unchanged &= Set::find(b"/fresh").is_none() && Set::find(b"fresh").is_none();
     row!(
         ok,
@@ -1662,4 +1671,10 @@ pub(crate) fn disk_volume() {
         let _ = vm::unmap(base, PAGE_SIZE as u64);
         crate::println!("[disk-vfs] probe: {}", if yes { "PASS" } else { "FAIL" });
     }
+}
+
+fn root_extra_names()->usize {
+    #[cfg(feature="experimental-bottle-deposit")]
+    if !spec::ROOT_NAMES.iter().any(|n|n.name.as_bytes()==super::deposit::NAME) {return 4}
+    3
 }
