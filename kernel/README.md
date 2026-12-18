@@ -159,6 +159,21 @@ the entry the vector code uses and requires one observation (path, index, `x0`,
 whether the context resumes) from each pair. The pairs are generated from the
 record by `build.rs`.
 
+### Ordinary process identity
+
+The single ordinary task has PID 101, the deterministic identity specified by
+`30_report_and_exit.jsonl/process_identity/ordinary_task_identity`. PID 0 is
+reserved for kernel use or the selectors defined by individual calls. PID 1
+is reserved for a system-initialization task, which this model has not created.
+The generated identity is shared by both BSD selector forms, both M1 threads,
+the self-signal and code-status target checks, and completion records.
+
+The M1 EL0 program reports PID-1, PID-2 and PID-3 for direct and indirect
+`getpid`, the child identity and positive-target signal-0 checks. The report
+contract reports PID-4 and PID-5 for `csops` and `csops_audittoken`, and PID-6
+for selective collection of the observed EL0 launch's exit word. A rejected
+positive target leaves output cells untouched and the pending exit available.
+
 ### The platform entry: a served per-thread call
 
 The value `0x80000000` in the low 32 bits of `x16` is ordered rule 1 of

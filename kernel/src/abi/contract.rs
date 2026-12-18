@@ -11,7 +11,8 @@
 //!   * `specs/30_report_and_exit.jsonl` — `required_surface`,
 //!     `descriptor_contract`, `syscall_contract/write`, `syscall_contract/exit`,
 //!     `exit_status_encoding/wait_status_word`, `constant/signal_number`,
-//!     `abnormal_termination/signal_path` and `degradation_rule/no_console`;
+//!     `abnormal_termination/signal_path`, `degradation_rule/no_console` and
+//!     `process_identity/ordinary_task_identity`;
 //!   * `specs/bsd_syscalls_extended.jsonl` — `syscall_address_rule` (mmap, 197)
 //!     and `flag_set/mmap_prot_and_flags`.
 //!

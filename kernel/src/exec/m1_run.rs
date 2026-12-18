@@ -414,6 +414,10 @@ unsafe fn vector_two_threads() -> bool {
             crate::println!("[syscall] per_thread_scope: FAIL");
             crate::println!("[simd] FAIL premise 'two threads executed'");
             crate::println!("[simd] thread context: FAIL");
+            crate::println!("[m1] FAIL premise 'ordinary task and its two threads executed'");
+            crate::println!("[m1] FAIL PID-1: observation premise failed");
+            crate::println!("[m1] FAIL PID-2: observation premise failed");
+            crate::println!("[m1] FAIL PID-3: observation premise failed");
             return false;
         }
     };
@@ -535,6 +539,36 @@ unsafe fn vector_two_threads() -> bool {
     crate::println!("[simd] SIMD-4: {}", if parent_restored { "PASS" } else { "FAIL" });
     crate::println!("[simd] thread context: {}", if child_clean && parent_restored { "PASS" } else { "FAIL" });
     j.ok &= child_clean && parent_restored;
+
+    use crate::abi::contract::process_identity::ORDINARY_PID;
+    use crate::arch::saved_state::PSR_C;
+    let expected = ORDINARY_PID as u64;
+    let direct = r.obs(THREAD_PID_DIRECT);
+    let indirect = r.obs(THREAD_PID_INDIRECT);
+    let repeat = r.obs(THREAD_PID_REPEAT);
+    let child = r.obs(THREAD_PID_CHILD);
+    let direct_ok = direct == expected && r.obs(THREAD_PID_DIRECT_FLAGS) & PSR_C == 0;
+    let query_ok = direct_ok && indirect == expected && repeat == expected
+        && r.obs(THREAD_PID_INDIRECT_FLAGS) & PSR_C == 0
+        && r.obs(THREAD_PID_REPEAT_FLAGS) & PSR_C == 0;
+    row!(j, "PID-1", query_ok,
+        "direct {}, indirect {}, repeat {}, expected {}", direct, indirect, repeat, expected);
+    let thread_premise = c.created == 1 && c.switches >= 1
+        && r.obs(THREAD_BODY1) != 0 && r.obs(THREAD_BODY1) != r.obs(THREAD_ID0)
+        && r.obs(THREAD_RCV_STATUS) == 0 && r.obs(THREAD_C4_STATUS) == 0;
+    if !thread_premise {
+        crate::println!("[m1] FAIL premise 'two distinct threads exchanged a message'");
+    }
+    row!(j, "PID-2", thread_premise && direct_ok && child == expected
+        && r.obs(THREAD_PID_CHILD_FLAGS) & PSR_C == 0,
+        "parent {}, child {}, expected {}", direct, child, expected);
+    row!(j, "PID-3", r.obs(THREAD_KILL_SELF) == 0
+        && r.obs(THREAD_KILL_SELF_FLAGS) & PSR_C == 0
+        && r.obs(THREAD_KILL_INIT) == crate::abi::errno::ESRCH as u64
+        && r.obs(THREAD_KILL_INIT_FLAGS) & PSR_C != 0
+        && r.obs(THREAD_C4_STATUS) == 0 && ordinary(r.status as u32),
+        "kill(self,0) {}, kill(init,0) {}, task status {:#x}",
+        r.obs(THREAD_KILL_SELF), r.obs(THREAD_KILL_INIT), r.status);
 
     let scope_ok = scope_rows_ok && r.obs(THREAD_C0_READ) == 0
         && c.created == 1 && c.switches >= 1;

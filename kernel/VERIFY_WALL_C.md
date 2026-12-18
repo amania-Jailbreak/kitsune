@@ -814,3 +814,19 @@ pre-exception snapshots and the relevant integer call/communication result.
 | In `vectors.S`, change FPCR or FPSR after saving it and omit its restoration | SIMD-1 and SIMD-2 |
 | In `thread::switch`, omit the SIMD context replacement when selecting the child, so it receives the outgoing parent's saved context | SIMD-3 |
 | In `thread::switch`, omit copying the selected SIMD context into the exception frame | SIMD-4 |
+
+## Ordinary process identity
+
+`30_report_and_exit.jsonl/test_vector/ordinary_identity_consistency` adds
+PID-1 through PID-6 without replacing any M1 or report verdict. The M1 rows
+exercise actual EL0 calls through both selector forms and two threads. The
+report rows read back initialized output cells and an actual exited task.
+
+| Injection | Row that must fail |
+|---|---|
+| Return the reserved system-initialization PID from the common `bsd::h_getpid` handler | PID-1 and PID-2 |
+| Make the query return a distinct value on the child thread | PID-2 |
+| Leave the positive self-target check in `bsd::raise_on_self` on PID 1 | PID-3 |
+| Use PID 1 for the explicit target comparison in `dyld_init::csops_common` | PID-4 |
+| Skip the PID check on a readable audit token, or compare it with PID 1 | PID-5 |
+| Record the ordinary task end under PID 1, or consume the pending record before refusing the wrong positive PID | PID-6 |

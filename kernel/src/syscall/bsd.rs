@@ -283,7 +283,9 @@ fn h_pthread_kill(args: &[u64; 8]) -> SyscallResult {
 fn raise_on_self(pid: i32, sig: i32) -> SyscallResult {
     // `-1` and `0` select any child, and there is one process, so both select
     // this one; any other identifier names a process that does not exist.
-    if pid != 0 && pid != -1 && pid != proc::SELF_PID {
+    if pid != crate::abi::contract::process_identity::KERNEL_OR_SELECTOR_PID
+        && pid != -1 && pid != proc::SELF_PID
+    {
         return SyscallResult::err(errno::ESRCH);
     }
     // Signal 0 is the existence check: it produces no signal at all.
@@ -311,8 +313,8 @@ fn raise_on_self(pid: i32, sig: i32) -> SyscallResult {
     SyscallResult::ok(0)
 }
 
-fn h_getpid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(101)
+pub(crate) fn h_getpid(_args: &[u64; 8]) -> SyscallResult {
+    SyscallResult::ok(proc::SELF_PID as u64)
 }
 
 /// issetugid() — the test program is not setuid.

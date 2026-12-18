@@ -1265,11 +1265,27 @@ fn spec_text(r: &Json, path: &[&str]) -> String {
         .to_string()
 }
 
+struct ProcessIdentitySpec {
+    ordinary_pid: u16,
+    init_pid: u16,
+}
+
 /// Emit `vm_report_spec.rs` and check the records it is generated from.
-fn generate_vm_report_spec(out_dir: &Path, commpage_ro_base: u64) {
+fn generate_vm_report_spec(out_dir: &Path, commpage_ro_base: u64) -> ProcessIdentitySpec {
     let vm = spec_records("mach_ipc_vm.jsonl");
     let report = spec_records("30_report_and_exit.jsonl");
     let bsd = spec_records("bsd_syscalls_extended.jsonl");
+    let identity = record_named(&report, "process_identity", "ordinary_task_identity");
+    let selector_pid = spec_u64(identity, &["constants", "kernel_or_selector_pid"]);
+    let init_pid = spec_u64(identity, &["constants", "system_initialization_pid"]);
+    let ordinary_pid = spec_u64(identity, &["constants", "ordinary_task_pid"]);
+    assert_eq!((selector_pid, init_pid), (0, 1), "reserved process identities");
+    assert!(ordinary_pid > init_pid && ordinary_pid <= u16::MAX as u64);
+    let identity_vector = record_named(&report, "test_vector", "ordinary_identity_consistency");
+    let rows = identity_vector.get("rows").and_then(Json::as_arr).expect("identity vector rows");
+    assert_eq!(rows.iter().map(|r| r.as_str().expect("PID row ID")).collect::<Vec<_>>(),
+        ["PID-1", "PID-2", "PID-3", "PID-4", "PID-5", "PID-6"]);
+
     // The guard around address 0 and the shared region of the artifact, plus the
     // two bounds the artifact metadata records. They are read here because the
     // numbers they state are emitted into the same generated module as the
@@ -3367,6 +3383,9 @@ fn generate_vm_report_spec(out_dir: &Path, commpage_ro_base: u64) {
         "    /// `observations[0].how`: the descriptor-flags query of the descriptor call.\n    pub const DESCRIPTOR_CALL: u64 = {console_call};\n    /// The public descriptor-flags query command (`F_GETFD`).\n    pub const F_GETFD: i32 = 1;\n    /// The flag word of a descriptor that is open and carries no flag.\n    pub const OPEN_FLAGS: u64 = 0;\n    /// The error value of a descriptor that is not open.\n    pub const EBADF: i32 = {ebadf};\n    /// The error value an entry that is not implemented answers (`must_not`).\n    pub const NOT_IMPLEMENTED: i32 = {not_implemented};\n}}\n\n"
     ));
 
+    out.push_str(&format!(
+        "pub mod process_identity {{\n    pub const ORDINARY_PID: i32 = {ordinary_pid};\n    pub const SYSTEM_INITIALIZATION_PID: i32 = {init_pid};\n    pub const KERNEL_OR_SELECTOR_PID: i32 = {selector_pid};\n}}\n"
+    ));
     let path = out_dir.join("vm_report_spec.rs");
     fs::write(&path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
     for file in [
@@ -3378,6 +3397,10 @@ fn generate_vm_report_spec(out_dir: &Path, commpage_ro_base: u64) {
         "arm64_mmu_exceptions.jsonl",
     ] {
         println!("cargo:rerun-if-changed={}", specs_dir().join(file).display());
+    }
+    ProcessIdentitySpec {
+        ordinary_pid: ordinary_pid as u16,
+        init_pid: init_pid as u16,
     }
 }
 
@@ -4790,7 +4813,7 @@ fn dylinker_string_offsets() -> (usize, usize, usize) {
 ///   * it loads from `__PAGEZERO` (`0x1000`), which must raise an EL0 data
 ///     abort that the kernel recovers from at `PC + 4`, then stores a marker so
 ///     the kernel can see that execution continued at the right instruction.
-fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
+fn dylinker_code(spec: &CommpageSpec, identity: &ProcessIdentitySpec) -> Vec<u32> {
     const X0: u32 = 0;
     const X1: u32 = 1;
     const X2: u32 = 2;
@@ -4968,9 +4991,9 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
     //
     // Each block checks the answer the specification requires, so a wrong
     // handler (or a missing one) exits 1 and the kernel's PASS is real.
-    // getpid -> 1
+    // getpid -> the specified ordinary task identity.
     a.emit(movz_x(X16, 20)).emit(svc(0x80)).bcond(COND_CS, "fail");
-    a.emit(cmp_x_imm(X0, 1)).bcond(COND_NE, "fail");
+    a.emit(cmp_x_imm(X0, identity.ordinary_pid)).bcond(COND_NE, "fail");
     // csops(0, CS_OPS_STATUS, buf, 4) -> 0 and the ad-hoc flag word
     a.emit(sub_x_imm(SP, SP, 16))
         .emit(movz_x(X0, 0))
@@ -8175,8 +8198,8 @@ fn build_main_executable() -> Vec<u8> {
 }
 
 /// Build the `MH_DYLINKER` image: `LC_ID_DYLINKER`, `LC_UNIXTHREAD`, code.
-fn build_dylinker(spec: &CommpageSpec) -> Vec<u8> {
-    let code = dylinker_code(spec);
+fn build_dylinker(spec: &CommpageSpec, identity: &ProcessIdentitySpec) -> Vec<u8> {
+    let code = dylinker_code(spec, identity);
     let path = DYLINKER_PATH.as_bytes();
     let id_cmd_size = (12 + path.len() + 1 + 3) & !3;
     let fixups = empty_fixups_blob(3);
@@ -8483,7 +8506,7 @@ fn main() {
     // chosen and what each failure reports, and `30_report_and_exit.jsonl` decides
     // how a program reports and ends. Every number of both paths is emitted here,
     // and the records' own examples are evaluated at build time.
-    generate_vm_report_spec(&out_dir, commpage.ro_base);
+    let process_identity = generate_vm_report_spec(&out_dir, commpage.ro_base);
 
     // ---- svc routing: the trap table's two index sets and its vectors ----
     let traps = generate_mach_trap_spec(&out_dir);
@@ -8501,11 +8524,11 @@ fn main() {
     // sources, so a record that disagrees with the implementation stops the build.
     generate_simd_spec(&out_dir);
     generate_m1_spec(&out_dir);
-    generate_m1_programs(&out_dir);
+    generate_m1_programs(&out_dir, &process_identity);
 
     // ---- Milestone 3A: universal containers (main executable + dylinker) ----
     let main_thin = build_main_executable();
-    let dyl_thin = build_dylinker(&commpage);
+    let dyl_thin = build_dylinker(&commpage, &process_identity);
     verify_main_executable(&main_thin);
     verify_dylinker(&dyl_thin);
 
@@ -11200,8 +11223,8 @@ fn generate_simd_spec(out_dir: &Path) {
 }
 
 /// Emit the three programs and the constants the harness reads.
-fn generate_m1_programs(out_dir: &Path) {
-    let (threads, threads_slots, t1_entry) = m1_thread_program();
+fn generate_m1_programs(out_dir: &Path, identity: &ProcessIdentitySpec) {
+    let (threads, threads_slots, t1_entry) = m1_thread_program(identity);
     let (bootstrap, bootstrap_slots) = m1_bootstrap_program();
     let (fault, fault_slots, child_entry) = m1_fault_program();
 
@@ -11504,7 +11527,7 @@ fn bcond_target(at: usize, word: u32) -> usize {
 /// | last | trap 31, send to the ended thread's port | `MACH_SEND_INVALID_DEST` (V1-8) |
 ///
 /// and the second thread does C1..C5 of the same vector.
-fn m1_thread_program() -> (Vec<u8>, Vec<Slot>, u64) {
+fn m1_thread_program(identity: &ProcessIdentitySpec) -> (Vec<u8>, Vec<Slot>, u64) {
     let mut p = Prog::new();
     p.adr(25, M1_DATA);
 
@@ -11518,6 +11541,35 @@ fn m1_thread_program() -> (Vec<u8>, Vec<Slot>, u64) {
     p.svc();
     p.obs("TS", 0);
     p.st(0, D_TS);
+
+    // PID-1: exercise both selector forms, then the direct form again.
+    for (selector, argument, value, flags) in [
+        (20, 0, "PID_DIRECT", "PID_DIRECT_FLAGS"),
+        (0, 20, "PID_INDIRECT", "PID_INDIRECT_FLAGS"),
+        (20, 0, "PID_REPEAT", "PID_REPEAT_FLAGS"),
+    ] {
+        p.imm(0, argument);
+        p.bsd(selector);
+        p.svc();
+        p.obs(value, 0);
+        p.a.emit(0xd53b_4209); // mrs x9, nzcv
+        p.obs(flags, 9);
+    }
+
+    // PID-3: check existence via signal 0, and retain the observations
+    // before continuing the same task to the established thread exchange.
+    for (pid, value, flags) in [
+        (identity.ordinary_pid, "KILL_SELF", "KILL_SELF_FLAGS"),
+        (identity.init_pid, "KILL_INIT", "KILL_INIT_FLAGS"),
+    ] {
+        p.imm(0, pid as u64);
+        p.imm(1, 0);
+        p.bsd(37);
+        p.svc();
+        p.obs(value, 0);
+        p.a.emit(0xd53b_4209);
+        p.obs(flags, 9);
+    }
 
     // S1: install 0xA1.
     p.imm(0, 0x0000_0000_0000_00a1);
@@ -11694,6 +11746,13 @@ fn m1_thread_program() -> (Vec<u8>, Vec<Slot>, u64) {
     p.platform();
     p.svc();
     p.obs("C0_READ", 0);
+
+    // PID-2: observe the child's process identity independently of the parent.
+    p.bsd(20);
+    p.svc();
+    p.obs("PID_CHILD", 0);
+    p.a.emit(0xd53b_4209);
+    p.obs("PID_CHILD_FLAGS", 9);
 
     // C1: install 0xB2 (its own value, not the creator's).
     p.imm(0, 0x0000_0000_0000_00b2);

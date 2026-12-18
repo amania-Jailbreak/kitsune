@@ -35,8 +35,8 @@ const MAX_PATH: usize = 1024; // MAXPATHLEN, per `syscall_error_rules` for 274
 /// `S_IFREG | 0444`: a regular read-only file (POSIX file-type bits).
 const S_IFREG_RDONLY: u16 = 0o100444;
 
-/// The only process this kernel has; `csops` and the id syscalls report it.
-const SELF_PID: i32 = 1;
+use crate::abi::contract::process_identity::KERNEL_OR_SELECTOR_PID;
+use crate::syscall::proc::SELF_PID;
 
 // -- `csops_ops` -------------------------------------------------------------
 const CS_OPS_STATUS: u32 = 0;
@@ -477,7 +477,7 @@ fn csops_common(args: &[u64; 8], audittoken: bool) -> SyscallResult {
     let size = args[3] as usize;
 
     // "pid == 0 addresses the calling process"; the kernel has exactly one.
-    if pid != 0 && pid != SELF_PID {
+    if pid != KERNEL_OR_SELECTOR_PID && pid != SELF_PID {
         crate::println!("[csops] ops={} pid={} -> ESRCH", ops, pid);
         return SyscallResult::err(errno::ESRCH);
     }
@@ -908,10 +908,6 @@ fn h_thread_selfid(_args: &[u64; 8]) -> SyscallResult {
     SyscallResult::ok(0x4b49_5453_0001)
 }
 
-fn h_getpid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(SELF_PID as u64)
-}
-
 fn h_getuid(_args: &[u64; 8]) -> SyscallResult {
     SyscallResult::ok(0)
 }
@@ -1310,7 +1306,7 @@ pub fn install() {
     register_bsd(483, h_csrctl); // csrctl
     register_bsd(500, h_getentropy); // getentropy
     // Identity and ownership: one process, uid/gid 0, never privileged.
-    register_bsd(20, h_getpid); // getpid
+    register_bsd(20, crate::syscall::bsd::h_getpid); // getpid
     register_bsd(24, h_getuid); // getuid
     register_bsd(25, h_geteuid); // geteuid
     register_bsd(43, h_getegid); // getegid

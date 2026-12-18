@@ -34,7 +34,7 @@ use crate::abi::contract::{signals, status_word};
 ///
 /// `getpid` reports the same value (`syscall::dyld_init`), so a parent and a
 /// child agree on the identifier a status word belongs to.
-pub const SELF_PID: i32 = 1;
+pub use crate::abi::contract::process_identity::ORDINARY_PID as SELF_PID;
 
 /// The end of one program, as a parent observes it.
 #[derive(Clone, Copy)]

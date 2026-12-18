@@ -132,6 +132,118 @@ unsafe fn message_page() -> Option<(u64, u64)> {
     Some((page, text.len() as u64))
 }
 
+/// PID target and audit-token checks through the ordinary syscall dispatcher.
+unsafe fn check_code_status_identity(buf: u64) -> bool {
+    use crate::abi::contract::process_identity::{
+        KERNEL_OR_SELECTOR_PID, ORDINARY_PID, SYSTEM_INITIALIZATION_PID,
+    };
+    const SENTINEL: u64 = 0xabcd_1234;
+    let cells = [buf + 0x100, buf + 0x108, buf + 0x110, buf + 0x118, buf + 0x120];
+    let token = buf + 0x140;
+    let mut ok = true;
+    // SAFETY: the message buffer is a writable user page owned by this test.
+    let writable = cells.iter().all(|addr| {
+        vm::write_user_u64(*addr, SENTINEL).is_some()
+            && vm::read_user_u64(*addr) == Some(SENTINEL)
+    });
+    let mut fixture = [0u8; 32];
+    fixture[20..24].copy_from_slice(&ORDINARY_PID.to_le_bytes());
+    let mut readback = [0u8; 32];
+    let fixture_ready = vm::write_user(token, &fixture) == Some(fixture.len())
+        && vm::read_user(token, &mut readback) == Some(readback.len())
+        && readback == fixture;
+    if !writable || !fixture_ready {
+        crate::println!("[report] FAIL premise 'writable csops cells and readable audit token'");
+        crate::println!("[report] FAIL PID-4: observation premise failed");
+        crate::println!("[report] FAIL PID-5: observation premise failed");
+        return false;
+    }
+
+    let selector = call(169, [KERNEL_OR_SELECTOR_PID as u64, 0, cells[0], 4, 0, 0, 0, 0]);
+    let explicit = call(169, [ORDINARY_PID as u64, 0, cells[1], 4, 0, 0, 0, 0]);
+    let reserved = call(169, [SYSTEM_INITIALIZATION_PID as u64, 0, cells[2], 4, 0, 0, 0, 0]);
+    let flags = vm::read_user_u64(cells[0]);
+    let explicit_flags = vm::read_user_u64(cells[1]);
+    let untouched = vm::read_user_u64(cells[2]) == Some(SENTINEL);
+    check!(ok, "PID-4",
+        !selector.carry && selector.value == 0 && !explicit.carry && explicit.value == 0
+            && flags.is_some() && flags != Some(SENTINEL) && explicit_flags == flags
+            && reserved.carry && reserved.errno() == errno::ESRCH && untouched,
+        "csops selector flags {:?}, explicit flags {:?}, init errno {}, untouched {}",
+        flags, explicit_flags, reserved.errno(), untouched);
+
+    let matching = call(170, [ORDINARY_PID as u64, 0, cells[3], 4, token, 0, 0, 0]);
+    let matching_flags = vm::read_user_u64(cells[3]);
+    // Change only the PID in the existing readable fixture.
+    fixture[20..24].copy_from_slice(&SYSTEM_INITIALIZATION_PID.to_le_bytes());
+    let mismatch_ready = vm::write_user(token, &fixture) == Some(fixture.len())
+        && vm::read_user(token, &mut readback) == Some(readback.len())
+        && readback == fixture
+        && vm::read_user_u64(cells[4]) == Some(SENTINEL);
+    if !mismatch_ready {
+        crate::println!("[report] FAIL premise 'mismatched readable audit token and output sentinel'");
+        crate::println!("[report] FAIL PID-5: observation premise failed");
+        return false;
+    }
+    let mismatching = call(170, [ORDINARY_PID as u64, 0, cells[4], 4, token, 0, 0, 0]);
+    let untouched = vm::read_user_u64(cells[4]) == Some(SENTINEL);
+    check!(ok, "PID-5",
+        !matching.carry && matching.value == 0 && matching_flags.is_some()
+            && matching_flags != Some(SENTINEL) && matching_flags == flags
+            && mismatching.carry && mismatching.errno() == errno::ESRCH && untouched,
+        "matching flags {:?}, mismatching errno {}, untouched {}",
+        matching_flags, mismatching.errno(), untouched);
+    ok
+}
+
+/// Observe a real completed EL0 launch through selective wait4 calls.
+unsafe fn check_wait_identity(ended: bool) -> bool {
+    use crate::abi::contract::process_identity::{ORDINARY_PID, SYSTEM_INITIALIZATION_PID};
+    let end = proc::last_end();
+    let expected_word = status_word::ordinary(crate::exec::TEST_EXIT_CODE);
+    if !ended || !end.pending || end.word != expected_word {
+        crate::println!("[report] FAIL premise 'ordinary launch ended with known uncollected status'");
+        crate::println!("[report] FAIL PID-6: observation premise failed");
+        return false;
+    }
+    let (buf, _) = match message_page() {
+        Some(pair) => pair,
+        None => {
+            crate::println!("[report] FAIL premise 'wait4 status observation cell mapped'");
+            crate::println!("[report] FAIL PID-6: observation premise failed");
+            return false;
+        }
+    };
+    let cell = buf + 0x100;
+    const SENTINEL: u64 = 0xbeef_4321;
+    let writable = vm::write_user_u64(cell, SENTINEL).is_some()
+        && vm::read_user_u64(cell) == Some(SENTINEL);
+    if !writable {
+        crate::println!("[report] FAIL premise 'wait4 status observation cell writable'");
+        crate::println!("[report] FAIL PID-6: observation premise failed");
+        let _ = crate::exec::release_address_space();
+        return false;
+    }
+    let wait = crate::abi::contract::observe::WAIT4 as u32;
+    let wrong = call(wait, [SYSTEM_INITIALIZATION_PID as u64, cell, 0, 0, 0, 0, 0, 0]);
+    let pending = proc::last_end();
+    let untouched = vm::read_user_u64(cell) == Some(SENTINEL);
+    let correct = call(wait, [ORDINARY_PID as u64, cell, 0, 0, 0, 0, 0, 0]);
+    let word = vm::read_user_u64(cell);
+    let repeated = call(wait, [ORDINARY_PID as u64, cell, 0, 0, 0, 0, 0, 0]);
+    let mut ok = true;
+    check!(ok, "PID-6",
+        wrong.carry && wrong.errno() == errno::ECHILD && untouched && pending.pending
+            && pending.pid == end.pid && pending.word == end.word
+            && !correct.carry && correct.value == ORDINARY_PID as u64
+            && word == Some(expected_word as u64)
+            && repeated.carry && repeated.errno() == errno::ECHILD && !proc::last_end().pending,
+        "init errno {}, pending {}, untouched {}, ordinary PID {}, word {:?}, repeat errno {}",
+        wrong.errno(), pending.pending, untouched, correct.value, word, repeated.errno());
+    let _ = crate::exec::release_address_space();
+    ok
+}
+
 /// Run every case and print the transcript.
 ///
 /// # Safety
@@ -149,6 +261,8 @@ pub unsafe fn selftest() -> bool {
             return false;
         }
     };
+
+    ok &= check_code_status_identity(buf);
 
     // ---- R1: a write of n readable bytes to descriptor 2 returns n ----
     let r1 = call(write_entry::NUMBER as u32, [write_entry::FD_STDERR as u64, buf, len, 0, 0, 0, 0, 0]);
@@ -552,6 +666,10 @@ pub unsafe fn selftest() -> bool {
         paging::frames_in_use(),
         freed_frames
     );
+
+    // PID-6 uses this already observed real launch rather than manufacturing
+    // a completed task with the status-recording helper.
+    ok &= check_wait_identity(ended);
 
     // `buf` was part of the address space the run released above.
     let _ = buf;
