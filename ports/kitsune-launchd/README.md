@@ -46,11 +46,14 @@ a LaunchDaemon plist nor a claim of full macOS RootFS parity.
 
 PID 1 starts one configured static Mach-O and uses blocking `wait4` to
 recover its status. It stays resident if the job exited successfully. The
-kernel schedules one live or uncollected child of PID 1 at a time. Parent and
-child have distinct PIDs, roots, mutable memory, file descriptor tables and
-image state. The child receives the requested argv/environment and inherits
-the working directory and console. The scheduler is cooperative: spawn
-makes the child runnable; a blocking wait runs it, while WNOHANG does not.
+kernel allows two live or unreaped children of PID 1. Parent and children have
+distinct PIDs, page-table roots, mutable memory, FD tables and image state.
+A child receives argv/environment and inherits the cwd and console. This is a
+cooperative, single-CPU scheduler: spawn makes children runnable; a parent
+blocking wait or a parent clock wait can run them; a future child Mach
+deadline parks only that child. The machine waits on the actual timer when
+nothing is runnable. WNOHANG does not run a child. A compute-bound child that
+never exits or waits can still monopolize the CPU.
 A failed status copyout leaves the exit record available for retry.
 
 Supported calls: raw Darwin-shaped `posix_spawn` #244 with a null descriptor,
@@ -67,9 +70,11 @@ These are Kitsune scope limits, not Darwin interface claims.
 
 A configured `retries=0..3` (default 0) allows a failed **completed** job to be
 restarted after a hardware deadline. Each attempt receives a distinct PID and
-`KITSUNE_ATTEMPT`. A successful job never restarts, and failing spawn or wait
-is not retried. This is a bounded boot policy, not a general daemon KeepAlive
-implementation.
+`KITSUNE_ATTEMPT`. A successful job never restarts, and failing spawn or wait is not retried.
+Use `--background` to start an additional resident timer-driven job. The boot
+service may fail and restart while that background process stays alive,
+including during the retry delay; the background has its own PID and is
+polled after readiness. This is not general daemon KeepAlive behavior.
 
 ## Independent lifecycle check
 
@@ -119,3 +124,16 @@ No unmodified macOS binary or chained-fixup support is demonstrated.
 For retry controls, build with `--job-test fail-first --retries 1` (a different
 child succeeds), `--job-test always-fail --retries 2` (exactly three attempts),
 or `--job-test always-fail` (one failed attempt, no restart).
+
+To exercise actual background/foreground overlap with a retry:
+
+```sh
+python3 ports/kitsune-launchd/build.py --background --job-test fail-first   --retries 1 kernel/target/multi-service
+python3 -B kernel/tests/make_multi_child_probe.py --capacity-control   kernel/target/multi-probe
+```
+
+Boot either root using `KITSUNE_BOOT_INIT=1` above. The production fixture
+requires the background to remain alive while the startup service is
+replaced and reaped. The independent fixture compares private state at
+the same guest address, selective and any-child waits, parent/child Mach
+deadlines, and rejection of a third pending child before consuming a PID.

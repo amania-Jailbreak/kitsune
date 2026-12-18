@@ -85,7 +85,9 @@ pub fn resolve(path: &str) -> Result<Executable<'_>, i32> {
     let linker = linker_path(&main.parsed)?
         .map(|path| staged_image(path, MH_DYLINKER))
         .transpose()?;
-    if main.parsed.chained_fixups().is_some()
+    // A dynamic main image delegates chained pointers to its staged user
+    // loader; the kernel does not interpret or sign them in this path.
+    if (linker.is_none() && main.parsed.chained_fixups().is_some())
         || linker.as_ref().is_some_and(|dyld| {
             dyld.parsed.chained_fixups().is_some()
                 || dyld.parsed.commands().any(|c| c.cmd == LC_LOAD_DYLINKER)
@@ -154,7 +156,7 @@ pub unsafe fn prepare(
 pub unsafe fn replace_child(
     image: &Executable<'_>, argv: &[&str], envp: &[&str],
 ) -> Result<ArmSavedState64, i32> {
-    if super::space::current() != 1 || crate::thread::active() {
+    if !super::space::is_child_slot(super::space::current()) || crate::thread::active() {
         return Err(errno::ENOTSUP);
     }
     if !super::space::begin_child_exec() {

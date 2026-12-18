@@ -1,0 +1,14 @@
+{
+  "provenance": ["https://llvm.org/doxygen/MachO_8h_source.html", "https://reviews.llvm.org/D118331", "https://llvm.org/doxygen/MachOObjectFile_8cpp_source.html"],
+  "scope": "Original fixture loader. Staged, directed, eager main-image fixups and up to four independent leaf dylibs. Positive ordinals only; no global search, weak references, shared cache, compressed symbols, dylib dependency fixups, tagged pointers or PAC.",
+  "linkedit_command": "LC_DYLD_CHAINED_FIXUPS=0x80000034. Fixed 28-byte blob header of seven LE u32 values: version, starts offset, imports offset, symbols offset, imports count, imports format, symbols format. Version/symbols format 0. Starts vector has LE u32 count plus LE u32 relative segment record offsets (zero absent). Segment records have size:u32, page_size:u16, pointer_format:u16, segment_offset:u64, max_valid_pointer:u32, page_count:u16, page starts followed by optional overflow starts. 0xffff means absent; 0x8000 in a page start selects overflow index, 0x8000 in an overflow entry marks its last entry.",
+  "formats": {
+    "2": "64: stride 4, next:51/12, bind:63, bind ordinal:0/24, inline unsigned addend:24/8; nonbind target:0/36 plus high8:36/8 projected to bits 63:56, target is preferred VM address.",
+    "6": "64_OFFSET: same bits as 2, low target is offset from image base.",
+    "9": "ARM64E_USERLAND: stride 8, next:51/11, bind:62, auth:63, nonauth ordinal:0/16, signed inline addend:32/19; rebase target:0/43 and high8:43/8, low target is image-relative.",
+    "12": "ARM64E_USERLAND24: same as 9 with 24-bit bind ordinal."
+  },
+  "imports": "1: u32(signed library ordinal low8, weak bit8, name offset upper23); 2: same + signed addend32; 3: u64(signed library ordinal low16, weak bit16, reserved bits17..31, name offset upper32) + signed addend64. Supported library ordinals are positive, one-based, and select exactly that LC_LOAD_DYLIB entry.",
+  "policy": "Reject nonzero high8, reserved bits, weak/special ordinals, unknown formats, duplicate or overlapping writes, targets outside their mapped region, and chains leaving an initial page or entering text. Compute every fixup before writing; authenticated words get a distinct rejection, no masking or signature fabrication.",
+  "acceptance": "A two-dylib classic arm64 chain and synthetic nonauth userland/userland24 fixtures must bind different ordinals and rebase a data pointer to a local marker. Authenticated and malformed variants must fail before entry; absent dependency has its own exit. Building fixtures is not runtime evidence."
+}

@@ -32,6 +32,7 @@ struct configuration {
     unsigned period;
     unsigned retries;
     char program[64];
+    char background[64];
 };
 
 static int equals(const char *s, const char *t) {
@@ -74,6 +75,32 @@ static int verify_identity(u64 argc, const char *const *argv) {
         && child.carry && child.value == 10 && child_status == 0x2b3c4d5eU;
 }
 
+static int parse_path(const char *buf, u64 count, unsigned *cursor, char *out) {
+    unsigned i = *cursor, end = i;
+    while (end < count && buf[end] != '\n')
+        ++end;
+    const unsigned length = end - i;
+    if (end == count || length < 2 || length >= 64 || buf[i] != '/')
+        return 0;
+    for (unsigned k = 0; k < length; ++k) {
+        const char c = buf[i + k];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+              || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '/'))
+            return 0;
+        out[k] = c;
+    }
+    out[length] = 0;
+    *cursor = end + 1;
+    return 1;
+}
+
+static int prefix(const char *buf, u64 count, unsigned at, const char *key) {
+    for (unsigned i = 0; key[i]; ++i)
+        if (at + i >= count || buf[at + i] != key[i])
+            return 0;
+    return 1;
+}
+
 static int parse_config(const char *buf, u64 count, struct configuration *config) {
     static const char header[] = "KITSUNE-LAUNCHD/1\nperiod_ms=";
     static const char job[] = "program=";
@@ -93,39 +120,28 @@ static int parse_config(const char *buf, u64 count, struct configuration *config
     for (unsigned k = 0; k < sizeof(job) - 1; ++k)
         if (i >= count || buf[i++] != job[k])
             return 0;
-    unsigned end = i;
-    while (end < count && buf[end] != '\n')
-        ++end;
-    const unsigned length = end - i;
-    if (end == count || length < 2 || length >= sizeof(config->program) || buf[i] != '/')
+    if (!parse_path(buf, count, &i, config->program))
         return 0;
-    for (unsigned k = 0; k < length; ++k) {
-        const char c = buf[i + k];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-              || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '/'))
-            return 0;
-        config->program[k] = c;
-    }
-    config->program[length] = 0;
     config->period = period;
     config->retries = 0;
-    i = end + 1;
-    if (i < count) {
-        static const char retries[] = "retries=";
-        if (count - i != sizeof(retries) + 1)
-            return 0;
-        for (unsigned k = 0; k < sizeof(retries) - 1; ++k)
-            if (buf[i++] != retries[k])
-                return 0;
-        if (buf[i] < '0' || buf[i] > '3' || buf[i + 1] != '\n')
+    config->background[0] = 0;
+    if (prefix(buf, count, i, "retries=")) {
+        i += sizeof("retries=") - 1;
+        if (count - i < 2 || buf[i] < '0' || buf[i] > '3' || buf[i+1] != '\n')
             return 0;
         config->retries = (unsigned)(buf[i] - '0');
+        i += 2;
     }
-    return 1;
+    if (prefix(buf, count, i, "background=")) {
+        i += sizeof("background=") - 1;
+        if (!parse_path(buf, count, &i, config->background))
+            return 0;
+    }
+    return i == count;
 }
 
 static int load_config(struct configuration *out) {
-    char bytes[128];
+    char bytes[192];
     u64 used = 0;
     struct result config = svc(5, (u64)"/etc/kitsune/launchd.conf", 0, 0, 0);
     if (config.carry)
@@ -146,15 +162,25 @@ static int load_config(struct configuration *out) {
     return result_is(svc(6, config.value, 0, 0, 0), 0) ? parse_config(bytes, used, out) : 0;
 }
 
-static int run_initial_job(const char *path, unsigned attempt, u32 *status) {
+static u32 start_job(const char *path, const char *role, unsigned attempt) {
     u32 pid = 0;
     char attempt_env[] = "KITSUNE_ATTEMPT=1";
     attempt_env[sizeof(attempt_env) - 2] = (char)('0' + attempt);
-    const char *const args[] = {path, "boot", 0};
+    const char *const args[] = {path, role, 0};
     const char *const env[] = {"KITSUNE_SERVICE=bootstrap", attempt_env, 0};
     if (!result_is(call5(244, (u64)&pid, (u64)path, 0, (u64)args, (u64)env), 0) || pid <= 1)
         return 0;
-    return result_is(svc(7, pid, (u64)status, 0, 0), pid);
+    return pid;
+}
+
+static int run_initial_job(const char *path, unsigned attempt, u32 *status) {
+    const u32 pid = start_job(path, "boot", attempt);
+    return pid && result_is(svc(7, pid, (u64)status, 0, 0), pid);
+}
+
+static int background_alive(u32 pid) {
+    u32 status = 0xa5a5a5a5U;
+    return !pid || (result_is(svc(7, pid, (u64)&status, 1, 0), 0) && status == 0xa5a5a5a5U);
 }
 
 static u64 ticks_now(void) {
@@ -187,6 +213,9 @@ __attribute__((noreturn)) void launchd(u64 argc, const char *const *argv) {
     if (!load_config(&config))
         fail("[launchd] FAIL boot configuration\n", 91);
     message("[launchd] boot configuration loaded\n");
+    const u32 background = config.background[0] ? start_job(config.background, "background", 1) : 0;
+    if (config.background[0] && !background)
+        fail("[launchd] FAIL background start\n", 94);
     const u64 delay = timer_delta(config.period);
     for (unsigned attempt = 1; ; ++attempt) {
         u32 status = 0xffffffffU;
@@ -205,11 +234,16 @@ __attribute__((noreturn)) void launchd(u64 argc, const char *const *argv) {
     }
     if (!wait_period(delay))
         fail("[launchd] FAIL hardware wait\n", 92);
+    if (!background_alive(background))
+        fail("[launchd] FAIL background stopped before readiness\n", 94);
+    if (background)
+        message("[launchd] background still live after startup job reap\n");
     message("[launchd] READY\n");
     if (!wait_period(delay))
         fail("[launchd] FAIL second hardware wait\n", 92);
     message("[launchd] alive after second hardware deadline\n");
     while (wait_period(delay))
-        ;
+        if (!background_alive(background))
+            fail("[launchd] FAIL background stopped\n", 94);
     fail("[launchd] FAIL resident hardware wait\n", 92);
 }
