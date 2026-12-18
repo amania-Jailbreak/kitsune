@@ -49,7 +49,7 @@ pub const UART_BASE: u64 = 0x0900_0000;
 /// clone, and the next child image during transactional exec. Other boot
 /// profiles retain the original 4 MiB pool. The linker verifies that the
 /// selected pool and staged user payload both fit in the mapped RAM window.
-pub const POOL_PAGES: usize = if crate::exec::payload::ORDINARY_SUPERVISOR { 2048 } else { 1024 };
+pub const POOL_PAGES: usize = if crate::exec::payload::ORDINARY_SUPERVISOR { 2560 } else { 1024 };
 /// Number of dedicated page-table pages. Each is 4 KiB (512 entries).
 const TABLE_PAGES: usize = 128;
 

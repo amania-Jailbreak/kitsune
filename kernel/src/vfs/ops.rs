@@ -296,30 +296,48 @@ fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
 
 /// Query the same directory tree, read-only policy and permission bits as
 /// open/stat, but select the permission class using real IDs.
-fn h_access(args: &[u64; 8]) -> SyscallResult {
-    let mode = args[1] as u32;
-    if mode & !7 != 0 {
+fn access_path(dirfd: i32, address: u64, mode: u32, flags: i32) -> SyscallResult {
+    const AT_EACCESS: i32 = 0x10;
+    const AT_FDCWD: i32 = -2;
+    if mode & !7 != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW) != 0 {
         return SyscallResult::err(errno::EINVAL);
     }
     let mut buf = [0u8; PATH_BUF];
-    let n = match path_from_user(args[0], &mut buf) {
+    let n = match path_from_user(address, &mut buf) {
         Ok(n) => n,
         Err(error) => return SyscallResult::err(error),
     };
-    let obj = match vfs::resolve(&buf[..n], true) {
+    let base = if dirfd == AT_FDCWD || buf[..n].starts_with(b"/") {
+        vfs::cwd()
+    } else {
+        match vfs::object(dirfd) {
+            Some(obj) if obj.kind == Kind::Dir => obj.loc,
+            Some(_) => return SyscallResult::err(errno::ENOTDIR),
+            None => return SyscallResult::err(errno::EBADF),
+        }
+    };
+    let obj = match vfs::resolve_at(base, &buf[..n], flags & AT_SYMLINK_NOFOLLOW == 0) {
         Ok(obj) => obj,
         Err(error) => return SyscallResult::err(error),
     };
     if mode & 2 != 0 && obj.kind != Kind::Char {
         return refuses_change();
     }
-    if !may_access(obj, mode, true) {
+    if !may_access(obj, mode, flags & AT_EACCESS == 0) {
         return SyscallResult::err(errno::EACCES);
     }
     if mode != 0 && tree::is_tty(obj.loc) && !crate::drivers::uart::console_present() {
         return SyscallResult::err(errno::ENXIO);
     }
     SyscallResult::ok(0)
+}
+
+fn h_access(args: &[u64; 8]) -> SyscallResult {
+    access_path(-2, args[0], args[1] as u32, 0)
+}
+
+fn h_faccessat(args: &[u64; 8]) -> SyscallResult {
+    access_path(args[0] as i32, args[1], args[2] as u32, args[3] as i32)
 }
 
 fn h_open(args: &[u64; 8]) -> SyscallResult {
@@ -1192,6 +1210,7 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 5, handler: h_open },
     Binding { number: 398, handler: h_open },
     Binding { number: 463, handler: h_openat },
+    Binding { number: 466, handler: h_faccessat },
     Binding { number: 6, handler: h_close },
     Binding { number: 399, handler: h_close },
     Binding { number: 42, handler: h_pipe },
