@@ -24,7 +24,7 @@ try:
     until(lambda b:b'kitsune# ' in b)
     start=len(data)
     send(b'setopt pipefail; uname -a; print -r -- UNAME:$?\n')
-    until(lambda b: exact(b,b'UNAME:0') and b'Kitsune kitsune kitsune-0.1' in b)
+    until(lambda b: exact(b,b'UNAME:0') and re.search(rb'^Kitsune kitsune Kitsune-26\.H2b 26\.H2-(?:[0-9a-f]{12}|unknown) arm64$', b, re.MULTILINE))
     send(b'ls /; print -r -- LS:$?\n')
     until(lambda b: exact(b,b'LS:0') and all(exact(b,n) for n in (b'bin',b'etc',b'usr',b'var')))
     send(b'ls / | wc -l; print -r -- PIPE:$? $pipestatus\n')

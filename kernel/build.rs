@@ -8949,7 +8949,63 @@ fn generate_virtio_block_spec(out: &std::path::Path) {
     fs::write(out.join("virtio_block_spec.rs"), code).expect("write virtio block constants");
 }
 
+/// Prefer explicit provenance for exported source archives; Git checkouts
+/// normally supply HEAD without any network access.
+fn publish_build_revision() {
+    const INPUT: &str = "KITSUNE_BUILD_COMMIT";
+    println!("cargo:rerun-if-env-changed={INPUT}");
+    let kernel = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let root = kernel.parent().expect("kernel repository root");
+    let git_marker = root.join(".git");
+    let git = |args: &[&str]| -> Option<String> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(String::from_utf8(output.stdout).ok()?.trim_end().to_owned())
+    };
+    // Cargo must refresh the value after HEAD or the current branch moves,
+    // including packed refs and linked worktrees.
+    if git_marker.exists() {
+        if git_marker.is_file() {
+            println!("cargo:rerun-if-changed={}", git_marker.display());
+        }
+        let active = git(&["symbolic-ref", "-q", "HEAD"]);
+        for name in ["HEAD", "packed-refs"].into_iter().chain(active.as_deref()) {
+            if let Some(git_path) = git(&["rev-parse", "--git-path", name]) {
+                let full = root.join(git_path);
+                if full.is_file() {
+                    println!("cargo:rerun-if-changed={}", full.display());
+                }
+            }
+        }
+    }
+    let provided = env::var_os(INPUT).map(|value|
+        value.into_string().expect("non-UTF-8 KITSUNE_BUILD_COMMIT"));
+    let commit = provided.or_else(|| if git_marker.exists() {
+        git(&["rev-parse", "--verify", "HEAD^{commit}"])
+    } else {
+        None
+    });
+    let revision = match commit {
+        Some(commit) => {
+            assert!(matches!(commit.len(), 40 | 64)
+                && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "KITSUNE_BUILD_COMMIT or Git HEAD must be a full hexadecimal commit ID");
+            commit[..12].to_ascii_lowercase()
+        }
+        // No invented ID for a source archive without provenance.
+        None => String::from("unknown"),
+    };
+    println!("cargo:rustc-env=KITSUNE_GIT_REV={revision}");
+}
+
 fn main() {
+    publish_build_revision();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     generate_virt_irq_spec(&out_dir);
     generate_mach_clock_spec(&out_dir);
