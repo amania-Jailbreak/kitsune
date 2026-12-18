@@ -55,8 +55,8 @@ pub fn current_pid() -> i32 {
 }
 
 pub fn parent_pid() -> i32 {
-    if super::child::running_pid().is_some() {
-        return super::child::owner_pid().expect("child has no owner");
+    if let Some(pid) = super::child::running_parent_pid() {
+        return pid;
     }
     if is_system_initialization() {
         process_identity::KERNEL_OR_SELECTOR_PID

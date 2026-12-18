@@ -12,7 +12,7 @@ use crate::macho::{fat, MachOImage};
 use crate::mm::paging;
 use crate::vfs;
 
-use super::{images, payload_run, stack};
+use super::{images, payload_run, shebang, stack};
 
 const STAGED_LOADER: &str = "/usr/lib/dyld";
 
@@ -30,13 +30,20 @@ pub struct Executable<'a> {
     linker: Option<Image>,
 }
 
-fn staged_image(path: &str, filetype: u32) -> Result<Image, i32> {
+fn staged_bytes(path: &str, execute: bool) -> Result<&'static [u8], i32> {
     let obj = vfs::resolve(path.as_bytes(), true)?;
     if obj.kind != vfs::Kind::File {
         return Err(errno::EACCES);
     }
-    if filetype == MH_EXECUTE { vfs::ops::check_exec(obj)?; }
-    let bytes = vfs::tree::data(obj.loc).ok_or(errno::ENOTSUP)?;
+    if execute { vfs::ops::check_exec(obj)?; }
+    vfs::tree::data(obj.loc).ok_or(errno::ENOTSUP)
+}
+
+fn staged_image(path: &str, filetype: u32) -> Result<Image, i32> {
+    parse_image(staged_bytes(path, filetype == MH_EXECUTE)?, filetype)
+}
+
+fn parse_image(bytes: &'static [u8], filetype: u32) -> Result<Image, i32> {
     let selected = fat::select_arm64_image(bytes).map_err(|_| errno::ENOEXEC)?;
     let parsed = MachOImage::parse(selected.bytes).map_err(|_| errno::ENOEXEC)?;
     if parsed.header.filetype != filetype
@@ -82,7 +89,12 @@ pub fn resolve(path: &str) -> Result<Executable<'_>, i32> {
     if !path.starts_with('/') {
         return Err(errno::ENOTSUP);
     }
-    let main = staged_image(path, MH_EXECUTE)?;
+    let bytes = staged_bytes(path, true)?;
+    executable(path, bytes)
+}
+
+fn executable<'a>(path: &'a str, bytes: &'static [u8]) -> Result<Executable<'a>, i32> {
+    let main = parse_image(bytes, MH_EXECUTE)?;
     let linker = linker_path(&main.parsed)?
         .map(|path| staged_image(path, MH_DYLINKER))
         .transpose()?;
@@ -97,6 +109,24 @@ pub fn resolve(path: &str) -> Result<Executable<'_>, i32> {
         return Err(errno::ENOTSUP);
     }
     Ok(Executable { path, main, linker })
+}
+
+/// Execve-only resolution. Both files must satisfy ordinary executable file
+/// permission checks. Do not recurse, modify credentials or replace the old
+/// image during preflight (the common transaction owns commit/rollback).
+pub(crate) fn resolve_exec(path: &str) -> Result<(Executable<'_>, Option<(&'static str, Option<&'static str>)>), i32> {
+    if path.is_empty() { return Err(errno::ENOENT); }
+    if !path.starts_with('/') { return Err(errno::ENOTSUP); }
+    let bytes = staged_bytes(path, true)?;
+    if !shebang::script(bytes) {
+        return Ok((executable(path, bytes)?, None));
+    }
+    let line = shebang::parse(bytes)?;
+    let interpreter = staged_bytes(line.interpreter, true)?;
+    if shebang::script(interpreter) {
+        return Err(errno::ELOOP);
+    }
+    Ok((executable(line.interpreter, interpreter)?, Some((line.interpreter, line.option))))
 }
 
 fn executable_pc(pc: u64) -> bool {
@@ -148,28 +178,28 @@ pub unsafe fn prepare(
     Ok(frame)
 }
 
-/// Transactional exec for the running supervised child. The currently active
+/// Transactional exec for a running managed process. The currently active
 /// image is left in place on every error, including post-allocation failure.
 ///
 /// # Safety
-/// Only a single-threaded running child, in EL1 with IRQs masked. The caller
+/// Only a single-threaded running managed owner or child, with IRQs masked. The caller
 /// must replace the saved return frame and clear SIMD/TLS on success.
-pub unsafe fn replace_child(
+pub unsafe fn replace_managed(
     image: &Executable<'_>, argv: &[&str], envp: &[&str],
 ) -> Result<ArmSavedState64, i32> {
-    if !super::space::is_child_slot(super::space::current()) || crate::thread::active() {
+    if crate::thread::active() {
         return Err(errno::ENOTSUP);
     }
-    if !super::space::begin_child_exec() {
+    if !super::space::begin_exec() {
         return Err(errno::ENOMEM);
     }
     match prepare(image, argv, envp) {
         Ok(frame) => {
-            assert!(super::space::commit_child_exec(), "exec lost prepared space");
+            assert!(super::space::commit_exec(), "exec lost prepared space");
             Ok(frame)
         }
         Err(error) => {
-            assert!(super::space::abort_child_exec(), "exec lost old child space");
+            assert!(super::space::abort_exec(), "exec lost old process space");
             Err(error)
         }
     }

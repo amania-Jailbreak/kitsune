@@ -177,18 +177,21 @@ fn runtime() -> &'static mut Runtime {
         None => owner_runtime(),
     }
 }
-pub(super) fn in_handler() -> bool { owner_runtime().saved.is_some() }
+pub(super) fn in_handler() -> bool { runtime().saved.is_some() }
 pub(super) fn fork_child(at: usize) {
-    let parent = owner_runtime();
+    let (enabled, dispositions, blocked, actions) = {
+        let parent = runtime();
+        (parent.enabled, parent.state.dispositions, parent.state.blocked, parent.actions)
+    };
     let child = child_runtime(at);
-    *child = Runtime::new(parent.enabled);
-    child.state.dispositions = parent.state.dispositions;
-    child.state.blocked = parent.state.blocked;
-    child.actions = parent.actions;
+    *child = Runtime::new(enabled);
+    child.state.dispositions = dispositions;
+    child.state.blocked = blocked;
+    child.actions = actions;
 }
-pub(super) fn exec_child() {
-    let Some(at) = super::child::ordinary_signal_slot() else { return; };
-    let rt = child_runtime(at);
+pub(super) fn exec_process() {
+    let rt = runtime();
+    if !rt.enabled { return; }
     for sig in 1..32 {
         if matches!(rt.state.dispositions[sig], Disposition::Handler { .. }) {
             rt.state.dispositions[sig] = Disposition::Default;
@@ -242,16 +245,16 @@ fn executable(p:u64)->bool {
 fn no_job_control(s:u32)->bool { matches!(s,17..=19|21|22) }
 fn default_ignore(s:u32)->bool { matches!(s,16|20|23|28|29) }
 /// Called by the owning scheduler after publishing a completed child. This is
-/// the ordinary parent's runtime even when the child was just executing.
-pub(super) fn child_exited() {
-    let rt = owner_runtime();
+/// the recorded logical parent's runtime, independent of the active slot.
+pub(super) fn child_exited(parent: Option<usize>) {
+    let rt = parent.map_or_else(owner_runtime, child_runtime);
     if !rt.enabled || proc::is_system_initialization() { return; }
     if matches!(rt.state.disposition(20), Some(Disposition::Handler { .. })) {
         rt.state.queue(20);
     }
 }
-pub(super) fn child_notice_ready() -> bool {
-    let rt = owner_runtime();
+pub(super) fn child_notice_ready(parent: Option<usize>) -> bool {
+    let rt = parent.map_or_else(owner_runtime, child_runtime);
     rt.enabled && !proc::is_system_initialization() && rt.saved.is_none()
         && rt.state.pending & !rt.state.mask() & (1 << 19) != 0
 }

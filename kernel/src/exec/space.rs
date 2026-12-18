@@ -12,16 +12,16 @@ const PARENT: usize = 0;
 pub const FIRST_CHILD: usize = 1;
 pub const LAST_CHILD: usize = 2;
 const STAGED_EXEC: usize = 3;
+const NO_EXEC: usize = COUNT;
 
 pub const fn is_child_slot(slot: usize) -> bool {
     slot >= FIRST_CHILD && slot <= LAST_CHILD
 }
 
 static CURRENT: AtomicUsize = AtomicUsize::new(PARENT);
-// Slot 0 is not an exec owner in this profile. Only the boot CPU, in one
-// masked section, can prepare/commit/abort a replacement for a child.
-static EXEC_OWNER: AtomicUsize = AtomicUsize::new(PARENT);
-// The root in slot 0 is assigned by MMU boot, not released by this module.
+// Only the boot CPU, in one masked section, can stage a replacement.
+static EXEC_OWNER: AtomicUsize = AtomicUsize::new(NO_EXEC);
+// Slot zero is initially assigned by MMU boot and may later receive a clone.
 static mut ROOTS: [u64; COUNT] = [0; COUNT];
 
 /// Which translation space owns the active user addresses and bookkeeping.
@@ -59,10 +59,11 @@ pub unsafe fn init_child(slot: usize) -> bool {
     true
 }
 
-/// Duplicate the current parent space without changing the active TTBR0.
+/// Duplicate the current process space without changing the active TTBR0.
 /// The process layer supplies the child's saved registers and PID separately.
 pub unsafe fn fork_child(slot: usize) -> bool {
-    if !is_child_slot(slot) || current() != PARENT
+    let parent = current();
+    if !is_child_slot(slot) || parent > LAST_CHILD || parent == slot
         || (*core::ptr::addr_of!(ROOTS))[slot] != 0
         || !vfs::descriptor_slot_empty(slot)
     {
@@ -72,24 +73,27 @@ pub unsafe fn fork_child(slot: usize) -> bool {
     let Some(child_root) = paging::clone_private_root() else {
         return false;
     };
-    copy_memory_metadata(PARENT, slot);
-    vfs::copy_cwd(PARENT, slot);
-    vfs::inherit_descriptors(PARENT, slot);
-    (*core::ptr::addr_of_mut!(ROOTS))[PARENT] = parent_root;
+    copy_memory_metadata(parent, slot);
+    vfs::copy_cwd(parent, slot);
+    vfs::inherit_descriptors(parent, slot);
+    (*core::ptr::addr_of_mut!(ROOTS))[parent] = parent_root;
     (*core::ptr::addr_of_mut!(ROOTS))[slot] = child_root;
     true
 }
 
-/// Stage a replacement for the running child without modifying its old root.
+/// Stage a replacement for the running process without modifying its old root.
 /// The replacement is active on success, but no EL0 frame may enter it yet.
-pub unsafe fn begin_child_exec() -> bool {
+pub unsafe fn begin_exec() -> bool {
     let owner = current();
-    if !is_child_slot(owner) || (*core::ptr::addr_of!(ROOTS))[STAGED_EXEC] != 0 {
+    if owner > LAST_CHILD || EXEC_OWNER.load(Relaxed) != NO_EXEC
+        || (*core::ptr::addr_of!(ROOTS))[STAGED_EXEC] != 0 {
         return false;
     }
     let Some(root) = paging::clone_kernel_root() else {
         return false;
     };
+    // The boot root may not have been recorded if the owner never spawned.
+    (*core::ptr::addr_of_mut!(ROOTS))[owner] = paging::ttbr0_root_pa();
     (*core::ptr::addr_of_mut!(ROOTS))[STAGED_EXEC] = root;
     EXEC_OWNER.store(owner, Relaxed);
     assert!(switch_to(STAGED_EXEC));
@@ -97,32 +101,32 @@ pub unsafe fn begin_child_exec() -> bool {
     crate::mm::shared_region::reset();
     super::images::reset();
     if !page_zero::reserve() {
-        assert!(abort_child_exec());
+        assert!(abort_exec());
         return false;
     }
     true
 }
 
-/// Roll back the replacement and return to the unchanged running child.
-pub unsafe fn abort_child_exec() -> bool {
+/// Roll back the replacement and return to the unchanged running process.
+pub unsafe fn abort_exec() -> bool {
     let owner = EXEC_OWNER.load(Relaxed);
-    if current() != STAGED_EXEC || !is_child_slot(owner) {
+    if current() != STAGED_EXEC || owner > LAST_CHILD {
         return false;
     }
     let root = paging::ttbr0_root_pa();
     release_exec_slot();
     assert!(switch_to(owner));
     (*core::ptr::addr_of_mut!(ROOTS))[STAGED_EXEC] = 0;
-    EXEC_OWNER.store(PARENT, Relaxed);
+    EXEC_OWNER.store(NO_EXEC, Relaxed);
     paging::destroy_kernel_root(root);
     true
 }
 
-/// Commit the active replacement and drop the old image. The logical child
+/// Commit the active replacement and drop the old image. The logical process
 /// keeps its slot, descriptor table and cwd, but now owns the staged root.
-pub unsafe fn commit_child_exec() -> bool {
+pub unsafe fn commit_exec() -> bool {
     let owner = EXEC_OWNER.load(Relaxed);
-    if current() != STAGED_EXEC || !is_child_slot(owner) {
+    if current() != STAGED_EXEC || owner > LAST_CHILD {
         return false;
     }
     let staged = paging::ttbr0_root_pa();
@@ -132,7 +136,7 @@ pub unsafe fn commit_child_exec() -> bool {
     copy_memory_metadata(STAGED_EXEC, owner);
     (*core::ptr::addr_of_mut!(ROOTS))[owner] = staged;
     (*core::ptr::addr_of_mut!(ROOTS))[STAGED_EXEC] = 0;
-    EXEC_OWNER.store(PARENT, Relaxed);
+    EXEC_OWNER.store(NO_EXEC, Relaxed);
     paging::activate_root(staged);
     paging::destroy_kernel_root(previous);
     true
@@ -176,7 +180,7 @@ pub unsafe fn switch_to(slot: usize) -> bool {
 /// EL1 with IRQs masked, outside an exec transaction. No code may keep
 /// references to mappings or descriptors owned by the retired slot.
 pub unsafe fn retire_child(slot: usize) -> bool {
-    if !is_child_slot(slot) || EXEC_OWNER.load(Relaxed) != PARENT {
+    if !is_child_slot(slot) || EXEC_OWNER.load(Relaxed) != NO_EXEC {
         return false;
     }
     let former = current();

@@ -54,12 +54,28 @@ cc -c "$src/src/zsh_random.c" -o "$out/obj/zsh-random.o"
 cc -c "$src/src/zsh_format.c" -o "$out/obj/zsh-format.o"
 cc -c "$src/src/zsh_checked.c" -o "$out/obj/zsh-checked.o"
 cc -c "$src/src/zsh_locale.c" -o "$out/obj/zsh-locale.o"
+terminfo=${3:-}
+# Expand the optional object list using positional arguments only. Compile
+# and stage the original helpers; third-party Bash and brew are not copied here.
+bash_runtime=${KITSUNE_BASH_RUNTIME:-0}
+set --
+if [ "$bash_runtime" = 1 ]; then
+    for name in bash_c_mb bash_dtablesize bash_faccessat bash_intmax bash_regex bash_strpbrk zsh_group; do
+        cc -c "$src/src/$name.c" -o "$out/obj/$name.o"
+        set -- "$@" "$out/obj/$name.o"
+    done
+    "$CLANG" --target=arm64-apple-macos11 -c "$src/src/zsh_sigjmp.S" -o "$out/obj/zsh_sigjmp.o"
+    set -- "$@" "$out/obj/zsh_sigjmp.o"
+elif [ "$bash_runtime" != 0 ]; then
+    echo 'KITSUNE_BASH_RUNTIME must be 0 or 1' >&2
+    exit 2
+fi
 ld -dylib -install_name /usr/lib/libSystem.B.dylib -o "$out/rootfs/usr/lib/libSystem.B.dylib" \
     "$out/obj/io.o" "$out/obj/libc_core.o" "$out/obj/startup.o" \
     "$out/obj/startup_stdio.o" "$out/obj/startup_terminal.o" \
     "$out/obj/zsh-process.o" "$out/obj/zsh-stdlib.o" "$out/obj/zsh-locale.o" \
     "$out/obj/zsh-getcwd.o" "$out/obj/zsh-dirent.o" "$out/obj/zsh-checked.o" "$out/obj/zsh-exit.o" "$out/obj/zsh-system.o" \
-    "$out/obj/zsh-passwd.o" "$out/obj/zsh-signals.o" "$out/obj/zsh-sigtramp.o" "$out/obj/zsh-ttyname.o" "$out/obj/zsh-random.o" "$out/obj/zsh-heap.o" "$out/obj/zsh-limits.o" "$out/obj/zsh-format.o" "$out/obj/zsh-errors.o"
+    "$out/obj/zsh-passwd.o" "$out/obj/zsh-signals.o" "$out/obj/zsh-sigtramp.o" "$out/obj/zsh-ttyname.o" "$out/obj/zsh-random.o" "$out/obj/zsh-heap.o" "$out/obj/zsh-limits.o" "$out/obj/zsh-format.o" "$out/obj/zsh-errors.o" "$@"
 rm "$out/rootfs/usr/bin/libc-startup-probe"
 mkdir -p "$out/rootfs/bin" "$out/rootfs/private/tmp" "$out/rootfs/private/etc" "$out/rootfs/private/var"
 cp -- "$external/bin/zsh" "$out/rootfs/bin/zsh"
@@ -69,8 +85,12 @@ ln -s private/var "$out/rootfs/var"
 # Actual sole account for the self-contained test system, not host account data.
 printf '%s\n' 'root:*:0:0:Kitsune System Account:/:/bin/zsh' > "$out/rootfs/private/etc/passwd"
 # Copy only the required single independently staged terminfo entry, not a host tree.
-if [ "$#" -eq 3 ]; then
+if [ -n "$terminfo" ]; then
     mkdir -p "$out/rootfs/usr/share/terminfo/d"
-    test -f "$3/d/dumb"
-    cp -- "$3/d/dumb" "$out/rootfs/usr/share/terminfo/d/dumb"
+    test -f "$terminfo/d/dumb"
+    cp -- "$terminfo/d/dumb" "$out/rootfs/usr/share/terminfo/d/dumb"
+fi
+if [ "$bash_runtime" = 1 ]; then
+    cc -c "$src/src/kitsune_env.c" -o "$out/obj/kitsune-env.o"
+    ld -e _main -o "$out/rootfs/usr/bin/env"         "$out/obj/kitsune-env.o" "$out/rootfs/usr/lib/libSystem.B.dylib"
 fi

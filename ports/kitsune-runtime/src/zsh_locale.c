@@ -51,7 +51,9 @@ struct rune_data _DefaultRuneLocale = {
     .kind = TABLE(KIND), .lower = TABLE(LOW), .upper = TABLE(UP)
 };
 
-int __mb_cur_max(void) { return 1; }
+/* Darwin exposes a data cell and a distinct accessor for this C locale. */
+int __mb_cur_max = 1;
+int ___mb_cur_max(void) { return __mb_cur_max; }
 static unsigned long rune_mask(int rune) {
     return rune >= 0 && rune < 256 ? _DefaultRuneLocale.kind[rune] : 0;
 }

@@ -16,6 +16,15 @@ fn state() -> &'static mut [Credentials;space::COUNT] {
     unsafe { &mut *core::ptr::addr_of_mut!(CREDENTIALS) }
 }
 pub fn current() -> Credentials { state()[space::current()] }
+/// Check BSD signal identity against logical target credentials. The scoped
+/// profile does not support the separate same-session SIGCONT exception.
+pub(super) fn may_signal(target_slot: usize) -> bool {
+    let all = state();
+    let sender = all[space::current()].user;
+    let subject = all[target_slot].user;
+    sender.effective == 0 || [sender.real, sender.effective]
+        .iter().any(|&id| id == subject.real || id == subject.saved)
+}
 pub(crate) fn reset_root() { state()[0]=Credentials::ROOT; }
 pub(crate) fn inherit(child:usize) {
     let old=current();

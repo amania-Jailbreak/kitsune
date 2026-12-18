@@ -1,22 +1,37 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Original streams; unbuffered until configured. This internal type is not Darwin's FILE layout.
+// Original streams with the Darwin LP64 FILE fast-path prefix.
 #include "abi.h"
 
 typedef unsigned char byte;
 typedef unsigned long size;
 typedef long count;
+typedef struct { byte *base; int size; } PublicBuffer;
 typedef struct {
-    int fd;
-    unsigned mode;
-    unsigned indicators;
-    unsigned buffering;
-    byte *buffer;
-    size capacity, pending;
+    /* Public LP64 ABI consumed by inline getc/putc and common macros. */
+    byte *cursor;
+    int readable, writable;
+    short flags;
+    short fd;
+    PublicBuffer public_buffer;
+    int line_limit;
+
+    /* Reserve the rest of the published LP64 object, zeroed; other SDK
+     * fields are not implemented and do not alias our private state. */
+    byte reserved[108];
+
+    /* Kitsune-only state, not exposed as Darwin private FILE fields. */
+    unsigned mode, buffering;
     byte local_buffer[256];
 } Stream;
-/* Public Darwin setvbuf mode values. Zero internal state means unbuffered. */
+#define FIELD(f,n) _Static_assert(__builtin_offsetof(Stream,f)==n,"Darwin FILE " #f)
+FIELD(cursor,0); FIELD(readable,8); FIELD(writable,12); FIELD(flags,16);
+FIELD(fd,18); FIELD(public_buffer,24); FIELD(line_limit,40); FIELD(mode,152);
+_Static_assert(__builtin_offsetof(PublicBuffer,size)==8, "Darwin buffer size");
+/* Public Darwin FILE bit values, separate from Kitsune's access state. */
+enum { F_LINE=1, F_UNBUFFERED=2, F_READING=4, F_WRITING=8, F_UPDATE=16,
+       F_EOF=32, F_ERROR=64 };
 enum { IOFBF = 0, IOLBF = 1, IONBF = 2, BUFFER_FULL = 1, BUFFER_LINE = 2 };
-enum { READ = 1, WRITE = 2, AT_EOF = 1, AT_ERROR = 2, END = -1, EXTRA_STREAMS = 8 };
+enum { READ = 1, WRITE = 2, END = -1, EXTRA_STREAMS = 8 };
 
 extern count read(int, void *, size);
 extern count write(int, const void *, size);
@@ -24,9 +39,9 @@ extern int open(const char *, int, ...);
 extern int close(int);
 extern int *__error(void);
 
-static Stream in = {.fd=0, .mode=READ};
-static Stream out = {.fd=1, .mode=WRITE};
-static Stream err = {.fd=2, .mode=WRITE};
+static Stream in = {.fd=0, .mode=READ, .flags=F_READING|F_UNBUFFERED};
+static Stream out = {.fd=1, .mode=WRITE, .flags=F_WRITING|F_UNBUFFERED};
+static Stream err = {.fd=2, .mode=WRITE, .flags=F_WRITING|F_UNBUFFERED};
 // Explicit file-backed zero initialization for the minimal fixture loader.
 __attribute__((section("__DATA,__data"))) static Stream files[EXTRA_STREAMS] = {0};
 __attribute__((section("__DATA,__data"))) Stream *__stdinp = 0;
@@ -50,24 +65,24 @@ Stream *kitsune_stdio_standard(unsigned i) {
 static int unavailable(Stream *s, unsigned mode) {
     if (s && s->mode && (s->mode & mode) == mode) return 0;
     *__error() = RT_EBADF;
-    if (s && s->mode) s->indicators |= AT_ERROR;
+    if (s && s->mode) s->flags |= F_ERROR;
     return 1;
 }
 
 static int overflow(Stream *s, size n, size item) {
     if (!item || n <= (size)-1 / item) return 0;
     *__error() = RT_EOVERFLOW;
-    s->indicators |= AT_ERROR;
+    s->flags |= F_ERROR;
     return 1;
 }
 
 static size read_bytes(Stream *s, byte *data, size len) {
-    if (s->indicators & AT_EOF) return 0;
+    if (s->flags & F_EOF) return 0;
     size done = 0;
     while (done < len) {
         count next = read(s->fd, data + done, len - done);
-        if (next < 0) { s->indicators |= AT_ERROR; break; }
-        if (!next) { s->indicators |= AT_EOF; break; }
+        if (next < 0) { s->flags |= F_ERROR; break; }
+        if (!next) { s->flags |= F_EOF; break; }
         done += (size)next;
     }
     return done;
@@ -77,24 +92,43 @@ static size write_direct(Stream *s, const byte *data, size len) {
     size done = 0;
     while (done < len) {
         count next = write(s->fd, data + done, len - done);
-        if (next < 0) { s->indicators |= AT_ERROR; break; }
-        if (!next) { *__error() = RT_EIO; s->indicators |= AT_ERROR; break; }
+        if (next < 0) { s->flags |= F_ERROR; break; }
+        if (!next) { *__error() = RT_EIO; s->flags |= F_ERROR; break; }
         done += (size)next;
     }
     return done;
 }
 
-static int flush_output(Stream *s) {
-    if (!s->pending) return 0;
-    size written = write_direct(s, s->buffer, s->pending);
-    if (written == s->pending) {
-        s->pending = 0;
-        return 0;
+static size pending(const Stream *s) {
+    if (!s->buffering || !(s->flags & F_WRITING)) return 0;
+    return (size)(s->cursor-s->public_buffer.base);
+}
+
+/* Publish canonical cursor/counts. Unlike the counter, the cursor is not
+ * already decremented by the calling SDK's inline putc slow-path branch. */
+static void publish_buffer(Stream *s, size used) {
+    s->cursor = s->public_buffer.base ? s->public_buffer.base+used : 0;
+    s->readable = 0; /* Input is genuinely unbuffered in this profile. */
+    s->writable = 0;
+    s->line_limit = 0;
+    if (!(s->flags & F_WRITING)) return;
+    if (s->buffering == BUFFER_FULL) {
+        s->writable = s->public_buffer.size - (int)used;
+    } else if (s->buffering == BUFFER_LINE) {
+        s->writable = -(int)used;
+        s->line_limit = -s->public_buffer.size;
     }
-    s->pending -= written;
-    for (size i = 0; i < s->pending; ++i)
-        s->buffer[i] = s->buffer[written + i];
-    return END;
+}
+
+static int flush_output(Stream *s) {
+    size used = pending(s);
+    if (!used) { publish_buffer(s, 0); return 0; }
+    byte *base = s->public_buffer.base;
+    size written = write_direct(s, base, used);
+    for (size i = 0; i < used-written; ++i)
+        base[i] = base[written+i];
+    publish_buffer(s, used-written);
+    return written == used ? 0 : END;
 }
 
 int setvbuf(Stream *s, char *buffer, int mode, size capacity) {
@@ -103,46 +137,65 @@ int setvbuf(Stream *s, char *buffer, int mode, size capacity) {
         *__error() = RT_EINVAL;
         return END;
     }
-    /* This runtime does not yet implement read-side buffering or seek-back
-     * when a read stream is flushed; never silently claim that it does. */
-    if (mode != IONBF && !(s->mode & WRITE)) {
+    /* Input buffering and seek-back are outside this runtime profile. */
+    if (mode != IONBF && (!(s->mode & WRITE) || (buffer && !capacity))) {
         *__error() = RT_EINVAL;
         return END;
     }
-    if (mode != IONBF && buffer && !capacity) {
-        *__error() = RT_EINVAL;
+    if (mode != IONBF && capacity > 0x7fffffffUL) {
+        *__error() = RT_EOVERFLOW;
         return END;
     }
     if (flush_output(s) < 0) return END;
     s->buffering = 0;
-    s->buffer = 0;
-    s->capacity = 0;
-    if (mode != IONBF) {
+    s->public_buffer = (PublicBuffer){0};
+    s->flags &= ~(F_LINE|F_UNBUFFERED);
+    if (mode == IONBF) s->flags |= F_UNBUFFERED;
+    else {
         s->buffering = mode == IOLBF ? BUFFER_LINE : BUFFER_FULL;
-        s->buffer = buffer ? (byte *)buffer : s->local_buffer;
-        s->capacity = buffer ? capacity : sizeof(s->local_buffer);
-        if (!buffer && capacity && capacity < s->capacity) s->capacity = capacity;
+        if (mode == IOLBF) s->flags |= F_LINE;
+        const size available = buffer ? capacity : sizeof(s->local_buffer);
+        s->public_buffer.base = buffer ? (byte *)buffer : s->local_buffer;
+        s->public_buffer.size = (int)(capacity && capacity < available ? capacity : available);
     }
+    publish_buffer(s, 0);
+    return 0;
+}
+
+static int prepare_read(Stream *s) {
+    if (unavailable(s, READ)) { if (s) s->readable=0; return END; }
+    if ((s->flags&F_WRITING) && flush_output(s)<0) return END;
+    s->flags = (s->flags & ~F_WRITING) | F_READING;
+    publish_buffer(s, 0);
     return 0;
 }
 
 static size write_bytes(Stream *s, const byte *data, size len) {
-    if (!s->buffering) return write_direct(s, data, len);
-    size used = 0;
-    while (used < len) {
-        if (s->pending == s->capacity && flush_output(s) < 0) break;
-        const byte b = data[used];
-        s->buffer[s->pending++] = b;
-        if ((s->pending == s->capacity || (s->buffering == BUFFER_LINE && b == '\n'))
-            && flush_output(s) < 0) {
-            /* The last byte is still unsent if the flush stopped short; do
-             * not retain it and also tell the caller to retry it. */
-            --s->pending;
+    if (!(s->flags & F_WRITING)) {
+        s->flags = (s->flags & ~F_READING) | F_WRITING;
+        publish_buffer(s, 0);
+    }
+    if (!s->buffering) { publish_buffer(s, 0); return write_direct(s, data, len); }
+    size consumed = 0;
+    while (consumed < len) {
+        size n = pending(s);
+        if (n == (size)s->public_buffer.size) {
+            if (flush_output(s) < 0) break;
+            n=0;
+        }
+        const byte b = data[consumed];
+        s->public_buffer.base[n++] = b;
+        publish_buffer(s, n);
+        if ((n==(size)s->public_buffer.size || (s->buffering==BUFFER_LINE && b=='\n'))
+            && flush_output(s)<0) {
+            /* On partial flush the last byte hasn't been delivered. Drop it
+             * from pending here so that the caller alone owns retrying it. */
+            publish_buffer(s, pending(s)-1);
             break;
         }
-        ++used;
+        ++consumed;
     }
-    return used;
+    return consumed;
 }
 
 #ifdef KITSUNE_STDIO_HOST_FCNTL
@@ -173,12 +226,14 @@ static Stream *vacant_stream(void) {
 }
 
 static Stream *attach_stream(Stream *s, int fd, unsigned access) {
-    s->fd = fd;
+    if (fd<0 || fd>32767) { *__error()=RT_EOVERFLOW; return 0; }
+    s->fd = (short)fd;
     s->mode = access;
-    s->indicators = 0;
+    s->flags = F_UNBUFFERED | (access==READ ? F_READING :
+                               access==WRITE ? F_WRITING : F_UPDATE);
     s->buffering = 0;
-    s->buffer = 0;
-    s->capacity = s->pending = 0;
+    s->public_buffer = (PublicBuffer){0};
+    publish_buffer(s, 0);
     return s;
 }
 
@@ -216,7 +271,9 @@ Stream *fopen(const char *path, const char *mode) {
     Stream *s = vacant_stream();
     if (!s) return 0;
     const int fd = open(path,0);
-    return fd<0 ? 0 : attach_stream(s,fd,READ);
+    if (fd<0) return 0;
+    if (fd>32767) { (void)close(fd); *__error()=RT_EOVERFLOW; return 0; }
+    return attach_stream(s,fd,READ);
 }
 
 #ifdef __APPLE__
@@ -235,17 +292,19 @@ int fclose(Stream *s) {
     const int failure = *__error();
     s->mode = 0;
     s->buffering = 0;
-    s->buffer = 0;
-    s->capacity = s->pending = 0;
+    s->flags = 0;
+    s->fd = -1;
+    s->public_buffer = (PublicBuffer){0};
+    publish_buffer(s, 0);
     const int closed = close(fd);
     if (status < 0) { *__error() = failure; return END; }
     return closed < 0 ? END : 0;
 }
 
 int fileno(Stream *s) { return unavailable(s, 0) ? END : s->fd; }
-int feof(Stream *s) { return !unavailable(s, 0) && (s->indicators & AT_EOF) != 0; }
-int ferror(Stream *s) { return !unavailable(s, 0) && (s->indicators & AT_ERROR) != 0; }
-void clearerr(Stream *s) { if (!unavailable(s, 0)) s->indicators = 0; }
+int feof(Stream *s) { return !unavailable(s, 0) && (s->flags & F_EOF) != 0; }
+int ferror(Stream *s) { return !unavailable(s, 0) && (s->flags & F_ERROR) != 0; }
+void clearerr(Stream *s) { if (!unavailable(s, 0)) s->flags &= ~(F_EOF|F_ERROR); }
 int fflush(Stream *s) {
     if (s) return unavailable(s, 0) ? END : flush_output(s);
     int failure = 0;
@@ -262,16 +321,16 @@ int fflush(Stream *s) {
  * The current reader fetches exactly what each call uses and has no pushback. */
 int fpurge(Stream *s) {
     if (unavailable(s, 0)) return END;
-    s->pending = 0;
+    publish_buffer(s, 0);
     return 0;
 }
 
 int fgetc(Stream *s) {
     byte value;
-    if (unavailable(s, READ)) return END;
+    if (prepare_read(s)<0) return END;
     if (read_bytes(s, &value, 1)) return value;
 #ifdef KITSUNE_STDIO_WRONG_EOF
-    if (s->indicators & AT_EOF) return 0;
+    if (s->flags & F_EOF) return 0;
 #endif
     return END;
 }
@@ -283,7 +342,7 @@ char *fgets(char *text, int count, Stream *s) {
     while (used<count-1) {
         const int c=fgetc(s);
         if (c==END) {
-            if (!used || !(s->indicators&AT_EOF)) return 0;
+            if (!used || !(s->flags&F_EOF)) return 0;
             break;
         }
         text[used++]=(char)c;
@@ -306,7 +365,7 @@ int fputs(const char *text, Stream *s) {
 }
 
 size fread(void *data, size item, size n, Stream *s) {
-    if (!item || !n || unavailable(s, READ) || overflow(s, n, item)) return 0;
+    if (!item || !n || prepare_read(s)<0 || overflow(s, n, item)) return 0;
     return read_bytes(s, data, item * n) / item;
 }
 
@@ -318,6 +377,18 @@ size fwrite(const void *data, size item, size n, Stream *s) {
 #else
     return bytes / item;
 #endif
+}
+
+/* Darwin SDK inline fill/flush callouts. Their counters may already be
+ * decremented (including on unbuffered streams). The canonical cursor is
+ * unchanged when that inline branch punts here. */
+int __srget(Stream *s) { return fgetc(s); }
+int __swbuf(int c, Stream *s) {
+    if (unavailable(s, WRITE)) {
+        if (s) publish_buffer(s, pending(s));
+        return END;
+    }
+    return fputc(c, s);
 }
 
 int getc(Stream *s) { return fgetc(s); }

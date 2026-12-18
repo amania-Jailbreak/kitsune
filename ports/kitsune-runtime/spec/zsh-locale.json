@@ -71,8 +71,10 @@
   "locale_calls": {
     "mb_cur_max": {
       "mach_o_symbol": "___mb_cur_max",
-      "kind": "function, no arguments, int result",
-      "consumer": "Eager GOT binding at preferred 0x1001293f0. Use measured binary symbol spelling rather than inferring from the C identifier in a different SDK header.",
+      "kind": "initialized int data (C __mb_cur_max)",
+      "accessor_mach_o_symbol": "____mb_cur_max",
+      "accessor_kind": "distinct function (C ___mb_cur_max), no arguments, int result",
+      "consumer": "Declaration-only SDK compile emits an eager data load from ___mb_cur_max for plain stdlib.h, and a call to ____mb_cur_max for the alternate accessor header. Do not substitute code at the data symbol: GNU Bash reads the first instruction as the multibyte limit.",
       "c_posix_result": 1
     },
     "setlocale": {
