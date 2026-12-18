@@ -808,7 +808,15 @@ unsafe fn schedule(frame: &mut ArmSavedState64, simd: &mut SimdState) {
             st.cursor = (at + 1) % CHILDREN;
             return;
         }
-        if !earliest.is_some_and(crate::drivers::virt_irq::wait_until) {
+        let ordinary = ordinary_session().is_some();
+        let waited = earliest.is_some_and(|deadline| {
+            if ordinary { crate::drivers::virt_irq::wait_until_or_uart(deadline) }
+            else { crate::drivers::virt_irq::wait_until(deadline) }
+        });
+        if waited && ordinary {
+            crate::drivers::uart::defer_rx(super::tty::deferred_interrupt_byte);
+        }
+        if !waited {
             if matches!(parent.continuation, Continuation::Signal) { super::signals::cancel_suspend(); }
             let result = match parent.continuation {
                 Continuation::Clock(_) => SyscallResult::ok(crate::ipc::KERN_FAILURE as u64),

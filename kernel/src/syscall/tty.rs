@@ -148,6 +148,18 @@ fn flag(t: &[u8; SIZE], off: usize) -> u64 {
     u64::from_le_bytes(t[off..off + 8].try_into().unwrap())
 }
 
+/// Called only by the parked ordinary scheduler. Preserve every normal byte
+/// for the next actual terminal read, without running line editing or echo.
+pub(super) fn deferred_interrupt_byte(raw: u8) -> bool {
+    let t = terminal();
+    if super::child::ordinary_session() != Some(t.control_sid)
+        || flag(&t.settings, 24) & ISIG == 0
+        || !t.map_input(raw).is_some_and(|b| t.control(VINTR, b))
+    { return false; }
+    let _ = super::child::interrupt_foreground(t.control_sid, t.foreground_pgid);
+    true
+}
+
 impl Terminal {
     fn clear_input(&mut self) {
         self.used = 0;
@@ -388,7 +400,7 @@ pub(super) fn ioctl(args: &[u64; 8]) -> SyscallResult {
             if group != pgid && !super::child::ordinary_group_exists(group) {
                 return SyscallResult::err(errno::EPERM);
             }
-            if pgid != t.foreground_pgid && !super::signals::terminal_ttou_blocked() {
+            if pgid != t.foreground_pgid && !super::signals::terminal_ttou_suppressed() {
                 // Do not pretend to generate SIGTTOU stops. A process may
                 // explicitly block it when reclaiming the controlling tty.
                 return SyscallResult::err(errno::ENOTSUP);
@@ -415,6 +427,7 @@ pub(super) fn ioctl(args: &[u64; 8]) -> SyscallResult {
             }
             if request == SET_FLUSH {
                 t.clear_input();
+                uart::clear_deferred_rx();
                 // The PL011 RX FIFO has at most 16 entries. Bound polling
                 // even if the remote side keeps supplying fresh input.
                 for _ in 0..256 {
