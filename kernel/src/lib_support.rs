@@ -8,7 +8,7 @@ use core::panic::PanicInfo;
 
 use crate::arch::cpu;
 use crate::drivers::uart;
-use crate::{abi, macho, syscall};
+use crate::{abi, macho, syscall, vfs};
 
 pub const KERNEL_NAME: &str = "Kitsune";
 pub const KERNEL_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -128,6 +128,14 @@ pub extern "C" fn kernel_main() -> ! {
     // The calls and the traps of milestone M1 (threads, port rights and the
     // message trap) are registered last, so the paths they replace are theirs.
     syscall::m1::install();
+    // The filesystem layer: the calls of `50_vfs_contract.jsonl`. It is installed
+    // last, so the descriptor table and the refusals it answers with are the ones
+    // a program meets. It replaces no handler: every call number it binds is one
+    // no earlier module bound, `write` (4) and `read` (3) stay with
+    // `syscall::bsd` because the console route of both is there, and both
+    // statements are refused by the build if they stop being true
+    // (`src/vfs/ops.rs`, `const _`; `build.rs`, `verify_call_ownership`).
+    vfs::ops::install();
     syscall::selftest();
     syscall::dispatch_selftest();
 
@@ -335,6 +343,21 @@ pub extern "C" fn kernel_main() -> ! {
     let payload_status = unsafe { crate::exec::payload_run::run() };
     uart::flush();
     let _ = payload_status;
+
+    // 12b. The filesystem contract: the eight acceptance vectors of
+    //      `50_vfs_contract.jsonl`, row by row, at EL1 through the real
+    //      dispatcher. Each vector prints one verdict line and its rows name the
+    //      value they observed.
+    println!();
+    // The block maps pages of its own, so the address space of the program that
+    // ran before it is released first — the same order every other block of this
+    // boot uses.
+    unsafe {
+        let _ = crate::exec::release_address_space();
+    }
+    let vfs_ok = unsafe { vfs::selftest::run() };
+    uart::flush();
+    let _ = vfs_ok;
 
     // 13. Exercise the EL1 exception vector table + register-frame dump.
     crate::exception::trigger_breakpoint_selftest();

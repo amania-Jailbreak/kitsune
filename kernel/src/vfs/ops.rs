@@ -1,0 +1,1206 @@
+//! The calls of the filesystem layer, and the refusal each of them answers.
+//!
+//! Every handler here decides its answer in one order — the order of
+//! `refusal_order/decision_order`, which exists because a program reads one error
+//! value and cannot be told two things at once:
+//!
+//! ```text
+//! 1. the arguments are usable                 14 EFAULT, 22 EINVAL
+//! 2. the descriptor is open                    9 EBADF
+//! 3. the name resolves                         2 ENOENT, 20 ENOTDIR, 62 ELOOP, 63 ENAMETOOLONG
+//! 4. the object's kind permits the operation  21 EISDIR, 19 ENODEV
+//! 5. the mount permits a change               30 EROFS
+//! 6. the system has the facility needed       45 ENOTSUP
+//! ```
+//!
+//! The steps are answered by different modules — step 1 by this file, step 3 by
+//! [`crate::vfs::resolve_at`], steps 4 to 6 here — and each handler applies them
+//! in that order and no other. The two consequences a check reads first are:
+//! a write open of a name that does not exist answers 2 and not 30, and a read of
+//! a directory answers 21 and not 30.
+//!
+//! The refusal table of the read-only backend is *generated* from
+//! `backend_contract/staging_tree.changes.table` (`spec::REFUSALS`), and
+//! [`install`] registers a handler for every call of it that this layer does not
+//! answer with a handler of its own shape and that no other layer answers. A call
+//! cannot therefore answer something the table does not state, a record that adds
+//! a row adds a handler at the next build, and no call number has two
+//! implementations: `write` (4) is the one row of the table this layer does not
+//! bind, because `syscall::bsd` answers it for the console and reaches this layer
+//! through [`write_file`].
+//!
+//! Licence: MIT OR Apache-2.0.
+
+use crate::abi::errno;
+use crate::abi::structs::{Stat64, Timespec};
+use crate::mm::desc::PAGE_SIZE;
+use crate::mm::vm::{self, Placement, PROT_ALL, PROT_WRITE};
+use crate::mm::vma::VmaKind;
+use crate::mm::{paging, uaccess};
+use crate::syscall::{
+    bound_count, install_table, overlaps, repetitions, Binding, BsdHandler, SyscallResult,
+};
+use crate::vfs::{self, spec, tree, Kind, Loc, Obj};
+
+use crate::abi::constants::mmap_flags::{MAP_FIXED, MAP_SHARED};
+
+/// The size of a path argument, its terminator included (`constant/name_limit`).
+const PATH_BUF: usize = spec::PATH_MAX;
+
+/// The fixed part of one enumeration record, up to the name.
+///
+/// `enumeration_contract/directory_entries.record_layout` leaves the field order
+/// and the padding to the platform's own interface; this is that interface's
+/// layout, and the fields it must carry are the record's:
+///
+/// ```text
+/// 0   d_ino      8   the identity of the entry's object
+/// 8   d_seekoff  8   unused here, written as 0
+/// 16  d_reclen   2   the length of this record, a multiple of 8
+/// 18  d_namlen   2   the length of the name in bytes, at most 255
+/// 20  d_type     1   the type of `constant/entry_type`
+/// 21  d_name         the bytes of the name, then a zero, then padding
+/// ```
+const DIRENT_FIXED: usize = 21;
+/// One record is at most this long, so a caller can hold one in a page.
+const DIRENT_MAX: usize = 512;
+
+/// The alignment of a mapped file's offset is the 16 KiB granule of
+/// `arm64_mmu_exceptions.jsonl/tt_geometry`, and this kernel's page is 4 KiB: the
+/// two are four pages apart. A page of a mapping is filled from a page of the
+/// object, which only holds while this relation does.
+const _: () = assert!(spec::MMAP_OFFSET_ALIGN == (PAGE_SIZE as u64) * 4);
+/// A record always holds its fixed fields and room for a name.
+const _: () = assert!(DIRENT_FIXED + spec::NAME_MAX / 8 <= DIRENT_MAX);
+
+// ---------------------------------------------------------------------------
+// Step 1: the arguments, and the names they carry
+// ---------------------------------------------------------------------------
+
+/// Copy the zero-terminated path at `addr` into `buf` and return its length.
+///
+/// `path_grammar.limits.terminator`: "a string with no zero byte within the limit
+/// the system accepts has exceeded the limit and answers 63", so a missing
+/// terminator is `ENAMETOOLONG` and not `EFAULT`. A buffer the caller cannot read
+/// is `EFAULT` (`decision_order` step 1).
+fn path_from_user(addr: u64, buf: &mut [u8; PATH_BUF]) -> Result<usize, i32> {
+    if addr == 0 {
+        return Err(errno::EFAULT);
+    }
+    for n in 0..buf.len() {
+        if !uaccess::validate_user_buffer(addr + n as u64, 1) {
+            return Err(errno::EFAULT);
+        }
+        // SAFETY: the byte was just validated as readable by the caller.
+        let b = unsafe { core::ptr::read_volatile((addr + n as u64) as *const u8) };
+        if b == 0 {
+            return Ok(n);
+        }
+        buf[n] = b;
+    }
+    Err(errno::ENAMETOOLONG)
+}
+
+/// True when the access mode of `flags` asks for a change
+/// (`constant/open_access_mode`).
+fn wants_write(flags: i32) -> bool {
+    let mode = (flags as u32) & spec::O_ACCMODE;
+    mode == spec::O_WRONLY || mode == spec::O_RDWR
+}
+
+/// True when the mount at `index` is read-only (`mount_model/volume_table`).
+fn mount_is_read_only(index: u8) -> bool {
+    spec::MOUNTS
+        .get(index as usize)
+        .map(|m| m.read_only == "1")
+        .unwrap_or(true)
+}
+
+// ---------------------------------------------------------------------------
+// The type report (`type_report/stat_mode`)
+// ---------------------------------------------------------------------------
+
+/// The permission bits this backend reports. No row compares them; the record
+/// fixes only how the type is read, and every reader masks with `S_IFMT` first.
+fn permissions(kind: Kind) -> u16 {
+    match kind {
+        Kind::Dir => 0o755,
+        Kind::File => 0o444,
+        Kind::Link => 0o777,
+    }
+}
+
+/// Write the `stat64` of `obj` to `addr`.
+fn publish(addr: u64, obj: Obj) -> SyscallResult {
+    if addr == 0 {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    if !uaccess::validate_user_buffer(addr, core::mem::size_of::<Stat64>() as u64) {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // A directory's `st_size` is not a content size and must not read as
+    // "empty": this backend reports one page, and no row compares it with the
+    // enumeration.
+    let size: i64 = match obj.kind {
+        Kind::Dir => PAGE_SIZE as i64,
+        _ => tree::data(obj.loc).map(|d| d.len() as i64).unwrap_or(0),
+    };
+    let st = Stat64 {
+        st_dev: 1,
+        st_mode: obj.kind.file_type() | permissions(obj.kind),
+        st_nlink: tree::nlink(obj.loc),
+        st_ino: tree::identity(obj.loc),
+        st_uid: 0,
+        st_gid: 0,
+        st_rdev: 0,
+        _pad0: 0,
+        // A system without a creation time leaves the field zero rather than
+        // inventing one, and this backend reports no time at all.
+        st_atimespec: zero,
+        st_mtimespec: zero,
+        st_ctimespec: zero,
+        st_birthtimespec: zero,
+        st_size: size,
+        st_blocks: (size + 511) / 512,
+        st_blksize: PAGE_SIZE as u32,
+        st_flags: 0,
+        st_gen: 0,
+        st_lspare: 0,
+        st_qspare: [0; 2],
+    };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &st as *const Stat64 as *const u8,
+            core::mem::size_of::<Stat64>(),
+        )
+    };
+    // SAFETY: the destination was validated as a writable buffer of that size.
+    match unsafe { vm::write_user(addr, bytes) } {
+        Some(_) => SyscallResult::ok(0),
+        None => SyscallResult::err(errno::EFAULT),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// open, openat, close
+// ---------------------------------------------------------------------------
+
+/// The answer of a change on an object that exists.
+///
+/// `backend_contract/staging_tree.changes.decision`: the backend *models* the
+/// request and refuses it because the tree is read-only, so the answer is 30 and
+/// never 45. A mount that declared itself writable would still have no writable
+/// backend behind it, and a change nothing can perform answers 45 — never a
+/// success it did not carry out.
+fn refuses_change() -> SyscallResult {
+    if mount_is_read_only(0) {
+        SyscallResult::err(errno::EROFS)
+    } else {
+        SyscallResult::err(errno::ENOTSUP)
+    }
+}
+
+/// Open `path` with its name resolved from `base`.
+///
+/// The order is the decision order: the name resolves first (2, 20, 62, 63), then
+/// the object's kind (21 EISDIR for a directory opened for writing), then the
+/// mount (30 for a write open of a file of a read-only tree).
+fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
+    let wrote = wants_write(flags);
+    let obj = match vfs::resolve_at(base, path, true) {
+        Ok(obj) => obj,
+        Err(e) => return SyscallResult::err(e),
+    };
+    if wrote && obj.kind == Kind::Dir {
+        return SyscallResult::err(errno::EISDIR);
+    }
+    if wrote {
+        // Every mount of this table is read-only, and so is the reserved
+        // surface: a write open of an object that exists is a change.
+        return refuses_change();
+    }
+    match vfs::open_obj(obj) {
+        Ok(fd) => SyscallResult::ok(fd as u64),
+        Err(e) => SyscallResult::err(e),
+    }
+}
+
+fn h_open(args: &[u64; 8]) -> SyscallResult {
+    let mut buf = [0u8; PATH_BUF];
+    let n = match path_from_user(args[0], &mut buf) {
+        Ok(n) => n,
+        Err(e) => return SyscallResult::err(e),
+    };
+    let res = open_path(&buf[..n], vfs::cwd(), args[1] as i32);
+    trace_open("open", &buf[..n], args[1] as i32, res);
+    res
+}
+
+fn h_openat(args: &[u64; 8]) -> SyscallResult {
+    let mut buf = [0u8; PATH_BUF];
+    let n = match path_from_user(args[1], &mut buf) {
+        Ok(n) => n,
+        Err(e) => return SyscallResult::err(e),
+    };
+    // The first argument must be a descriptor open on a directory. An absolute
+    // path is resolved from the root and the descriptor is not consulted, but a
+    // number that is not open still names nothing to resolve into
+    // (decision order step 2 before step 3).
+    let fd = args[0] as i32;
+    let dir = match vfs::object(fd) {
+        Some(obj) => obj,
+        None => return SyscallResult::err(errno::EBADF),
+    };
+    if dir.kind != Kind::Dir {
+        return SyscallResult::err(errno::ENOTDIR);
+    }
+    let res = open_path(&buf[..n], dir.loc, args[2] as i32);
+    trace_open("openat", &buf[..n], args[2] as i32, res);
+    res
+}
+
+/// A one-line trace of an open, so a boot transcript names the file a loader
+/// asked for and the answer it received.
+fn trace_open(what: &str, path: &[u8], flags: i32, res: SyscallResult) {
+    if res.error {
+        crate::println!(
+            "[vfs] {}(\"{}\", flags={:#x}) -> errno {}",
+            what,
+            Trace(path),
+            flags,
+            res.value as i32
+        );
+    } else {
+        crate::println!(
+            "[vfs] {}(\"{}\", flags={:#x}) -> fd {}",
+            what,
+            Trace(path),
+            flags,
+            res.value as i32
+        );
+    }
+}
+
+/// Rendering a path for the trace of an open.
+///
+/// A name is a byte string and no encoding is assumed
+/// (`path_grammar.components.name_bytes`), so a byte that is not printable text
+/// is written as its hexadecimal value instead of being dropped or replaced.
+struct Trace<'a>(&'a [u8]);
+
+impl core::fmt::Display for Trace<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for &b in self.0 {
+            if (0x20..0x7f).contains(&b) && b != b'\\' {
+                f.write_str(core::str::from_utf8(&[b]).unwrap_or("?"))?;
+            } else {
+                f.write_str("\\x")?;
+                f.write_str(HEX[(b >> 4) as usize])?;
+                f.write_str(HEX[(b & 0xf) as usize])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The hexadecimal digits, one character each.
+static HEX: [&str; 16] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
+];
+
+fn h_close(args: &[u64; 8]) -> SyscallResult {
+    match vfs::close(args[0] as i32) {
+        Ok(()) => SyscallResult::ok(0),
+        Err(e) => SyscallResult::err(e),
+    }
+}
+
+/// `fcntl(fd, cmd, arg)`: the console descriptor flags, and the descriptors of
+/// this layer, which carry no flag word of their own.
+fn h_fcntl(args: &[u64; 8]) -> SyscallResult {
+    let fd = args[0] as i32;
+    let cmd = args[1] as i32;
+    if matches!(fd, 0 | 1 | 2) {
+        return match cmd {
+            c if c == crate::abi::contract::console::F_GETFD => {
+                SyscallResult::ok(crate::abi::contract::console::OPEN_FLAGS)
+            }
+            _ => SyscallResult::ok(0),
+        };
+    }
+    if !vfs::is_open(fd) {
+        return SyscallResult::err(errno::EBADF);
+    }
+    SyscallResult::ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// read, pread, write, lseek
+// ---------------------------------------------------------------------------
+
+/// `read(fd, buf, nbyte)` on an object of this layer.
+///
+/// A directory is refused with `EISDIR` and the enumeration position is left
+/// alone; a regular file is read at the descriptor's position, which advances.
+pub fn read_file(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
+    if nbyte == 0 {
+        return SyscallResult::ok(0);
+    }
+    if buf == 0 || !uaccess::validate_user_buffer(buf, nbyte) {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    let mut tmp = [0u8; 256];
+    let mut done = 0u64;
+    while done < nbyte {
+        let want = core::cmp::min(tmp.len() as u64, nbyte - done) as usize;
+        match vfs::read(fd, &mut tmp[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                // SAFETY: the destination was validated for the whole length.
+                if unsafe { vm::write_user(buf + done, &tmp[..n]) }.is_none() {
+                    return SyscallResult::err(errno::EFAULT);
+                }
+                done += n as u64;
+            }
+            Err(e) => {
+                if done == 0 {
+                    return SyscallResult::err(e);
+                }
+                break;
+            }
+        }
+    }
+    SyscallResult::ok(done)
+}
+
+fn h_pread(args: &[u64; 8]) -> SyscallResult {
+    let fd = args[0] as i32;
+    let buf = args[1];
+    let nbyte = args[2];
+    let off = args[3];
+    if !vfs::is_open(fd) {
+        return SyscallResult::err(errno::EBADF);
+    }
+    if nbyte == 0 {
+        return SyscallResult::ok(0);
+    }
+    if buf == 0 || !uaccess::validate_user_buffer(buf, nbyte) {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    let mut tmp = [0u8; 256];
+    let mut done = 0u64;
+    while done < nbyte {
+        let want = core::cmp::min(tmp.len() as u64, nbyte - done) as usize;
+        match vfs::read_at(fd, off + done, &mut tmp[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                // SAFETY: the destination was validated for the whole length.
+                if unsafe { vm::write_user(buf + done, &tmp[..n]) }.is_none() {
+                    return SyscallResult::err(errno::EFAULT);
+                }
+                done += n as u64;
+            }
+            Err(e) => {
+                if done == 0 {
+                    return SyscallResult::err(e);
+                }
+                break;
+            }
+        }
+    }
+    SyscallResult::ok(done)
+}
+
+/// `write(fd, buf, nbyte)` on an object of this layer: a change, and the tree is
+/// read-only.
+///
+/// The arguments are decided first (step 1), then the descriptor (step 2), then
+/// the mount (step 5) — a write to a descriptor that is not open answers 9 and a
+/// write to a file of this tree answers 30.
+///
+/// This is the store's route of call 4 and not a handler of that call: the call's
+/// one handler is `syscall::bsd::h_write`, which answers the three standard
+/// descriptors itself (`one_binding_per_call`) and sends every other number here.
+/// The descriptor step is therefore reached in practice: every number above the
+/// third that this table does not hold arrives here and answers 9.
+pub fn write_file(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
+    if nbyte > crate::abi::contract::write_entry::MAX_LENGTH {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    if nbyte != 0 && (buf == 0 || !uaccess::validate_user_buffer(buf, nbyte)) {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    if !vfs::is_open(fd) {
+        return SyscallResult::err(errno::EBADF);
+    }
+    refuses_change()
+}
+
+fn h_lseek(args: &[u64; 8]) -> SyscallResult {
+    match vfs::seek(args[0] as i32, args[1] as i64, args[2] as i32) {
+        Ok(pos) => SyscallResult::ok(pos),
+        Err(e) => SyscallResult::err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// enumeration (`enumeration_contract/directory_entries`)
+// ---------------------------------------------------------------------------
+
+/// The length of the record that carries `namlen` bytes of name.
+fn record_length(namlen: usize) -> usize {
+    (DIRENT_FIXED + namlen + 1 + 7) & !7
+}
+
+/// `getdirentries(fd, buf, count, basep)`.
+///
+/// One record per entry, `.` and `..` included, a returned value of 0 at the end
+/// and never for a short buffer, and a partial fill that stops before the record
+/// that does not fit.
+fn h_getdirentries(args: &[u64; 8]) -> SyscallResult {
+    let fd = args[0] as i32;
+    let buf = args[1];
+    let count = args[2];
+    let basep = args[3];
+    // Step 1: a length that cannot be meant, and a destination the caller cannot
+    // write.
+    if count == 0 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    if buf == 0 || !uaccess::validate_user_buffer(buf, count) {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    if basep != 0 && !uaccess::validate_user_buffer(basep, 8) {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    // Step 2 and the object's kind: a descriptor that is not open answers 9, and
+    // one open on something that is not a directory answers 20 — an empty list is
+    // not one of the two.
+    match vfs::object(fd) {
+        Some(obj) => {
+            if obj.kind != Kind::Dir {
+                return SyscallResult::err(errno::ENOTDIR);
+            }
+        }
+        None => return SyscallResult::err(errno::EBADF),
+    }
+
+    let mut record = [0u8; DIRENT_MAX];
+    let mut written = 0u64;
+    loop {
+        let entry = match vfs::peek_entry(fd) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => break,
+            Err(e) => {
+                if written == 0 {
+                    return SyscallResult::err(e);
+                }
+                break;
+            }
+        };
+        let namlen = entry.name.len();
+        let reclen = record_length(namlen);
+        if written + reclen as u64 > count {
+            // `buffer_rules.short_buffer`: a buffer that does not hold the first
+            // record is `EINVAL` and nothing is written; one that holds some
+            // records is filled with those, and never with a partial record.
+            if written == 0 {
+                return SyscallResult::err(errno::EINVAL);
+            }
+            break;
+        }
+        record[..8].copy_from_slice(&entry.ino.to_le_bytes());
+        record[8..16].copy_from_slice(&0u64.to_le_bytes());
+        record[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+        record[18..20].copy_from_slice(&(namlen as u16).to_le_bytes());
+        record[20] = entry.obj.kind.entry_type();
+        record[DIRENT_FIXED..DIRENT_FIXED + namlen].copy_from_slice(entry.name.as_bytes());
+        for b in record[DIRENT_FIXED + namlen..reclen].iter_mut() {
+            *b = 0;
+        }
+        // SAFETY: the destination was validated for `count` bytes and `reclen`
+        // records fit in what is left of it.
+        if unsafe { vm::write_user(buf + written, &record[..reclen]) }.is_none() {
+            return SyscallResult::err(errno::EFAULT);
+        }
+        written += reclen as u64;
+        if let Err(e) = vfs::advance(fd) {
+            return SyscallResult::err(e);
+        }
+    }
+    if basep != 0 {
+        // The position cell of the call: the offset this pass reached, which for
+        // a directory of this layer is counted in entries and not reported.
+        // SAFETY: validated above as a writable 8-byte cell.
+        unsafe {
+            let _ = vm::write_user_u64(basep, 0);
+        }
+    }
+    SyscallResult::ok(written)
+}
+
+// ---------------------------------------------------------------------------
+// the type report by name and by descriptor
+// ---------------------------------------------------------------------------
+
+fn stat_path(addr: u64, buf_addr: u64, follow_last: bool) -> SyscallResult {
+    let mut buf = [0u8; PATH_BUF];
+    let n = match path_from_user(addr, &mut buf) {
+        Ok(n) => n,
+        Err(e) => return SyscallResult::err(e),
+    };
+    match vfs::resolve(&buf[..n], follow_last) {
+        Ok(obj) => publish(buf_addr, obj),
+        Err(e) => {
+            crate::println!(
+                "[vfs] stat(\"{}\") -> errno {}",
+                Trace(&buf[..n]),
+                e
+            );
+            SyscallResult::err(e)
+        }
+    }
+}
+
+fn h_stat(args: &[u64; 8]) -> SyscallResult {
+    stat_path(args[0], args[1], true)
+}
+
+fn h_lstat(args: &[u64; 8]) -> SyscallResult {
+    stat_path(args[0], args[1], false)
+}
+
+fn h_fstat(args: &[u64; 8]) -> SyscallResult {
+    match vfs::object(args[0] as i32) {
+        Some(obj) => publish(args[1], obj),
+        None => SyscallResult::err(errno::EBADF),
+    }
+}
+
+/// `fstatat(fd, path, ub, flag)`: the descriptor form of the type report.
+///
+/// An empty path names the descriptor's own object, and a relative path is
+/// resolved from that descriptor when it is one this layer holds open; any other
+/// number means the current directory (`descriptor_contract/directory_descriptor.
+/// relative_open.sentinel`, whose value this file does not fix).
+fn h_fstatat(args: &[u64; 8]) -> SyscallResult {
+    let fd = args[0] as i32;
+    let mut buf = [0u8; PATH_BUF];
+    let n = match path_from_user(args[1], &mut buf) {
+        Ok(n) => n,
+        Err(e) => return SyscallResult::err(e),
+    };
+    if n == 0 {
+        return h_fstat(&[args[0], args[2], 0, 0, 0, 0, 0, 0]);
+    }
+    // `AT_SYMLINK_NOFOLLOW` is the one flag bit of this call this layer reads: it
+    // is what makes the call the name form of `lstat`.
+    let follow = (args[3] as i32) & AT_SYMLINK_NOFOLLOW == 0;
+    let base = match vfs::object(fd) {
+        Some(obj) if obj.kind == Kind::Dir => obj.loc,
+        _ => vfs::cwd(),
+    };
+    match vfs::resolve_at(base, &buf[..n], follow) {
+        Ok(obj) => publish(args[2], obj),
+        Err(e) => SyscallResult::err(e),
+    }
+}
+
+/// `AT_SYMLINK_NOFOLLOW` of the platform's `fstatat`.
+const AT_SYMLINK_NOFOLLOW: i32 = 0x0020;
+
+// ---------------------------------------------------------------------------
+// the current directory (`path_grammar.current_directory`)
+// ---------------------------------------------------------------------------
+
+fn h_chdir(args: &[u64; 8]) -> SyscallResult {
+    let mut buf = [0u8; PATH_BUF];
+    let n = match path_from_user(args[0], &mut buf) {
+        Ok(n) => n,
+        Err(e) => return SyscallResult::err(e),
+    };
+    match vfs::resolve(&buf[..n], true) {
+        Ok(obj) if obj.kind == Kind::Dir => {
+            vfs::set_cwd(obj.loc);
+            SyscallResult::ok(0)
+        }
+        Ok(_) => SyscallResult::err(errno::ENOTDIR),
+        Err(e) => SyscallResult::err(e),
+    }
+}
+
+fn h_fchdir(args: &[u64; 8]) -> SyscallResult {
+    match vfs::object(args[0] as i32) {
+        Some(obj) if obj.kind == Kind::Dir => {
+            vfs::set_cwd(obj.loc);
+            SyscallResult::ok(0)
+        }
+        Some(_) => SyscallResult::err(errno::ENOTDIR),
+        None => SyscallResult::err(errno::EBADF),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the link's own bytes (`path_grammar.symbolic_links.not_resolved`)
+// ---------------------------------------------------------------------------
+
+fn readlink_at(base: Loc, addr: u64, out: u64, count: u64) -> SyscallResult {
+    let mut buf = [0u8; PATH_BUF];
+    let n = match path_from_user(addr, &mut buf) {
+        Ok(n) => n,
+        Err(e) => return SyscallResult::err(e),
+    };
+    if out == 0 || count == 0 {
+        return SyscallResult::ok(0);
+    }
+    if !uaccess::validate_user_buffer(out, count) {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    let obj = match vfs::resolve_at(base, &buf[..n], false) {
+        Ok(obj) => obj,
+        Err(e) => return SyscallResult::err(e),
+    };
+    if obj.kind != Kind::Link {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    let target = tree::data(obj.loc).unwrap_or(&[]);
+    let n = core::cmp::min(target.len() as u64, count) as usize;
+    // SAFETY: the destination was validated for `count` bytes.
+    match unsafe { vm::write_user(out, &target[..n]) } {
+        Some(_) => SyscallResult::ok(n as u64),
+        None => SyscallResult::err(errno::EFAULT),
+    }
+}
+
+fn h_readlink(args: &[u64; 8]) -> SyscallResult {
+    readlink_at(vfs::cwd(), args[0], args[1], args[2])
+}
+
+fn h_readlinkat(args: &[u64; 8]) -> SyscallResult {
+    let base = match vfs::object(args[0] as i32) {
+        Some(obj) if obj.kind == Kind::Dir => obj.loc,
+        _ => vfs::cwd(),
+    };
+    readlink_at(base, args[1], args[2], args[3])
+}
+
+// ---------------------------------------------------------------------------
+// the attribute namespace (`attribute_namespace/generic_attributes`)
+// ---------------------------------------------------------------------------
+
+/// The read-only backend holds no attribute at all: a read of any name answers
+/// `ENOATTR`, and a listing answers 0 with nothing written — an empty list is a
+/// fact and not an error.
+fn reads_attribute(args: &[u64; 8], by_descriptor: bool) -> SyscallResult {
+    let (path_addr, size_addr) = if by_descriptor {
+        (None, args[3])
+    } else {
+        (Some(args[0]), args[3])
+    };
+    let base = if by_descriptor {
+        match vfs::object(args[0] as i32) {
+            Some(obj) => obj.loc,
+            None => return SyscallResult::err(errno::EBADF),
+        }
+    } else {
+        vfs::cwd()
+    };
+    if let Some(addr) = path_addr {
+        let mut buf = [0u8; PATH_BUF];
+        let n = match path_from_user(addr, &mut buf) {
+            Ok(n) => n,
+            Err(e) => return SyscallResult::err(e),
+        };
+        match vfs::resolve_at(base, &buf[..n], true) {
+            Ok(_) => {}
+            Err(e) => return SyscallResult::err(e),
+        }
+    } else if !vfs::is_open(args[0] as i32) {
+        return SyscallResult::err(errno::EBADF);
+    }
+    // The namespace exists and holds nothing: the answer of a name is
+    // `ENOATTR` and never `ENOENT`, which would send a caller to another path.
+    let _ = size_addr;
+    SyscallResult::err(errno::ENOATTR)
+}
+
+/// The listing of an empty namespace: 0, nothing written — including for a
+/// request that only asks for the length.
+fn lists_attributes(args: &[u64; 8], by_descriptor: bool) -> SyscallResult {
+    if by_descriptor {
+        if !vfs::is_open(args[0] as i32) {
+            return SyscallResult::err(errno::EBADF);
+        }
+        return SyscallResult::ok(0);
+    }
+    let mut buf = [0u8; PATH_BUF];
+    let n = match path_from_user(args[0], &mut buf) {
+        Ok(n) => n,
+        Err(e) => return SyscallResult::err(e),
+    };
+    match vfs::resolve(&buf[..n], true) {
+        Ok(_) => SyscallResult::ok(0),
+        Err(e) => SyscallResult::err(e),
+    }
+}
+
+/// `getxattr(path, name, value, size, position, options)` (234).
+fn h_getxattr(args: &[u64; 8]) -> SyscallResult {
+    reads_attribute(args, false)
+}
+
+/// `fgetxattr(fd, name, value, size, position, options)` (235).
+fn h_fgetxattr(args: &[u64; 8]) -> SyscallResult {
+    reads_attribute(args, true)
+}
+
+/// `listxattr(path, namebuf, bufsize, options)` (240).
+fn h_listxattr(args: &[u64; 8]) -> SyscallResult {
+    lists_attributes(args, false)
+}
+
+/// `flistxattr(fd, namebuf, bufsize, options)` (241).
+fn h_flistxattr(args: &[u64; 8]) -> SyscallResult {
+    lists_attributes(args, true)
+}
+
+// ---------------------------------------------------------------------------
+// a mapped file (`mmap_contract/read_only_backing`)
+// ---------------------------------------------------------------------------
+
+/// `mmap(addr, len, prot, flags, fd, pos)` of a file's bytes.
+///
+/// The offset must be a multiple of the alignment the record states
+/// (`spec::MMAP_OFFSET_ALIGN`), and it is refused rather than rounded down. A
+/// mapping of a directory is `ENODEV`, and a writable shared mapping of a
+/// descriptor open read-only is `EACCES`.
+pub fn map_file(args: &[u64; 8]) -> SyscallResult {
+    let addr = args[0];
+    let len = args[1];
+    let prot = args[2] as i32;
+    let flags = args[3] as i32;
+    let fd = args[4] as i32;
+    let pos = args[5];
+    // Step 1: the arguments.
+    if len == 0 || prot & !PROT_ALL != 0 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    if pos % spec::MMAP_OFFSET_ALIGN != 0 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    // Step 2 and step 4.
+    let obj = match vfs::object(fd) {
+        Some(obj) => obj,
+        None => return SyscallResult::err(errno::EBADF),
+    };
+    if obj.kind == Kind::Dir {
+        return SyscallResult::err(errno::ENODEV);
+    }
+    if prot & PROT_WRITE != 0 && flags & MAP_SHARED != 0 {
+        return SyscallResult::err(errno::EACCES);
+    }
+    let data = tree::data(obj.loc).unwrap_or(&[]);
+    if pos >= data.len() as u64 {
+        // Nothing of the object is in the mapping: every page of it is outside
+        // the file, so the mapping is placed and every access to it faults.
+        // SAFETY: the placement is a fresh range of the caller's address space
+        // and the content is a kernel slice; nothing of the caller's is touched
+        // before the placement succeeds.
+        return match unsafe { map_place(addr, len, prot, flags, &[]) } {
+            Ok(base) => SyscallResult::ok(base),
+            Err(e) => SyscallResult::err(e),
+        };
+    }
+    // SAFETY: as above; the content is the object's bytes from the offset the
+    // call names.
+    match unsafe { map_place(addr, len, prot, flags, &data[pos as usize..]) } {
+        Ok(base) => SyscallResult::ok(base),
+        Err(e) => SyscallResult::err(e),
+    }
+}
+
+/// Place the pages of a mapping and fill the ones the object covers.
+///
+/// A page that starts at or beyond the object's length is not mapped at all, so
+/// an access to it is a translation fault and not a read of zeros
+/// (`mmap_contract/read_only_backing.content.past_the_end`). The bytes between
+/// the object's last byte and the end of its final page are inside a mapped page
+/// and therefore read as zero: the granule this kernel maps with is a 4 KiB page
+/// and the record's alignment is the 16 KiB one, so no leaf descriptor can end the
+/// object inside that page. That limit is reported as a residual, not papered
+/// over with a value.
+unsafe fn map_place(addr: u64, len: u64, prot: i32, flags: i32, content: &[u8]) -> Result<u64, i32> {
+    let placement = if flags & MAP_FIXED != 0 {
+        Placement::Fixed {
+            base: addr,
+            replace: true,
+        }
+    } else {
+        Placement::Anywhere { hint: addr }
+    };
+    // A mapped file's base is aligned to the record's page size, so that the
+    // offset and the base agree on one granule.
+    let align = spec::MMAP_OFFSET_ALIGN - 1;
+    let base = match vm::map_region(placement, len, prot, align, VmaKind::Anon, "mmap.file") {
+        Ok(base) => base,
+        Err(e) => return Err(e.errno),
+    };
+    // The bytes are copied through the page tables, so a read-only mapping needs
+    // no writable window of its own. Only what the mapping covers is copied: the
+    // rest of the object is reachable through a longer request, not through this
+    // one.
+    let to_copy = core::cmp::min(content.len(), len as usize);
+    let mut copied = 0usize;
+    while copied < to_copy {
+        let n = core::cmp::min(PAGE_SIZE, to_copy - copied);
+        // SAFETY: the page was just mapped by this function, and the write goes
+        // to the frame behind it, not to a caller-controlled address.
+        if unsafe { vm::write_user(base + copied as u64, &content[copied..copied + n]) }.is_none() {
+            return Err(errno::EFAULT);
+        }
+        copied += n;
+    }
+    // The pages that lie entirely outside the object are not part of it: an
+    // access to one of them is a translation fault, never a read of zeros.
+    let first_outside =
+        base + ((to_copy as u64 + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1));
+    let mut va = first_outside;
+    while va < base + len {
+        // SAFETY: the address is inside the range this function placed, and the
+        // frame behind it belongs to that placement.
+        unsafe {
+            paging::unmap_user_page_and_free(va);
+        }
+        va += PAGE_SIZE as u64;
+    }
+    Ok(base)
+}
+
+// ---------------------------------------------------------------------------
+// the refusals of the read-only backend
+// ---------------------------------------------------------------------------
+
+/// A change of a name or a content that the caller named: the name resolves
+/// first, then the mount refuses.
+fn refuse_path(addr: u64) -> SyscallResult {
+    let mut buf = [0u8; PATH_BUF];
+    let n = match path_from_user(addr, &mut buf) {
+        Ok(n) => n,
+        Err(e) => return SyscallResult::err(e),
+    };
+    match vfs::resolve(&buf[..n], true) {
+        Ok(_) => refuses_change(),
+        Err(e) => SyscallResult::err(e),
+    }
+}
+
+/// A change through a descriptor: the descriptor must be open, then the mount
+/// refuses.
+fn refuse_fd(fd: i32) -> SyscallResult {
+    if !vfs::is_open(fd) {
+        return SyscallResult::err(errno::EBADF);
+    }
+    refuses_change()
+}
+
+/// A change that creates a name: nothing resolves, and the mount refuses.
+fn h_unlink(args: &[u64; 8]) -> SyscallResult {
+    refuse_path(args[0])
+}
+
+fn h_rmdir(args: &[u64; 8]) -> SyscallResult {
+    refuse_path(args[0])
+}
+
+fn h_chmod(args: &[u64; 8]) -> SyscallResult {
+    refuse_path(args[0])
+}
+
+fn h_chown(args: &[u64; 8]) -> SyscallResult {
+    refuse_path(args[0])
+}
+
+fn h_utimes(args: &[u64; 8]) -> SyscallResult {
+    refuse_path(args[0])
+}
+
+fn h_truncate(args: &[u64; 8]) -> SyscallResult {
+    refuse_path(args[0])
+}
+
+fn h_setxattr(args: &[u64; 8]) -> SyscallResult {
+    refuse_path(args[0])
+}
+
+fn h_removexattr(args: &[u64; 8]) -> SyscallResult {
+    refuse_path(args[0])
+}
+
+fn h_rename(args: &[u64; 8]) -> SyscallResult {
+    refuse_path(args[0])
+}
+
+fn h_fchmod(args: &[u64; 8]) -> SyscallResult {
+    refuse_fd(args[0] as i32)
+}
+
+fn h_futimes(args: &[u64; 8]) -> SyscallResult {
+    refuse_fd(args[0] as i32)
+}
+
+fn h_ftruncate(args: &[u64; 8]) -> SyscallResult {
+    refuse_fd(args[0] as i32)
+}
+
+fn h_fsetxattr(args: &[u64; 8]) -> SyscallResult {
+    refuse_fd(args[0] as i32)
+}
+
+fn h_fremovexattr(args: &[u64; 8]) -> SyscallResult {
+    refuse_fd(args[0] as i32)
+}
+
+/// `mkdir`, `link` and `symlink` create a name, so no name of the request must
+/// exist for the mount to refuse it.
+fn h_creates(_args: &[u64; 8]) -> SyscallResult {
+    refuses_change()
+}
+
+/// A flush of an object that was not changed answers 0 and does nothing.
+fn h_flush(_args: &[u64; 8]) -> SyscallResult {
+    SyscallResult::ok(0)
+}
+
+/// A flush through a descriptor: the descriptor must be open, and a read-only
+/// object has nothing to write back.
+fn h_fsync(args: &[u64; 8]) -> SyscallResult {
+    let fd = args[0] as i32;
+    if matches!(fd, 0 | 1 | 2) {
+        // The console descriptors have nothing to flush either.
+        return SyscallResult::ok(0);
+    }
+    if !vfs::is_open(fd) {
+        return SyscallResult::err(errno::EBADF);
+    }
+    SyscallResult::ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// registration
+// ---------------------------------------------------------------------------
+
+/// The calls whose answer this layer decides by the shape of the request, one
+/// row per call number.
+///
+/// A call is bound once: [`install`] binds these rows and the rows of the
+/// refusal table that this table and [`ANSWERED_ELSEWHERE`] do not name, and
+/// never both. The assertions below refuse the two mistakes that put two
+/// implementations behind one number — the same number twice here, and a number
+/// that `syscall::bsd` binds, which is where `read` (3) and `write` (4) belong
+/// because the console route of both is that module's.
+pub(crate) const CALLS: &[Binding] = &[
+    Binding { number: 5, handler: h_open },
+    Binding { number: 398, handler: h_open },
+    Binding { number: 463, handler: h_openat },
+    Binding { number: 6, handler: h_close },
+    Binding { number: 399, handler: h_close },
+    Binding { number: 92, handler: h_fcntl },
+    Binding { number: 406, handler: h_fcntl },
+    Binding { number: 153, handler: h_pread },
+    Binding { number: 414, handler: h_pread },
+    Binding { number: 196, handler: h_getdirentries },
+    Binding { number: 199, handler: h_lseek },
+    Binding { number: 188, handler: h_stat },
+    Binding { number: 338, handler: h_stat },
+    Binding { number: 190, handler: h_lstat },
+    Binding { number: 189, handler: h_fstat },
+    Binding { number: 339, handler: h_fstat },
+    Binding { number: 469, handler: h_fstatat },
+    Binding { number: 470, handler: h_fstatat },
+    Binding { number: 12, handler: h_chdir },
+    Binding { number: 13, handler: h_fchdir },
+    Binding { number: 58, handler: h_readlink },
+    Binding { number: 473, handler: h_readlinkat },
+    Binding { number: 234, handler: h_getxattr },
+    Binding { number: 235, handler: h_fgetxattr },
+    Binding { number: 240, handler: h_listxattr },
+    Binding { number: 241, handler: h_flistxattr },
+    Binding { number: 236, handler: h_setxattr },
+    Binding { number: 237, handler: h_fsetxattr },
+    Binding { number: 238, handler: h_removexattr },
+    Binding { number: 239, handler: h_fremovexattr },
+    Binding { number: 10, handler: h_unlink },
+    Binding { number: 137, handler: h_rmdir },
+    Binding { number: 128, handler: h_rename },
+    Binding { number: 136, handler: h_creates },
+    Binding { number: 57, handler: h_creates },
+    Binding { number: 9, handler: h_creates },
+    Binding { number: 15, handler: h_chmod },
+    Binding { number: 16, handler: h_chown },
+    Binding { number: 124, handler: h_fchmod },
+    Binding { number: 138, handler: h_utimes },
+    Binding { number: 139, handler: h_futimes },
+    Binding { number: 200, handler: h_truncate },
+    Binding { number: 201, handler: h_ftruncate },
+    // A flush of one descriptor asks whether the descriptor is open, which the
+    // table's answer of 0 does not.
+    Binding { number: 95, handler: h_fsync },
+];
+
+/// The calls `spec::REFUSALS` lists that this layer does not bind, each with the
+/// table that does.
+///
+/// `write` (4) is the one such call. `syscall::bsd::h_write` answers it for the
+/// console and asks this layer for a descriptor of its own table, so the call has
+/// one implementation with two routes. Binding it here as well replaced that
+/// implementation, and since descriptors 1 and 2 are not in this layer's table
+/// the writes that describe a failure were answered 9 and never reached the
+/// console: the call that a program's only report goes through was the one call
+/// the two modules both answered.
+const ANSWERED_ELSEWHERE: &[(u32, &[Binding])] = &[(
+    crate::abi::contract::write_entry::NUMBER as u32,
+    crate::syscall::bsd::CALLS,
+)];
+
+/// True when a call of the refusal table has a handler of its own shape, or is
+/// answered by another layer: such a row is answered by the owner and never
+/// bound a second time by the walk in [`install`].
+const fn claimed(number: u32) -> bool {
+    if bound_count(CALLS, number) != 0 {
+        return true;
+    }
+    let mut i = 0;
+    while i < ANSWERED_ELSEWHERE.len() {
+        if ANSWERED_ELSEWHERE[i].0 == number {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True when `number` is a call of `backend_contract/staging_tree.changes.table`.
+const fn is_refused(number: u32) -> bool {
+    let mut i = 0;
+    while i < spec::REFUSAL_NUMBERS.len() {
+        if spec::REFUSAL_NUMBERS[i] == number {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// One implementation per call number in this layer.
+const _: () = assert!(
+    repetitions(CALLS) == 0,
+    "vfs::ops binds the same call number twice: one number, one implementation"
+);
+
+/// ...and no number of this layer is one that `syscall::bsd` binds.
+///
+/// This is the check the console path of `write` needed. Call 4 was bound by both
+/// modules, and because this layer is installed last its handler answered every
+/// write — including the writes that are how a program reports anything.
+const _: () = assert!(
+    overlaps(CALLS, crate::syscall::bsd::CALLS) == 0,
+    "vfs::ops and syscall::bsd bind the same call number: the console route and the \
+     filesystem route are two branches of one handler, not two handlers"
+);
+
+/// A call declared as answered elsewhere is a row of the refusal table, is bound
+/// exactly once by the table named with it, and is not bound here.
+const _: () = {
+    let mut i = 0;
+    while i < ANSWERED_ELSEWHERE.len() {
+        let number = ANSWERED_ELSEWHERE[i].0;
+        let elsewhere = ANSWERED_ELSEWHERE[i].1;
+        assert!(
+            is_refused(number),
+            "vfs::ops: a call declared answered elsewhere is not a row of the refusal table"
+        );
+        assert!(
+            bound_count(elsewhere, number) == 1,
+            "vfs::ops: the table named for a call answered elsewhere does not bind it once"
+        );
+        assert!(
+            bound_count(CALLS, number) == 0,
+            "vfs::ops: a call declared answered elsewhere is also bound by this layer's table"
+        );
+        i += 1;
+    }
+};
+
+/// Every call of the refusal table that this layer binds by its row is a call no
+/// other layer answers.
+///
+/// The walk in [`install`] binds the rows this layer does not name. A row whose
+/// number `syscall::bsd` already binds would be the second implementation of a
+/// number, so it is refused when the image is built and not replaced when the
+/// system boots.
+const _: () = {
+    let mut i = 0;
+    while i < spec::REFUSAL_NUMBERS.len() {
+        let number = spec::REFUSAL_NUMBERS[i];
+        if !claimed(number) {
+            assert!(
+                bound_count(crate::syscall::bsd::CALLS, number) == 0,
+                "vfs::ops: a row of the refusal table is a call syscall::bsd binds; \
+                 name it in ANSWERED_ELSEWHERE instead of letting the walk bind it"
+            );
+        }
+        i += 1;
+    }
+};
+
+/// Bind one call of this layer, refusing to replace a handler another layer put
+/// there.
+///
+/// This layer is installed last, so a number that is already bound belongs to a
+/// module that ran earlier. Replacing it is how `write` lost its console route;
+/// a collision is therefore reported and the earlier answer is left standing,
+/// which is the direction that keeps a report possible.
+fn bind(number: u32, handler: BsdHandler) {
+    if crate::syscall::has_bsd(number) {
+        crate::println!(
+            "[vfs] refusing to bind call {}: the layer that answered it first keeps it",
+            number
+        );
+        return;
+    }
+    install_table(&[Binding { number, handler }]);
+}
+
+/// Register every call of this layer.
+///
+/// The refusal table is walked, not repeated: a call of
+/// `backend_contract/staging_tree.changes.table` that this layer does not name
+/// gets [`h_flush`] when its answer is 0 and the refusal of its shape when it is
+/// `EROFS`. A call the table does not list is not registered here, and the
+/// dispatcher answers it `ENOSYS` — a statement about the call number, not about
+/// a facility (`degradation_rule/facility_absent.the_answers`).
+pub fn install() {
+    // Walking the table means a row the record adds is answered at the next
+    // build. A row that names a call this layer's table binds, or a call another
+    // layer binds, is skipped: that call has one implementation and the walk is
+    // not it.
+    for row in spec::REFUSALS {
+        if claimed(row.number) {
+            continue;
+        }
+        let answer = if row.answer == 0 { h_flush } else { h_creates };
+        bind(row.number, answer);
+    }
+    for row in CALLS {
+        bind(row.number, row.handler);
+    }
+
+    // The step count of the decision order this layer answers with is the
+    // record's own: the build emits it, and a build-time check refuses an answer
+    // that is not an error value of the table.
+    const _: () = assert!(spec::DECISION_STEPS == 6);
+}

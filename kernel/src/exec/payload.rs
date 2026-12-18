@@ -11,8 +11,8 @@
 //! both size and behaviour.
 //!
 //! [`lookup`] answers with the same `&'static [u8]` shape the built-in embedded
-//! table uses, so `syscall::vfs` can search the payload first and fall back to
-//! the images `build.rs` generates.
+//! table uses, so `vfs` can serve the payload's files from the one tree the
+//! build places (`backend_contract/staging_tree`).
 //!
 //! Licence: MIT OR Apache-2.0.
 

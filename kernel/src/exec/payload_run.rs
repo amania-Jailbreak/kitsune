@@ -3,7 +3,7 @@
 //!
 //! Nothing here runs unless `build.rs` staged a tree, so a plain boot is
 //! unchanged. The program's bytes are read back through the payload VFS
-//! (`syscall::vfs::lookup`) rather than from the images the kernel generates, so
+//! (`vfs::lookup`) rather than from the images the kernel generates, so
 //! the kernel finds `main` and its `LC_LOAD_DYLINKER` exactly the way a user-space
 //! loader would.
 //!
@@ -40,7 +40,8 @@ use crate::macho::MachOImage;
 use crate::mm::commpage;
 use crate::mm::desc::PAGE_SIZE;
 use crate::mm::paging;
-use crate::syscall::{trace, vfs};
+use crate::syscall::trace;
+use crate::vfs;
 
 /// Path preferred as the program to boot when the bundle carries it.
 const PREFERRED_MAIN: &str = "/usr/bin/true";

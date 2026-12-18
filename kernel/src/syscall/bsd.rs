@@ -28,9 +28,10 @@ use crate::drivers::uart;
 use crate::mm::uaccess;
 use crate::mm::vm::{self as vmops, PROT_ALL};
 use crate::mm::vma::VmaKind;
-use crate::syscall::{ports, proc, register_bsd, SyscallResult};
+use crate::syscall::{install_table, ports, proc, repetitions, Binding, SyscallResult};
 
 /// stdin / stdout / stderr, from `descriptor_contract/standard_descriptors`.
+const STDIN: i32 = write_entry::FD_STDIN;
 const STDOUT: i32 = write_entry::FD_STDOUT;
 const STDERR: i32 = write_entry::FD_STDERR;
 
@@ -52,12 +53,31 @@ const STDERR: i32 = write_entry::FD_STDERR;
 ///
 /// The call is never answered with 78 (`required_surface.refusal`): a program
 /// whose only way of reporting is this call has no fallback.
+///
+/// This is the only handler of call 4, and it decides between the destinations a
+/// descriptor number may be bound to
+/// (`backend_contract/staging_tree.one_binding_per_call`): the three standard
+/// descriptors here, and a descriptor open on an object of the mount through
+/// [`crate::vfs::ops::write_file`]. The standard descriptors reach none of the
+/// six steps of `refusal_order/decision_order`, and 30 is never their answer —
+/// "a system that applies step 5 to them answers a console write with a refusal
+/// from a store that was never asked".
 fn h_write(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
-    let buf = args[1];
-    let nbyte = args[2];
+    if fd == STDIN || fd == STDOUT || fd == STDERR {
+        return console_write(fd, args[1], args[2]);
+    }
+    crate::vfs::ops::write_file(fd, args[1], args[2])
+}
 
-    if fd != STDOUT && fd != STDERR {
+/// Put `nbyte` bytes of the user buffer at `buf` on the console.
+///
+/// Descriptor 0 is the standard input and is open for reading only, so a write on
+/// it is `EBADF` and nothing is transferred. The bytes have to be readable by the
+/// caller whether or not a destination exists: an unreadable buffer is a failure
+/// of its own.
+fn console_write(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
+    if fd == STDIN {
         return SyscallResult::err(write_entry::EBADF);
     }
     if nbyte > write_entry::MAX_LENGTH {
@@ -69,8 +89,6 @@ fn h_write(args: &[u64; 8]) -> SyscallResult {
     if buf == 0 {
         return SyscallResult::err(write_entry::EFAULT);
     }
-    // The bytes have to be readable by the caller whether or not a destination
-    // exists: an unreadable buffer is a failure of its own.
     if !uaccess::validate_user_buffer(buf, nbyte) {
         return SyscallResult::err(write_entry::EFAULT);
     }
@@ -117,7 +135,16 @@ fn h_read(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     let buf = args[1];
     let nbyte = args[2];
-    if fd < 0 {
+    // A descriptor of the filesystem layer is read from the object it names, and
+    // a directory is refused there with `EISDIR`
+    // (`descriptor_contract/directory_descriptor.read_on_a_directory`). Every
+    // other descriptor keeps the console path below.
+    if crate::vfs::is_open(fd) {
+        return crate::vfs::ops::read_file(fd, buf, nbyte);
+    }
+    // A number that is not open answers 9, and the console is the three standard
+    // descriptors (`descriptor_contract/directory_descriptor.lifetime.after_close`).
+    if !matches!(fd, 0 | 1 | 2) {
         return SyscallResult::err(errno::EBADF);
     }
     if buf == 0 {
@@ -383,12 +410,11 @@ fn h_mmap(args: &[u64; 8]) -> SyscallResult {
     let flags = args[3] as i32;
 
     if flags & MAP_ANON == 0 {
-        // No vnode-backed mappings: MAP_FILE / fd mappings are unsupported.
-        crate::println!(
-            "[syscall] mmap(flags={:#x}) rejected: MAP_ANON required",
-            flags
-        );
-        return SyscallResult::err(errno::EINVAL);
+        // The bytes of a file of the mount table
+        // (`mmap_contract/read_only_backing`): the offset is aligned to the
+        // record's page size, a directory answers 19, and a writable shared
+        // mapping of a read-only descriptor answers 13.
+        return crate::vfs::ops::map_file(args);
     }
     if len == 0 {
         return SyscallResult::err(errno::EINVAL);
@@ -495,27 +521,45 @@ fn h_mprotect(args: &[u64; 8]) -> SyscallResult {
     }
 }
 
+/// The calls this module binds, one row per call number.
+///
+/// The table is the claim: `install_table` writes each row once, and
+/// [`repetitions`] refuses the same number twice in this module at compile time.
+/// `vfs::ops` declares in its own table that it does not bind the calls named
+/// here, so neither `read` (3) nor `write` (4) — the two calls whose console
+/// route lives in this file — can be bound a second time by the filesystem
+/// layer.
+pub(crate) const CALLS: &[Binding] = &[
+    Binding { number: crate::abi::contract::exit_entry::NUMBER as u32, handler: h_exit }, // exit (1)
+    Binding { number: 3, handler: h_read }, // read
+    Binding { number: write_entry::NUMBER as u32, handler: h_write }, // write (4)
+    Binding { number: 7, handler: h_wait4 }, // wait4, the observing side
+    Binding { number: 37, handler: h_kill }, // kill
+    Binding { number: 328, handler: h_pthread_kill }, // __pthread_kill
+    Binding {
+        number: crate::abi::contract::abnormal::ABORT_WITH_PAYLOAD as u32,
+        handler: h_abort_with_payload,
+    }, // abort_with_payload (521)
+    Binding { number: 20, handler: h_getpid }, // getpid
+    Binding { number: 24, handler: h_getuid }, // getuid
+    Binding { number: 25, handler: h_geteuid }, // geteuid
+    Binding { number: 39, handler: h_getppid }, // getppid
+    Binding { number: 47, handler: h_getgid }, // getgid
+    Binding { number: 43, handler: h_getegid }, // getegid
+    Binding { number: 116, handler: h_gettimeofday }, // gettimeofday
+    Binding { number: 327, handler: h_issetugid }, // issetugid
+    Binding { number: 73, handler: h_munmap }, // munmap
+    Binding { number: 74, handler: h_mprotect }, // mprotect
+    Binding { number: 197, handler: h_mmap }, // mmap
+];
+
+/// One implementation per call number, checked before the image is built.
+const _: () = assert!(
+    repetitions(CALLS) == 0,
+    "syscall::bsd binds the same call number twice: one number, one implementation"
+);
+
 /// Register the handlers used by the milestone. Called once during boot.
 pub fn install_demo_handlers() {
-    register_bsd(crate::abi::contract::exit_entry::NUMBER as u32, h_exit); // exit (1)
-    register_bsd(3, h_read); // read
-    register_bsd(write_entry::NUMBER as u32, h_write); // write (4)
-    register_bsd(7, h_wait4); // wait4, the observing side
-    register_bsd(37, h_kill); // kill
-    register_bsd(328, h_pthread_kill); // __pthread_kill
-    register_bsd(
-        crate::abi::contract::abnormal::ABORT_WITH_PAYLOAD as u32,
-        h_abort_with_payload,
-    ); // abort_with_payload (521)
-    register_bsd(20, h_getpid); // getpid
-    register_bsd(24, h_getuid); // getuid
-    register_bsd(25, h_geteuid); // geteuid
-    register_bsd(39, h_getppid); // getppid
-    register_bsd(47, h_getgid); // getgid
-    register_bsd(43, h_getegid); // getegid
-    register_bsd(116, h_gettimeofday); // gettimeofday
-    register_bsd(327, h_issetugid); // issetugid
-    register_bsd(73, h_munmap); // munmap
-    register_bsd(74, h_mprotect); // mprotect
-    register_bsd(197, h_mmap); // mmap
+    install_table(CALLS);
 }

@@ -52,17 +52,10 @@ pub static MAIN_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kitsune
 /// Universal container holding the dynamic linker.
 pub static DYLD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kitsune_dyld.fat"));
 
-/// Files this kernel can serve to a user-space `open()`/`pread()`.
-static EMBEDDED_FILES: [(&str, &[u8]); 3] = [
-    (DYLD_PATH, DYLD_IMAGE),
-    (MAIN_PATH, MAIN_IMAGE),
-    ("/dev/null", &[]),
-];
-
-/// The embedded file table, in lookup order.
-pub fn embedded_files() -> &'static [(&'static str, &'static [u8])] {
-    &EMBEDDED_FILES
-}
+// The files this system serves to a user-space `open()`/`pread()` are placed in
+// the tree of `vfs` (`backend_contract/staging_tree`), and the two paths above
+// are the loader's names for two of them: `build.rs` checks that the tree holds
+// these bytes and compares these two literals with the paths it places.
 
 /// Facts about one selected slice, gathered before it is mapped.
 struct ImageInfo<'a> {
@@ -461,8 +454,12 @@ pub unsafe fn run() -> bool {
     for (i, s) in apple.iter().enumerate() {
         crate::println!("> 3a: apple[{}] = \"{}\"", i + 1, s);
     }
-    for (path, bytes) in embedded_files() {
-        crate::println!("> 3a: embedded file {} ({} byte(s))", path, bytes.len());
+    for node in crate::vfs::placed() {
+        crate::println!(
+            "> 3a: embedded file {} ({} byte(s))",
+            node.path,
+            node.data.len()
+        );
     }
 
     // ---- 6. hand control to the linker and trace it ----

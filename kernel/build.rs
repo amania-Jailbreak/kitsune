@@ -4470,8 +4470,12 @@ fn walk_payload(root: &Path, dir: &Path, seen: &mut Vec<PathBuf>, out: &mut Vec<
 }
 
 /// Stage the payload tree, emit `<OUT_DIR>/payload_bundle.rs`, and return the
-/// number of files that were staged.
-fn generate_payload_bundle(out_dir: &PathBuf) -> usize {
+/// files that were staged.
+///
+/// The VFS tree of the first backend (`backend_contract/staging_tree`) is built
+/// from this list as well as from the images `build.rs` generates, so the
+/// backend presents exactly what this build placed and nothing else.
+fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
     println!("cargo:rerun-if-env-changed={PAYLOAD_ENV}");
     let bundle_dir = out_dir.join("payload_bundle");
     // A bundle staged by an earlier build must not survive: the kernel links
@@ -4538,7 +4542,7 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> usize {
     }
     let path = out_dir.join("payload_bundle.rs");
     fs::write(&path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
-    staged.len()
+    staged
 }
 
 /// Write the payload self-test tree used by the `KITSUNE_PAYLOAD_DIR` check.
@@ -8461,6 +8465,345 @@ fn verify_main_executable(buf: &[u8]) {
     assert_eq!(rd64(buf, 0x1000), arm64e_rebase(MAIN_CHAIN_TARGET, 0));
 }
 
+// ---------------------------------------------------------------------------
+// one call number, one implementation
+// ---------------------------------------------------------------------------
+
+/// One call the kernel binds, read out of the sources: which table it belongs to,
+/// the number, and the file that binds it.
+struct Claim {
+    table: &'static str,
+    number: u32,
+    file: String,
+}
+
+/// A binding site whose call number the scan cannot read, with the text it saw.
+struct DynamicClaim {
+    file: String,
+    expression: String,
+}
+
+/// The call numbers two modules bind today, and why each second binding stays.
+///
+/// The list is the whole of the exception. The scan refuses a number bound twice
+/// unless it is named here, and it refuses an entry here that is no longer a
+/// duplicate, so neither a new collision nor a stale entry passes. Each one is a
+/// module that runs later and answers with an implementation written for the
+/// calls of that module; collapsing any of them changes which implementation
+/// answers the call, which is a decision about behaviour and not a tidy-up. The
+/// list exists so that the decision is recorded once instead of made again,
+/// silently, by every registration after the first.
+const KNOWN_SECOND_BINDINGS: &[(&str, u32, &str)] = &[
+    ("bsd", 20, "getpid: `syscall::dyld_init` binds it again, with the handler of `syscall::bsd`"),
+    ("bsd", 24, "getuid: `syscall::dyld_init` binds it again, after `syscall::bsd`"),
+    ("bsd", 25, "geteuid: `syscall::dyld_init` binds it again, after `syscall::bsd`"),
+    ("bsd", 43, "getegid: `syscall::dyld_init` binds it again, after `syscall::bsd`"),
+    ("bsd", 47, "getgid: `syscall::dyld_init` binds it again, after `syscall::bsd`"),
+    ("bsd", 327, "issetugid: `syscall::dyld_init` binds it again, after `syscall::bsd`"),
+    ("bsd", 372, "thread_selfid: `syscall::m1` binds it again, after `syscall::dyld_init`"),
+    ("mach", 19, "mach_port slot 19: `syscall::m1` binds it again, after `syscall::dyld_init`"),
+    ("mach", 31, "mach_msg slot 31: `syscall::dyld_init` and `syscall::m1` bind it again"),
+    ("mach", 32, "mach_msg slot 32: `syscall::m1` binds it again, after `syscall::dyld_init`"),
+    ("mach", 47, "mach_msg2 slot 47: `syscall::dyld_init` and `syscall::m1` bind it again"),
+];
+
+/// The numbers the two calls whose console route lives in `syscall::bsd` carry,
+/// read from the record that owns them.
+struct CallNumbers {
+    write: u32,
+    exit: u32,
+    abort: u32,
+}
+
+/// The call numbers of `required_surface` (`30_report_and_exit.jsonl`).
+///
+/// `syscall/bsd.rs` writes `write` and `exit` as `write_entry::NUMBER` and
+/// `exit_entry::NUMBER` — a literal would restate a number the record owns — so
+/// the scan resolves those two tokens and the abort call's through this record.
+fn surface_call_numbers() -> CallNumbers {
+    let report = spec_records("30_report_and_exit.jsonl");
+    let surface = record_named(&report, "required_surface", "report_and_exit");
+    let calls = surface
+        .get("surface")
+        .and_then(Json::as_arr)
+        .expect("required_surface.surface");
+    let number = |name: &str| -> u32 {
+        calls
+            .iter()
+            .find(|e| e.get("name").and_then(Json::as_str) == Some(name))
+            .and_then(|e| e.get("number"))
+            .and_then(Json::as_u64)
+            .unwrap_or_else(|| panic!("required_surface: no number for {name:?}")) as u32
+    };
+    let numbers = CallNumbers {
+        write: number("write"),
+        exit: number("exit"),
+        abort: number("abort_with_payload"),
+    };
+    assert_eq!(
+        (numbers.write, numbers.exit, numbers.abort),
+        (4, 1, 521),
+        "the tokens the scan resolves are not the calls of `syscall/bsd.rs`"
+    );
+    numbers
+}
+
+/// The length of the expression that starts `text`, up to the separator that
+/// ends it: a comma or a closing brace outside any bracket.
+fn expression_len(text: &str) -> usize {
+    let mut depth = 0usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' | '}' if depth == 0 => return index,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// The number an expression names, or `None` when the scan cannot read it.
+fn resolve_claim(expression: &str, numbers: &CallNumbers) -> Option<u32> {
+    let text = expression.trim();
+    if let Ok(value) = text.parse::<u32>() {
+        return Some(value);
+    }
+    for (token, number) in [
+        ("write_entry::NUMBER", numbers.write),
+        ("exit_entry::NUMBER", numbers.exit),
+        ("ABORT_WITH_PAYLOAD", numbers.abort),
+    ] {
+        if text.contains(token) {
+            return Some(number);
+        }
+    }
+    None
+}
+
+/// Report every binding site of one source file.
+///
+/// Two forms carry a call number, and both are read: a `register_bsd`/`register_mach`
+/// argument, and the `number` field of a `Binding` row of a table. A row that
+/// writes the field as the shorthand `Binding { number, handler }` carries a
+/// value the caller supplied and is not a site of its own.
+fn claims_in(text: &str, mut on_claim: impl FnMut(&'static str, &str)) {
+    for (needle, table) in [("register_bsd(", "bsd"), ("register_mach(", "mach")] {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(needle) {
+            // The definition of the function is not a binding site: its first
+            // parameter is a number the caller supplies.
+            let is_definition = text[..from + at].trim_end().ends_with("fn");
+            let start = from + at + needle.len();
+            let len = expression_len(&text[start..]);
+            if !is_definition {
+                on_claim(table, &text[start..start + len]);
+            }
+            from = start + len;
+        }
+    }
+    let mut from = 0;
+    while let Some(at) = text[from..].find("Binding {") {
+        let mut cursor = from + at + "Binding {".len();
+        let head = &text[cursor..];
+        let lead = head.len() - head.trim_start().len();
+        cursor += lead;
+        let head = &text[cursor..];
+        // The declaration of the row's fields is not a row: it carries a type.
+        if head.starts_with("pub") || !head.starts_with("number") {
+            from = cursor;
+            continue;
+        }
+        cursor += "number".len();
+        let head = &text[cursor..];
+        let space = head.len() - head.trim_start().len();
+        cursor += space;
+        if !text[cursor..].starts_with(':') {
+            from = cursor;
+            continue;
+        }
+        cursor += 1;
+        let head = &text[cursor..];
+        let space = head.len() - head.trim_start().len();
+        cursor += space;
+        let len = expression_len(&text[cursor..]);
+        on_claim("bsd", &text[cursor..cursor + len]);
+        from = cursor + len;
+    }
+}
+
+/// The `*.rs` files below `dir`, sorted.
+fn source_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return out,
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            out.extend(source_files(&path));
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Refuse a call number that two implementations answer.
+///
+/// The rule is the one the filesystem layer needed: a call number is answered by
+/// one handler, and a module that binds a number another module already bound
+/// replaces an implementation that answered calls its own cannot. `write` (4) is
+/// the case that was measured: `vfs::ops` bound it and its refusal of a
+/// read-only mount replaced the console route, so every descriptor 1 and 2 write
+/// failed.
+///
+/// The compile-time half of this check lives with the tables it reads
+/// (`src/vfs/ops.rs`, the `const _` assertions): the refusal table's rows are
+/// generated, so their numbers are compared by the compiler and not here. This
+/// half reads every binding site of the tree and refuses a number bound twice
+/// unless [`KNOWN_SECOND_BINDINGS`] records it.
+fn verify_call_ownership(manifest: &Path) {
+    let numbers = surface_call_numbers();
+    let mut claims: Vec<Claim> = Vec::new();
+    let mut dynamic: Vec<DynamicClaim> = Vec::new();
+    let mut files = source_files(&manifest.join("src"));
+    files.sort();
+    for path in &files {
+        let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let file = path
+            .strip_prefix(manifest)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        claims_in(&text, |table, expression| match resolve_claim(expression, &numbers) {
+            Some(number) => claims.push(Claim {
+                table,
+                number,
+                file: file.clone(),
+            }),
+            None => dynamic.push(DynamicClaim {
+                file: file.clone(),
+                expression: expression.trim().to_string(),
+            }),
+        });
+    }
+
+    // A scan that stopped matching would pass every rule below, so the sites it
+    // must still see are named, and a table that loses its rows is a failure.
+    for file in [
+        "src/syscall/bsd.rs",
+        "src/syscall/m1.rs",
+        "src/syscall/dyld_init.rs",
+        "src/syscall/mach.rs",
+        "src/vfs/ops.rs",
+    ] {
+        assert!(
+            claims.iter().any(|claim| claim.file == file),
+            "{file} binds no call the scan can read: the ownership check has stopped \
+             seeing the registrations it exists to compare"
+        );
+    }
+    assert!(
+        claims.len() >= 90,
+        "the ownership check found {} call binding(s); the tree binds more than that, \
+         and a scan that finds fewer has stopped matching the sources",
+        claims.len()
+    );
+
+    // The one site whose number is supplied by its caller: the walk of the
+    // refusal table. Its rows are generated, so they are compared with the
+    // tables by the compiler (`src/vfs/ops.rs`) and not by this scan.
+    assert_eq!(
+        dynamic.len(),
+        1,
+        "the ownership check cannot read {} binding site(s): {:?}",
+        dynamic.len(),
+        dynamic
+            .iter()
+            .map(|d| format!("{}: `{}`", d.file, d.expression))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        (dynamic[0].file.as_str(), dynamic[0].expression.as_str()),
+        ("src/syscall/mod.rs", "row.number"),
+        "the one binding site whose number is not written is `install_table`, which \
+         binds the rows it is given"
+    );
+
+    // `write` and `read` are answered by `syscall::bsd` alone: the console route
+    // of both is there, and the filesystem layer reaches it through that module's
+    // handler. A second binding of either is the defect this check exists for.
+    for (number, name) in [(numbers.write, "write"), (3u32, "read")] {
+        let bound: Vec<&str> = claims
+            .iter()
+            .filter(|claim| claim.table == "bsd" && claim.number == number)
+            .map(|claim| claim.file.as_str())
+            .collect();
+        assert_eq!(
+            bound,
+            vec!["src/syscall/bsd.rs"],
+            "{name} ({number}) is bound by {bound:?}: the console route needs exactly one \
+             implementation, in src/syscall/bsd.rs, and the filesystem layer reaches it \
+             through that handler. A second binding replaces it"
+        );
+    }
+
+    // One implementation per call number, unless the second binding is recorded.
+    let mut by_number: Vec<(&str, u32, Vec<&str>)> = Vec::new();
+    for claim in &claims {
+        match by_number
+            .iter_mut()
+            .find(|(table, number, _)| *table == claim.table && *number == claim.number)
+        {
+            Some((_, _, files)) => files.push(claim.file.as_str()),
+            None => by_number.push((claim.table, claim.number, vec![claim.file.as_str()])),
+        }
+    }
+    let mut duplicates: Vec<(&str, u32, Vec<&str>)> = by_number
+        .into_iter()
+        .filter(|(_, _, files)| files.len() > 1)
+        .collect();
+    for entry in &mut duplicates {
+        entry.2.sort();
+    }
+    for (table, number, files) in &duplicates {
+        assert!(
+            KNOWN_SECOND_BINDINGS
+                .iter()
+                .any(|(known_table, known_number, _)| known_table == table
+                    && known_number == number),
+            "call {number} of the {table} table is bound by {files:?}, which is two \
+             implementations of one call number. Bind it once: the later registration \
+             replaces the handler an earlier module wrote for its own calls. If the \
+             second binding is intended, record it in KNOWN_SECOND_BINDINGS with the \
+             module that answers the call"
+        );
+    }
+    for (table, number, reason) in KNOWN_SECOND_BINDINGS {
+        assert!(
+            duplicates
+                .iter()
+                .any(|(dup_table, dup_number, _)| dup_table == table && dup_number == number),
+            "KNOWN_SECOND_BINDINGS records call {number} of the {table} table ({reason}) \
+             and no two modules bind it: the entry is stale"
+        );
+    }
+    println!(
+        "cargo:call_ownership={} binding(s) of {} call number(s), {} recorded second binding(s)",
+        claims.len(),
+        by_number_len(&duplicates, claims.len()),
+        KNOWN_SECOND_BINDINGS.len()
+    );
+}
+
+/// The number of call numbers the claims name, for the check's own report.
+fn by_number_len(duplicates: &[(&str, u32, Vec<&str>)], claims: usize) -> usize {
+    claims - duplicates.iter().map(|(_, _, files)| files.len() - 1).sum::<usize>()
+}
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let path = out_dir.join("test_prog.bin");
@@ -8543,7 +8886,7 @@ fn main() {
         &dyl_thin,
         &image,
     );
-    let _ = generate_payload_bundle(&out_dir);
+    let payload = generate_payload_bundle(&out_dir);
 
     // Slice order is deliberate: the plain arm64 slice is last, so a selector
     // that simply takes the first arm64 slice picks arm64e and fails.
@@ -8574,6 +8917,24 @@ fn main() {
         let path = out_dir.join(file);
         fs::write(&path, image).expect("write universal image");
     }
+
+    // ---- the VFS contract: `specs/50_vfs_contract.jsonl` ----
+    //
+    // The numbers the filesystem layer answers with, and the tree the first
+    // backend places — which is this build's input, so the files it put there
+    // are checked against what the acceptance vectors premise on. It runs after
+    // the images are written because the backend serves those bytes.
+    generate_vfs_spec(&out_dir, &payload);
+
+    // ---- one call number, one implementation ----
+    //
+    // Every binding site of the tree is read here and a call number two modules
+    // bind is refused before the image is built. It runs after the VFS records
+    // are read because the numbers `syscall/bsd.rs` writes as
+    // `write_entry::NUMBER` and `exit_entry::NUMBER` are resolved through the
+    // record that owns them.
+    println!("cargo:rerun-if-changed={}", manifest.join("src").display());
+    verify_call_ownership(&manifest);
 
     // ---- FEAT_PAuth_LR: the page of EL0 code the degradation rules run ----
     let pauth_lr = pauth_lr_test_program();
@@ -12467,4 +12828,1308 @@ fn m1_fault_program() -> (Vec<u8>, Vec<Slot>, u64) {
 
     let slots = p.slots.clone();
     (p.page(), slots, FAULT_ENTRY)
+}
+
+// ---------------------------------------------------------------------------
+// The VFS contract: `specs/50_vfs_contract.jsonl`
+// ---------------------------------------------------------------------------
+//
+// The records of that file fix the numbers a program reads — the file types of
+// `st_mode`, the entry types of an enumeration record, the access modes, the
+// seek whence values, the name limits, the reserved names, the capability
+// names and their bits, the fields of the mount surface, the alignment of a
+// mapped file, the answers of the read-only table — and the rows of the eight
+// acceptance vectors. Every one of those numbers is emitted here, re-derived
+// from the record's own terms before it is emitted, and the statements a row
+// needs are checked against the tree this build places:
+//
+// ```text
+// the mask is the union of the type values          constant/file_type
+// every type value's low twelve bits are zero       constant/file_type
+// the octal form recomputes to the hexadecimal form constant/file_type
+// every entry type equals its file type >> 12       constant/entry_type + file_type
+// every "N (ENAME)" in the file is ENAME's value    every record + errno_table
+// every answer of the read-only table is 0 or EROFS backend_contract/staging_tree
+// every call of that table is a syscall of the ABI  staging_tree + bsd_syscalls_extended
+// every answer of the decision order is an errno    refusal_order/decision_order
+// each vector's rows are the rows its condition names  acceptance_criteria + test_vector
+// each row id is printed by a source file           every test_vector
+// the placed tree holds what the vectors premise    the vectors' `premises`
+// ```
+//
+// The tree the first backend presents is a build input (`backend_contract/
+// staging_tree.origin`), so its *content* is not a value of the contract; what
+// is checked is that the content this build places has the properties the
+// vectors' premises need, so a check cannot fail for want of a placed file.
+
+/// A file the build places in the first backend's tree.
+struct PlacedInput {
+    /// Absolute, normalised path (`/usr/bin/true`).
+    path: String,
+    /// `KIND_FILE` or `KIND_LINK`.
+    kind: u8,
+    /// The Rust expression that produces the bytes.
+    expr: String,
+    /// The length of the content (of the target, for a link).
+    len: u64,
+}
+
+/// `PlacedNode.kind` of a regular file.
+const KIND_FILE: u8 = 0;
+/// `PlacedNode.kind` of a symbolic link: `data` is the target path.
+const KIND_LINK: u8 = 1;
+
+/// The bytes the build places as `/hello`: the regular file the vectors of
+/// `type_report_three_way` and `resolution_errors` name, at least 16 bytes.
+const HELLO_BYTES: &[u8] = b"hello, kitsune vfs\n";
+/// The bytes the build places as `/etc/motd`.
+const MOTD_BYTES: &[u8] = b"Welcome to the Kitsune root.\n";
+/// The target of the link the build places.
+const LINK_TARGET: &str = "/etc/motd";
+/// Bytes of the synthetic file the mapping vector maps (two and a half pages).
+const PATTERN_LEN: usize = 0x5000;
+
+/// A `b"..."` literal for `bytes`.
+fn rust_byte_string(bytes: &[u8]) -> String {
+    let mut out = String::from("b\"");
+    for b in bytes {
+        match *b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            0x20..=0x7e => out.push(*b as char),
+            other => out.push_str(&format!("\\x{other:02x}")),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The bytes of the synthetic file the mapping vector maps: a deterministic
+/// pattern, so the check knows the content from its own input.
+fn pattern_bytes() -> Vec<u8> {
+    (0..PATTERN_LEN)
+        .map(|i| ((i.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8)
+        .collect()
+}
+
+/// Every `'quoted'` token of a record's prose, in order.
+///
+/// A record that names a file of a surface or the byte of an entry states it in
+/// single quotes; reading those tokens here keeps the name out of the checker.
+fn quoted_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if let Some(end) = text[i + 1..].find('\'') {
+                out.push(text[i + 1..i + 1 + end].to_string());
+                i = i + end + 2;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    out
+}
+
+
+/// Every `'quoted'` token that is immediately followed by ` (` — the shape a
+/// record uses when it introduces the value of a named field.
+///
+/// `mount_model/volume_table.surface.rule` lists the files of one mount's
+/// directory in exactly that shape, and the same prose also quotes the reserved
+/// name and the permitted values of each field. Reading only the tokens that
+/// introduce a parenthesised clause keeps those values out of the list.
+fn quoted_field_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if let Some(end) = text[i + 1..].find('\'') {
+                let token = &text[i + 1..i + 1 + end];
+                let after = i + end + 2;
+                if text[after..].starts_with(" (") {
+                    out.push(token.to_string());
+                }
+                i = after;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The decimal number that follows `key` in `text` (`"case_sensitive 1"`).
+fn number_after(text: &str, key: &str) -> Option<u64> {
+    let at = text.find(key)? + key.len();
+    let rest = text[at..].trim_start_matches(|c: char| c == '=' || c == ' ' || c == ':');
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// The components of an absolute path, without the leading separator.
+fn path_components(path: &str) -> Vec<&str> {
+    assert!(
+        path.starts_with('/'),
+        "a placed path `{path}` is not absolute"
+    );
+    assert!(
+        !path.ends_with('/') && !path.contains("//"),
+        "a placed path `{path}` is not normalised"
+    );
+    path.split('/').filter(|c| !c.is_empty()).collect()
+}
+
+/// The first `depth` components of `path`, joined again (`""` for the root).
+fn path_prefix(path: &str, depth: usize) -> String {
+    let comps = path_components(path);
+    let mut out = String::new();
+    for c in comps.iter().take(depth) {
+        out.push('/');
+        out.push_str(c);
+    }
+    out
+}
+
+/// Check every `N (ENAME)` pair of one record file against the error table.
+///
+/// `verification/how_these_records_were_checked` says every error value of the
+/// file "was compared with the `errno_table` record … and every name matches
+/// the value there". This is that comparison, run at build time on the whole
+/// file: a record that states a value the table does not hold stops the build.
+fn verify_errno_mentions(path: &Path, table: &[(String, u64)]) -> usize {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let bytes = text.as_bytes();
+    let mut checked = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num: u64 = text[start..i].parse().unwrap_or(u64::MAX);
+            if text[i..].starts_with(" (") {
+                let rest = &text[i + 2..];
+                if let Some(close) = rest.find(')') {
+                    let name = &rest[..close];
+                    let well_formed = !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+                    if well_formed {
+                        if let Some((_, value)) = table.iter().find(|(n, _)| n == name) {
+                            assert_eq!(
+                                num, *value,
+                                "{} states {num} ({name}) but errno_table says {name} is {value}",
+                                path.display()
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    checked
+}
+
+/// Check the numeric values of `src/abi/errno.rs` against the error table.
+///
+/// Every error value this kernel answers is a constant of that module; the
+/// record owns the numbers, so the two are compared here rather than trusted.
+fn verify_errno_source(path: &Path, table: &[(String, u64)]) -> usize {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut checked = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("pub const ") else {
+            continue;
+        };
+        let Some((name, value)) = rest.split_once(": i32 = ") else {
+            continue;
+        };
+        let value: i64 = match value.trim_end_matches(';').trim().parse() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if let Some((_, expected)) = table.iter().find(|(n, _)| n == name) {
+            assert_eq!(
+                value as u64, *expected,
+                "src/abi/errno.rs says {name} is {value} but errno_table says {expected}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 100,
+        "src/abi/errno.rs: only {checked} error names were compared with the table"
+    );
+    checked
+}
+
+/// Emit `vfs_contract_spec.rs` and check the records it is generated from.
+fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
+    let vfs_path = specs_dir().join("50_vfs_contract.jsonl");
+    let all = spec_records("50_vfs_contract.jsonl");
+    let bsd = spec_records("bsd_syscalls_extended.jsonl");
+    let errno_table_record = bsd
+        .iter()
+        .find(|r| record_kind(r) == "errno_table")
+        .expect("bsd_syscalls_extended.jsonl: no errno_table");
+    let table: Vec<(String, u64)> = errno_table_record
+        .get("values")
+        .and_then(Json::as_obj)
+        .expect("errno_table.values")
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_u64().expect("an errno value")))
+        .collect();
+    let errno_of = |name: &str| -> u64 {
+        table
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+            .unwrap_or_else(|| panic!("errno_table has no {name}"))
+    };
+
+    // ---- 1. every error value the file states is the table's ----
+    let mentioned = verify_errno_mentions(&vfs_path, &table);
+    assert!(
+        mentioned >= 30,
+        "50_vfs_contract.jsonl: only {mentioned} error values were compared with the table; the \
+         scan that reads them has stopped finding them"
+    );
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let errno_source = verify_errno_source(&manifest.join("src").join("abi").join("errno.rs"), &table);
+
+    // ---- 2. the file types, and the arithmetic the record claims ----
+    let ft = record_named(&all, "constant", "file_type");
+    assert_eq!(spec_u64(ft, &["width"]), 16, "constant/file_type.width");
+    let file_type_names = [
+        "S_IFIFO", "S_IFCHR", "S_IFDIR", "S_IFBLK", "S_IFREG", "S_IFLNK", "S_IFSOCK", "S_IFWHT",
+    ];
+    let mask = spec_hex(ft, &["values", "S_IFMT"]);
+    let types: Vec<(&str, u64)> = file_type_names
+        .iter()
+        .map(|n| (*n, spec_hex(ft, &["values", n])))
+        .collect();
+    let mut union = 0u64;
+    for (name, value) in &types {
+        assert_eq!(
+            value & !mask,
+            0,
+            "constant/file_type: {name} = {value:#x} is not inside the mask {mask:#x}"
+        );
+        assert_eq!(
+            value & 0xfff,
+            0,
+            "constant/file_type: {name} = {value:#x} overlaps a permission bit"
+        );
+        union |= value;
+    }
+    assert_eq!(
+        union, mask,
+        "constant/file_type: the mask {mask:#x} is not the union {union:#x} of the type values"
+    );
+    // The octal form recomputes to the hexadecimal form, in the record's order.
+    let octal_text = spec_text(ft, &["octal_form"]);
+    let octal: Vec<u64> = octal_text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|t| t.len() >= 6 && t.starts_with('0'))
+        .map(|t| u64::from_str_radix(t, 8).expect("an octal value"))
+        .collect();
+    let mut expect_octal = vec![mask];
+    expect_octal.extend(types.iter().map(|(_, v)| *v));
+    assert_eq!(
+        octal, expect_octal,
+        "constant/file_type: the octal form of the record does not recompute to its hexadecimal \
+         values"
+    );
+
+    // ---- 3. the entry types are the file types shifted by twelve ----
+    let et = record_named(&all, "constant", "entry_type");
+    assert_eq!(spec_u64(et, &["width"]), 8, "constant/entry_type.width");
+    let entry_type_names = [
+        "DT_UNKNOWN", "DT_FIFO", "DT_CHR", "DT_DIR", "DT_BLK", "DT_REG", "DT_LNK", "DT_SOCK",
+        "DT_WHT",
+    ];
+    let entry_types: Vec<(&str, u64)> = entry_type_names
+        .iter()
+        .map(|n| (*n, spec_u64(et, &["values", n])))
+        .collect();
+    for (dt, ift) in [
+        ("DT_FIFO", "S_IFIFO"),
+        ("DT_CHR", "S_IFCHR"),
+        ("DT_DIR", "S_IFDIR"),
+        ("DT_BLK", "S_IFBLK"),
+        ("DT_REG", "S_IFREG"),
+        ("DT_LNK", "S_IFLNK"),
+        ("DT_SOCK", "S_IFSOCK"),
+        ("DT_WHT", "S_IFWHT"),
+    ] {
+        let d = entry_types.iter().find(|(n, _)| *n == dt).unwrap().1;
+        let f = types.iter().find(|(n, _)| *n == ift).unwrap().1;
+        assert_eq!(
+            d,
+            f >> 12,
+            "constant/entry_type: {dt} = {d} is not {ift} >> 12 = {}",
+            f >> 12
+        );
+    }
+    // The values are not a dense sequence, and the record says so: a copy of the
+    // table is the only implementation that agrees with it.
+    assert_eq!(
+        entry_types.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+        vec![0, 1, 2, 4, 6, 8, 10, 12, 14],
+        "constant/entry_type: the values changed; they are a copied table, not an index"
+    );
+
+    // ---- 4. the access modes, the seek whence values and the name limits ----
+    let oa = record_named(&all, "constant", "open_access_mode");
+    assert_eq!(spec_u64(oa, &["width"]), 32);
+    let o_readonly = spec_u64(oa, &["values", "O_RDONLY"]);
+    let o_wronly = spec_u64(oa, &["values", "O_WRONLY"]);
+    let o_rdwr = spec_u64(oa, &["values", "O_RDWR"]);
+    let o_accmode = spec_u64(oa, &["values", "O_ACCMODE"]);
+    assert_eq!(o_accmode, 3, "constant/open_access_mode: O_ACCMODE");
+    assert_eq!(o_readonly, 0, "constant/open_access_mode: O_RDONLY");
+    for (name, v) in [
+        ("O_WRONLY", o_wronly),
+        ("O_RDWR", o_rdwr),
+        ("O_ACCMODE", o_accmode),
+    ] {
+        assert_eq!(v & !o_accmode, 0, "constant/open_access_mode: {name} is not in the mode field");
+    }
+    let sw = record_named(&all, "constant", "seek_whence");
+    assert_eq!(spec_u64(sw, &["width"]), 32);
+    let seek: Vec<(&str, u64)> = ["SEEK_SET", "SEEK_CUR", "SEEK_END"]
+        .iter()
+        .map(|n| (*n, spec_u64(sw, &["values", n])))
+        .collect();
+    assert_eq!(
+        seek.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "constant/seek_whence: the three values are 0, 1, 2"
+    );
+    let limits = record_named(&all, "constant", "name_limit");
+    let name_max = spec_u64(limits, &["values", "NAME_MAX_minimum"]);
+    let path_max = spec_u64(limits, &["values", "PATH_MAX_minimum"]);
+    assert_eq!(name_max, 255, "constant/name_limit: NAME_MAX_minimum");
+    assert_eq!(path_max, 1024, "constant/name_limit: PATH_MAX_minimum");
+    assert!(
+        name_max < path_max,
+        "constant/name_limit: a component that fits the whole path can always be placed"
+    );
+
+    // ---- 5. the reserved names, and the rule that they are shaded ----
+    let reserved = record_named(&all, "constant", "reserved_names");
+    let vfs_root = spec_text(reserved, &["values", "vfs_root"]);
+    let capabilities = spec_text(reserved, &["values", "capabilities"]);
+    let mounts = spec_text(reserved, &["values", "mounts"]);
+    assert!(
+        !vfs_root.contains('/'),
+        "constant/reserved_names: 'vfs_root' is a child of the root and holds no separator"
+    );
+    assert_eq!(
+        capabilities,
+        format!("{vfs_root}/capabilities"),
+        "constant/reserved_names: 'capabilities' is a child of 'vfs_root'"
+    );
+    assert_eq!(
+        mounts,
+        format!("{vfs_root}/mounts"),
+        "constant/reserved_names: 'mounts' is a child of 'vfs_root'"
+    );
+    let cap_leaf = capabilities.rsplit('/').next().unwrap().to_string();
+    let mounts_leaf = mounts.rsplit('/').next().unwrap().to_string();
+
+    // ---- 6. the capability names, their bits and the byte of an entry ----
+    let caps = record_named(&all, "capability_set", "facilities");
+    assert_eq!(spec_u64(caps, &["word", "width"]), 64, "capability_set/facilities.word.width");
+    let table_rows = caps
+        .get("table")
+        .and_then(Json::as_arr)
+        .expect("capability_set/facilities.table");
+    let mut facility_names = Vec::new();
+    let mut facility_bits = Vec::new();
+    for (index, row) in table_rows.iter().enumerate() {
+        let bit = spec_u64(row, &["bit"]);
+        assert_eq!(
+            bit as usize, index,
+            "capability_set/facilities: the bits are in the table's order, bit 0 first"
+        );
+        assert!(bit < 64, "capability_set/facilities: a bit outside the 64-bit word");
+        facility_names.push(spec_text(row, &["name_under_capabilities"]));
+        facility_bits.push(bit);
+    }
+    for name in &facility_names {
+        assert!(
+            !name.contains('/') && !name.is_empty(),
+            "capability_set/facilities: `{name}` is one component"
+        );
+    }
+    for (i, a) in facility_names.iter().enumerate() {
+        for b in facility_names.iter().skip(i + 1) {
+            assert_ne!(a, b, "capability_set/facilities: two facilities share a name");
+        }
+    }
+    let surface = record_named(&all, "capability_query", "reserved_surface");
+    let content_byte_text = spec_text(surface, &["surface", "content_of_an_entry"]);
+    let content_tokens = quoted_tokens(&content_byte_text);
+    assert_eq!(
+        content_tokens.len(),
+        1,
+        "capability_query/reserved_surface: the content of an entry is one quoted byte, found \
+         {content_tokens:?}"
+    );
+    let content_byte = content_tokens[0].as_bytes().to_vec();
+    assert_eq!(
+        content_byte.len(),
+        1,
+        "capability_query/reserved_surface: the content of an entry is a single byte"
+    );
+
+    // ---- 6b. the enumeration record's own arithmetic ----
+    //
+    // `enumeration_contract/directory_entries.fields` states the width of every
+    // field and `record_length` states the bound, so the sum is recomputable and
+    // the longest record is checkable against it. The platform's layout is the one
+    // `vfs::ops` writes: `d_ino`, `d_seekoff`, `d_reclen`, `d_namlen`, `d_type`
+    // and the name, padded to eight bytes.
+    let entries_record = record_named(&all, "enumeration_contract", "directory_entries");
+    let fields = entries_record
+        .dig(&["one_record_per_entry", "fields"])
+        .and_then(Json::as_arr)
+        .expect("directory_entries.one_record_per_entry.fields");
+    let mut stated_widths = 0u64;
+    for field in fields {
+        let width = field.get("width").and_then(Json::as_u64);
+        let name = spec_text(field, &["field"]);
+        match width {
+            Some(w) => stated_widths += w,
+            None => assert_eq!(
+                name, "name",
+                "directory_entries: the field `{name}` states no numeric width and is not the name"
+            ),
+        }
+    }
+    assert_eq!(
+        stated_widths, 13,
+        "directory_entries: the fixed fields of one record sum to {stated_widths} bytes"
+    );
+    let longest = ((21 + name_max as u64 + 1 + 7) & !7) as usize;
+    assert!(
+        longest <= 512,
+        "a record with a {name_max}-byte name is {longest} bytes, above the 512-byte bound the \
+         record states"
+    );
+    assert!(
+        21 >= stated_widths,
+        "the platform's layout of 21 fixed bytes is shorter than the record's {stated_widths}"
+    );
+
+    // ---- 7. the mount surface: its fields, and the one mount this build has ----
+    let mount_model = record_named(&all, "mount_model", "volume_table");
+    let surface_rule = spec_text(mount_model, &["surface", "rule"]);
+    let surface_names: Vec<String> = quoted_field_names(&surface_rule);
+    assert_eq!(
+        surface_names,
+        vec![
+            "mount_point".to_string(),
+            "case_sensitive".to_string(),
+            "normalization".to_string(),
+            "read_only".to_string(),
+            "capabilities".to_string()
+        ],
+        "mount_model/volume_table: the files of one mount's directory, in the record's order"
+    );
+    let staging = record_named(&all, "backend_contract", "staging_tree");
+    assert_eq!(spec_text(staging, &["mount", "point"]), "/", "staging_tree.mount.point");
+    assert_eq!(spec_u64(staging, &["mount", "index"]), 0, "staging_tree.mount.index");
+    let read_only = match staging.dig(&["mount", "read_only"]) {
+        Some(Json::Bool(v)) => *v,
+        other => panic!("staging_tree.mount.read_only is not a boolean: {other:?}"),
+    };
+    assert!(read_only, "staging_tree: the first backend is read-only");
+    let policy = spec_text(staging, &["mount", "policy"]);
+    let case_sensitive = number_after(&policy, "case_sensitive")
+        .unwrap_or_else(|| panic!("staging_tree.mount.policy states no case_sensitive value"));
+    let normalization = quoted_tokens(&policy)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("staging_tree.mount.policy states no normalisation form"));
+    let caps_text = spec_text(staging, &["mount", "capabilities"]);
+    assert!(
+        caps_text.starts_with("none"),
+        "staging_tree: the first backend has no capability, found `{caps_text}`"
+    );
+    let capability_word: u64 = 0;
+    let mut capability_hex = format!("{capability_word:016x}");
+    assert_eq!(capability_hex.len(), 16, "the capability word is 16 hexadecimal digits");
+    capability_hex.make_ascii_lowercase();
+
+    // ---- 8. the read-only table: one answer per call, and 0 for a flush ----
+    let changes = staging
+        .get("changes")
+        .and_then(|c| c.get("table"))
+        .and_then(Json::as_arr)
+        .expect("backend_contract/staging_tree.changes.table");
+    let mut refusals: Vec<(u64, i64)> = Vec::new();
+    for row in changes {
+        let call = spec_u64(row, &["call"]);
+        let answer = spec_i64(row, &["answer"]);
+        assert!(
+            answer == 0 || answer == errno_of("EROFS") as i64,
+            "backend_contract/staging_tree: call {call} answers {answer}, which is neither 0 nor \
+             EROFS"
+        );
+        assert!(
+            bsd.iter().any(|r| {
+                record_kind(r) == "syscall" && r.get("number").and_then(Json::as_u64) == Some(call)
+            }),
+            "backend_contract/staging_tree names call {call}, which bsd_syscalls_extended.jsonl \
+             does not list"
+        );
+        assert!(
+            refusals.iter().all(|(c, _)| *c != call),
+            "backend_contract/staging_tree: call {call} appears twice in the table"
+        );
+        refusals.push((call, answer));
+    }
+    refusals.sort();
+    // A call whose answer is 0 is a flush; everything else refuses with one value.
+    let flushed: Vec<u64> = refusals
+        .iter()
+        .filter(|(_, a)| *a == 0)
+        .map(|(c, _)| *c)
+        .collect();
+    assert!(
+        !flushed.is_empty(),
+        "backend_contract/staging_tree: the table answers 0 to no call"
+    );
+
+    // ---- 9. the decision order, and its answer sets ----
+    let order = record_named(&all, "refusal_order", "decision_order");
+    let steps = order
+        .get("order")
+        .and_then(Json::as_arr)
+        .expect("refusal_order/decision_order.order");
+    let mut step_answers: Vec<Vec<u64>> = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(
+            spec_u64(step, &["step"]) as usize,
+            index + 1,
+            "refusal_order/decision_order: the steps are numbered 1..n"
+        );
+        let answers: Vec<u64> = step
+            .get("answers")
+            .and_then(Json::as_arr)
+            .expect("decision_order step answers")
+            .iter()
+            .map(|a| a.as_u64().expect("an error value"))
+            .collect();
+        assert!(!answers.is_empty(), "refusal_order/decision_order: a step with no answer");
+        for a in &answers {
+            assert!(
+                table.iter().any(|(_, v)| v == a),
+                "refusal_order/decision_order answers {a}, which errno_table does not list"
+            );
+        }
+        step_answers.push(answers);
+    }
+    assert_eq!(steps.len(), 6, "refusal_order/decision_order: six steps");
+
+    // ---- 10. the acceptance criteria and the eight vectors ----
+    let criteria = record_named(&all, "acceptance_criteria", "vfs_m1");
+    let conditions = criteria
+        .get("conditions")
+        .and_then(Json::as_arr)
+        .expect("acceptance_criteria/vfs_m1.conditions");
+    let vectors: Vec<&Json> = all
+        .iter()
+        .filter(|r| record_kind(r) == "test_vector")
+        .collect();
+    assert_eq!(
+        vectors.len(),
+        conditions.len(),
+        "acceptance_criteria/vfs_m1 names {} condition(s) and the file holds {} vector(s)",
+        conditions.len(),
+        vectors.len()
+    );
+    let mut seen_rows: Vec<String> = Vec::new();
+    let mut vector_topics: Vec<(String, Vec<String>)> = Vec::new();
+    for (index, condition) in conditions.iter().enumerate() {
+        let id = spec_text(condition, &["id"]);
+        let decided_by = spec_text(condition, &["decided_by"]);
+        let vector = vectors[index];
+        let vector_name = spec_text(vector, &["name"]);
+        assert!(
+            decided_by.contains(&format!("test_vector/{vector_name}")),
+            "{id} is decided by `{decided_by}`, which does not name the vector `{vector_name}`"
+        );
+        assert_eq!(
+            spec_text(vector, &["decides"]),
+            id,
+            "test_vector/{vector_name} decides `{}` and {id} claims it",
+            spec_text(vector, &["decides"])
+        );
+        let verdict = spec_text(vector, &["verdict"]);
+        let topic = verdict
+            .strip_prefix("[vfs] ")
+            .and_then(|rest| rest.split_once(": "))
+            .map(|(t, _)| t.to_string())
+            .unwrap_or_else(|| panic!("test_vector/{vector_name}: unexpected verdict line `{verdict}`"));
+        let rows = vector
+            .get("rows")
+            .and_then(Json::as_arr)
+            .expect("test_vector rows");
+        assert!(!rows.is_empty(), "test_vector/{vector_name} has no row");
+        let mut ids = Vec::new();
+        for (n, row) in rows.iter().enumerate() {
+            let row_id = spec_text(row, &["id"]);
+            assert_eq!(
+                row_id,
+                format!("VF{}-{}", index + 1, n + 1),
+                "test_vector/{vector_name}: the row ids are the vector's ordinal, numbered from 1"
+            );
+            assert!(
+                !spec_text(row, &["detects"]).trim().is_empty(),
+                "test_vector/{vector_name}: row {row_id} names no implementation mistake it catches"
+            );
+            assert!(
+                seen_rows.iter().all(|r| *r != row_id),
+                "the row id {row_id} appears twice"
+            );
+            seen_rows.push(row_id.clone());
+            ids.push(row_id);
+        }
+        // `decided_by` states the row range: "rows VF1-1 to VF1-6".
+        let first = &ids[0];
+        let last = ids.last().unwrap();
+        assert!(
+            decided_by.contains(first) && decided_by.contains(last),
+            "{id}: `{decided_by}` does not state the row range {first}..{last} the vector carries"
+        );
+        vector_topics.push((topic, ids));
+    }
+    let row_count = seen_rows.len();
+    assert_eq!(
+        row_count, 41,
+        "the eight vectors carry {row_count} rows; the acceptance criteria describe 41"
+    );
+
+    // ---- 11. every row id is printed by a source file ----
+    //
+    // A row that no source prints cannot fail, and a group that does not run
+    // cannot turn red. The driver of these rows names every id of this list in
+    // the literal it prints, so a row the implementation dropped stops the
+    // build.
+    let mut sources = String::new();
+    collect_rust_sources(&manifest.join("src"), &mut sources);
+    for row in &seen_rows {
+        assert!(
+            sources.contains(&format!("\"{row}\"")),
+            "no source file prints the row id `{row}`: a row that is not printed cannot fail"
+        );
+    }
+
+    // ---- 12. the tree this build places, and the properties its vectors need ----
+    //
+    // The loader names two of its files itself (`exec::dyld::DYLD_PATH` and
+    // `MAIN_PATH`) and the tree serves them, so the two homes are compared here
+    // instead of drifting apart.
+    let loader_source = fs::read_to_string(manifest.join("src").join("exec").join("dyld.rs"))
+        .unwrap_or_else(|e| panic!("read src/exec/dyld.rs: {e}"));
+    for literal in [
+        "pub const DYLD_PATH: &str = \"/usr/lib/dyld\";",
+        "pub const MAIN_PATH: &str = \"/usr/bin/true\";",
+    ] {
+        assert!(
+            loader_source.contains(literal),
+            "src/exec/dyld.rs no longer states `{literal}`: the tree this build places would \
+             serve a path the loader does not name"
+        );
+    }
+    let mut placed: Vec<PlacedInput> = Vec::new();
+    let push = |path: String, kind: u8, expr: String, len: u64, placed: &mut Vec<PlacedInput>| {
+        assert!(path.starts_with('/'), "a placed path `{path}` is not absolute");
+        assert!(
+            !path.ends_with('/') && !path.contains("//"),
+            "a placed path `{path}` is not normalised"
+        );
+        for component in path_components(&path) {
+            assert_ne!(component, ".", "a placed path `{path}` holds a '.' component");
+            assert_ne!(component, "..", "a placed path `{path}` holds a '..' component");
+            assert!(
+                component.len() as u64 <= name_max,
+                "a placed path `{path}` has a component of {} bytes, above NAME_MAX {name_max}: \
+                 the name could not be resolved by the contract it is placed for",
+                component.len()
+            );
+        }
+        assert!(
+            (path.len() as u64) < path_max,
+            "a placed path `{path}` is {} bytes, which with its terminator reaches PATH_MAX \
+             {path_max}",
+            path.len()
+        );
+        if placed.iter().any(|p| p.path == path) {
+            return;
+        }
+        placed.push(PlacedInput {
+            path,
+            kind,
+            expr,
+            len,
+        });
+    };
+    // The external payload tree first: `vfs::lookup` searched it before the
+    // images `build.rs` generates, and a check that compared a payload path's
+    // content would see the payload's bytes.
+    for file in staged {
+        let on_disk = out_dir.join("payload_bundle").join(&file.staged);
+        let len = fs::metadata(&on_disk)
+            .unwrap_or_else(|e| panic!("stat {}: {e}", on_disk.display()))
+            .len();
+        push(
+            file.path.clone(),
+            KIND_FILE,
+            format!(
+                "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/payload_bundle/{}\"))",
+                file.staged
+            ),
+            len,
+            &mut placed,
+        );
+    }
+    // Then the images the kernel itself carries.
+    for (path, file) in [
+        ("/usr/lib/dyld", "kitsune_dyld.fat"),
+        ("/usr/bin/true", "kitsune_main.fat"),
+    ] {
+        let on_disk = out_dir.join(file);
+        let len = fs::metadata(&on_disk)
+            .unwrap_or_else(|e| panic!("stat {}: {e}", on_disk.display()))
+            .len();
+        push(
+            path.to_string(),
+            KIND_FILE,
+            format!("include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\"))"),
+            len,
+            &mut placed,
+        );
+    }
+    push(
+        "/dev/null".to_string(),
+        KIND_FILE,
+        rust_byte_string(&[]),
+        0,
+        &mut placed,
+    );
+    // Then the content this build adds so that the vectors of the contract have
+    // the objects their premises name. `backend_contract/staging_tree.origin`
+    // leaves the content to the build.
+    push(
+        "/hello".to_string(),
+        KIND_FILE,
+        rust_byte_string(HELLO_BYTES),
+        HELLO_BYTES.len() as u64,
+        &mut placed,
+    );
+    push(
+        "/etc/motd".to_string(),
+        KIND_FILE,
+        rust_byte_string(MOTD_BYTES),
+        MOTD_BYTES.len() as u64,
+        &mut placed,
+    );
+    push(
+        "/link".to_string(),
+        KIND_LINK,
+        rust_byte_string(LINK_TARGET.as_bytes()),
+        LINK_TARGET.len() as u64,
+        &mut placed,
+    );
+    let pattern = pattern_bytes();
+    let pattern_path = out_dir.join("vfs_pattern.bin");
+    fs::write(&pattern_path, &pattern).unwrap_or_else(|e| panic!("write {}: {e}", pattern_path.display()));
+    push(
+        "/usr/share/pattern.bin".to_string(),
+        KIND_FILE,
+        "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/vfs_pattern.bin\"))".to_string(),
+        pattern.len() as u64,
+        &mut placed,
+    );
+    placed.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(
+        placed.len(),
+        placed.iter().map(|p| p.path.clone()).collect::<std::collections::HashSet<_>>().len(),
+        "two placed files share a path"
+    );
+    // The number of nodes the backend presents is the number of paths, not the
+    // number of files this build read: a payload file whose path is one the
+    // kernel places itself (`/usr/bin/true`, `/usr/lib/dyld`) is presented once,
+    // by the payload's bytes. Every line a transcript prints per node
+    // (`> 3a: embedded file …`) and the `[vfs]   N placed node(s)` line count
+    // this number, so it is derived here instead of being counted by hand.
+    let kernel_paths = [
+        "/usr/lib/dyld",
+        "/usr/bin/true",
+        "/dev/null",
+        "/hello",
+        "/etc/motd",
+        "/link",
+        "/usr/share/pattern.bin",
+    ];
+    let payload_only = staged
+        .iter()
+        .filter(|file| !kernel_paths.contains(&file.path.as_str()))
+        .count();
+    assert_eq!(
+        placed.len(),
+        kernel_paths.len() + payload_only,
+        "the backend presents {} node(s): {} path(s) the kernel places plus {} payload \
+         path(s) it does not, of {} staged file(s)",
+        placed.len(),
+        kernel_paths.len(),
+        payload_only,
+        staged.len()
+    );
+    println!(
+        "cargo:vfs_placed_nodes={} ({} kernel path(s) + {} payload path(s), {} staged file(s))",
+        placed.len(),
+        kernel_paths.len(),
+        payload_only,
+        staged.len()
+    );
+    // The reserved name is answered before any backend is asked: a placed entry
+    // with its bytes (or below it) would be shaded and never visible
+    // (constant/reserved_names.rules[0]).
+    for p in &placed {
+        let first = path_components(&p.path).first().map(|c| c.to_string()).unwrap_or_default();
+        assert_ne!(
+            first, vfs_root,
+            "the placed tree holds `{}`, which constant/reserved_names shades: a backend entry \
+             below `{vfs_root}` is never visible",
+            p.path
+        );
+    }
+    // Every parent of a placed path exists: it is either another placed
+    // directory's prefix or a directory the backend synthesises from the paths.
+    for p in &placed {
+        let comps = path_components(&p.path);
+        for depth in 1..comps.len() {
+            let prefix = path_prefix(&p.path, depth);
+            assert!(
+                placed
+                    .iter()
+                    .any(|q| q.path == prefix || q.path.starts_with(&format!("{prefix}/"))),
+                "the placed path `{}` has no directory `{prefix}`",
+                p.path
+            );
+        }
+    }
+    // A link's target resolves to a placed regular file.
+    for p in &placed {
+        if p.kind != KIND_LINK {
+            continue;
+        }
+        // The target of a link this build places is always an inline byte string.
+        let bytes = quoted_target(&p.expr)
+            .unwrap_or_else(|| panic!("the link `{}` does not carry an inline target", p.path));
+        let target = String::from_utf8(bytes).expect("a link target is text");
+        let target_entry = placed
+            .iter()
+            .find(|q| q.path == target)
+            .unwrap_or_else(|| panic!("the link `{}` names `{target}`, which is not placed", p.path));
+        assert_eq!(
+            target_entry.kind, KIND_FILE,
+            "the link `{}` names `{target}`, which is itself a link",
+            p.path
+        );
+    }
+
+    // The names directly below the root, with the type of the enumeration record
+    // (`constant/entry_type`): the list a check compares its enumeration with,
+    // read from the build's own input and never from a call.
+    let dt = |n: &str| entry_types.iter().find(|(m, _)| *m == n).unwrap().1;
+    let mut root_names: Vec<(String, u64)> = Vec::new();
+    for p in &placed {
+        let comps = path_components(&p.path);
+        let name = comps[0].to_string();
+        let dtype = if comps.len() == 1 {
+            if p.kind == KIND_LINK {
+                dt("DT_LNK")
+            } else {
+                dt("DT_REG")
+            }
+        } else {
+            dt("DT_DIR")
+        };
+        match root_names.iter_mut().find(|(n, _)| *n == name) {
+            Some(slot) => {
+                // A name is either a directory that holds a path or the object
+                // itself, never both.
+                assert_eq!(
+                    slot.1,
+                    dtype,
+                    "the root child `{name}` would be a file and a directory at once"
+                );
+            }
+            None => root_names.push((name, dtype)),
+        }
+    }
+    root_names.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // The properties the vectors premise on.
+    let root_file = root_names
+        .iter()
+        .find(|(n, t)| *t == dt("DT_REG") && !n.eq(&vfs_root))
+        .map(|(n, _)| format!("/{n}"))
+        .expect("no regular file directly below the root: the vector of type_report_three_way and the one of resolution_errors premise on one");
+    let root_dir = root_names
+        .iter()
+        .find(|(_name, t)| *t == dt("DT_DIR"))
+        .map(|(n, _)| format!("/{n}"))
+        .expect("no directory directly below the root: two vectors premise on one");
+    let root_link = root_names
+        .iter()
+        .find(|(_name, t)| *t == dt("DT_LNK"))
+        .map(|(n, _)| format!("/{n}"))
+        .expect("no symbolic link below the root: type_report_three_way premises on one");
+    assert!(
+        (root_file.len() as u64) < path_max,
+        "the file the vectors name does not fit a path"
+    );
+    let file_entry = placed.iter().find(|p| p.path == root_file).unwrap();
+    assert!(
+        file_entry.len >= 16,
+        "the file `{root_file}` holds {} bytes; type_report_three_way premises on at least 16",
+        file_entry.len
+    );
+    assert!(
+        root_names.len() >= 3,
+        "the root holds {} entries; enumeration_sets premises on at least three",
+        root_names.len()
+    );
+    // A directory whose name holds an ASCII letter, whose case-swapped form is
+    // not a name of the root: read_only_and_policy premises on it.
+    let swap_case = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                }
+            })
+            .collect()
+    };
+    let case_dir = root_names
+        .iter()
+        .find(|(n, t)| {
+            *t == dt("DT_DIR")
+                && n.bytes().any(|b| b.is_ascii_alphabetic())
+                && !root_names.iter().any(|(m, _)| *m == swap_case(n))
+        })
+        .map(|(n, _)| format!("/{n}"))
+        .expect("no directory below the root has a lettered name whose case-swapped form is absent: read_only_and_policy premises on one");
+    let big_file = "/usr/share/pattern.bin";
+    assert!(
+        pattern.len() >= 0x4000,
+        "the mapped file holds {} bytes; mapped_file_matches_read premises on one page or more",
+        pattern.len()
+    );
+    let mut big_head = [0u8; 64];
+    big_head.copy_from_slice(&pattern[..64]);
+
+    // ---- 13. the offset a mapped file is aligned to ----
+    //
+    // `mmap_contract/read_only_backing.alignment` says the offset must be a
+    // multiple of the page size "of this system", which is the granule of the
+    // 16KB entry of `arm64_mmu_exceptions.jsonl/tt_geometry`. That record owns
+    // the number; this is where the two are compared.
+    let mmu = spec_records("arm64_mmu_exceptions.jsonl");
+    let granule = mmu
+        .iter()
+        .find(|r| {
+            record_kind(r) == "tt_geometry"
+                && r.get("granule").and_then(Json::as_str) == Some("16KB")
+        })
+        .expect("arm64_mmu_exceptions.jsonl: no 16KB tt_geometry");
+    let mmap_align = spec_hex(granule, &["levels", "L3", "region_bytes"]);
+    let alignment_text = spec_text(
+        &record_named(&all, "mmap_contract", "read_only_backing"),
+        &["address", "alignment"],
+    );
+    assert!(
+        alignment_text.contains(&format!("{mmap_align:#x}")),
+        "mmap_contract/read_only_backing states the page size `{alignment_text}` and \
+         tt_geometry's 16KB L3 region is {mmap_align:#x}"
+    );
+
+    // ---- emit ----
+    let mut out = String::new();
+    out.push_str("// Generated by build.rs from specs/50_vfs_contract.jsonl and the tree this build\n");
+    out.push_str("// places. Edit build.rs, never this file.\n");
+    out.push_str(&format!(
+        "// {errno_source} error names of src/abi/errno.rs and {mentioned} error values stated by\n// the records were compared with errno_table at build time.\n\n"
+    ));
+
+    let k = |out: &mut String, name: &str, ty: &str, value: u64| {
+        out.push_str(&format!("pub const {name}: {ty} = {value:#x};\n"));
+    };
+    out.push_str("/// The type field of `st_mode` (`constant/file_type`).\n");
+    k(&mut out, "S_IFMT", "u16", mask);
+    for (name, value) in &types {
+        out.push_str(&format!("pub const {name}: u16 = {value:#x};\n"));
+    }
+    out.push_str("\n/// The type byte of an enumeration record (`constant/entry_type`).\n");
+    for (name, value) in &entry_types {
+        out.push_str(&format!("pub const {name}: u8 = {value};\n"));
+    }
+    out.push_str("\n/// The access mode is the low two bits of the flags word.\n");
+    for (name, value) in [
+        ("O_RDONLY", o_readonly),
+        ("O_WRONLY", o_wronly),
+        ("O_RDWR", o_rdwr),
+        ("O_ACCMODE", o_accmode),
+    ] {
+        out.push_str(&format!("pub const {name}: u32 = {value};\n"));
+    }
+    out.push_str("\n/// The third argument of `lseek`.\n");
+    for (name, value) in &seek {
+        out.push_str(&format!("pub const {name}: i32 = {value};\n"));
+    }
+    out.push_str("\n/// The least a system must accept.\n");
+    out.push_str(&format!("pub const NAME_MAX: usize = {name_max};\n"));
+    out.push_str(&format!("pub const PATH_MAX: usize = {path_max};\n"));
+    out.push_str("\n/// The names the system owns in the namespace of the root.\n");
+    out.push_str(&format!(
+        "pub const VFS_ROOT_NAME: &[u8] = {};\n",
+        rust_byte_string(vfs_root.as_bytes())
+    ));
+    out.push_str(&format!(
+        "pub const CAPABILITIES_NAME: &[u8] = {};\n",
+        rust_byte_string(cap_leaf.as_bytes())
+    ));
+    out.push_str(&format!(
+        "pub const MOUNTS_NAME: &[u8] = {};\n",
+        rust_byte_string(mounts_leaf.as_bytes())
+    ));
+    out.push_str("\n/// The facility names, bit 0 first, and the byte of an entry that exists.\n");
+    out.push_str(&format!("pub const CAPABILITY_COUNT: usize = {};\n", facility_names.len()));
+    out.push_str("pub static CAPABILITY_NAMES: &[&str] = &[\n");
+    for name in &facility_names {
+        out.push_str(&format!("    \"{name}\",\n"));
+    }
+    out.push_str("];\n");
+    out.push_str("pub static CAPABILITY_BITS: &[u8] = &[");
+    out.push_str(
+        &facility_bits
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    out.push_str("];\n");
+    out.push_str(&format!(
+        "/// The content of the entry of a facility that exists.\npub static CAPABILITY_BYTE: [u8; 1] = [{}];\n",
+        content_byte[0]
+    ));
+    out.push_str("\n/// The files inside one mount's directory, in the record's order.\n");
+    out.push_str("pub static MOUNT_SURFACE_FILES: &[&str] = &[\n");
+    for name in &surface_names {
+        out.push_str(&format!("    \"{name}\",\n"));
+    }
+    out.push_str("];\n");
+    out.push_str("\n/// One mount of the table.\n");
+    out.push_str(
+        "pub struct Mount {\n    pub index: u8,\n    pub point: &'static str,\n    pub case_sensitive: &'static str,\n    pub normalization: &'static str,\n    pub read_only: &'static str,\n    pub capabilities_hex: &'static str,\n}\n\n",
+    );
+    out.push_str("/// The mount table (`mount_model/volume_table`), as the surface reports it.\n");
+    out.push_str("pub static MOUNTS: &[Mount] = &[Mount {\n");
+    out.push_str("    index: 0,\n");
+    out.push_str("    point: \"/\",\n");
+    out.push_str(&format!("    case_sensitive: \"{case_sensitive}\",\n"));
+    out.push_str(&format!("    normalization: \"{normalization}\",\n"));
+    out.push_str(&format!(
+        "    read_only: \"{}\",\n",
+        if read_only { "1" } else { "0" }
+    ));
+    out.push_str(&format!("    capabilities_hex: \"{capability_hex}\",\n"));
+    out.push_str("}];\n");
+    out.push_str(&format!(
+        "\n/// The capability word of mount 0: none of the five bits is set.\npub const CAPABILITY_WORD: u64 = {capability_word};\n"
+    ));
+    out.push_str("\n/// The answer of a change on the read-only backend (`staging_tree.changes`).\n");
+    out.push_str("pub struct Refusal {\n    pub number: u32,\n    pub answer: i32,\n}\n\n");
+    out.push_str("/// One row per call of that table, by call number.\n");
+    out.push_str("pub static REFUSALS: &[Refusal] = &[\n");
+    for (call, answer) in &refusals {
+        out.push_str(&format!(
+            "    Refusal {{ number: {call}, answer: {answer} }},\n"
+        ));
+    }
+    out.push_str("];\n");
+    // The call numbers alone, as a `const`, so that the registration of the
+    // layer can be checked against this table while the image is compiled: a row
+    // whose call another module binds is a build error, not a replacement at
+    // boot (`src/vfs/ops.rs`, `ANSWERED_ELSEWHERE`).
+    out.push_str("\n/// The call numbers of the table above, in its order.\n");
+    out.push_str("pub const REFUSAL_NUMBERS: &[u32] = &[");
+    out.push_str(
+        &refusals
+            .iter()
+            .map(|(call, _)| call.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    out.push_str("];\n");
+    out.push_str("\n/// The answer sets of the decision order, in the record's order.\n");
+    out.push_str("pub static DECISION_ANSWERS: &[&[i32]] = &[\n");
+    for answers in &step_answers {
+        out.push_str("    &[");
+        out.push_str(
+            &answers
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push_str("],\n");
+    }
+    out.push_str("];\n");
+    out.push_str(&format!(
+        "\n/// The step count of the decision order.\npub const DECISION_STEPS: usize = {};\n",
+        steps.len()
+    ));
+    out.push_str("\n/// The page size a mapped file's offset is aligned to (`mmap_contract`).\n");
+    out.push_str(&format!("pub const MMAP_OFFSET_ALIGN: u64 = {mmap_align:#x};\n"));
+    out.push_str("\n/// One file the first backend presents.\n");
+    out.push_str(
+        "pub struct PlacedNode {\n    pub path: &'static str,\n    pub kind: u8,\n    pub data: &'static [u8],\n}\n\n",
+    );
+    out.push_str(&format!("/// The kind of a regular file.\npub const KIND_FILE: u8 = {KIND_FILE};\n"));
+    out.push_str(&format!("/// The kind of a symbolic link: `data` is its target.\npub const KIND_LINK: u8 = {KIND_LINK};\n\n"));
+    out.push_str("/// The tree the first backend presents, sorted by path.\n");
+    out.push_str("pub static PLACED: &[PlacedNode] = &[\n");
+    for p in &placed {
+        out.push_str(&format!(
+            "    PlacedNode {{ path: \"{}\", kind: {}, data: {} }},\n",
+            p.path, p.kind, p.expr
+        ));
+    }
+    out.push_str("];\n");
+    out.push_str("\n/// One name directly below the root, with its type of `constant/entry_type`.\n");
+    out.push_str("pub struct PlacedName {\n    pub name: &'static str,\n    pub dtype: u8,\n}\n\n");
+    out.push_str("/// The names the backend places below the root: the list a check compares its\n/// enumeration with, and never a result of a call.\n");
+    out.push_str("pub static ROOT_NAMES: &[PlacedName] = &[\n");
+    for (name, dtype) in &root_names {
+        out.push_str(&format!("    PlacedName {{ name: \"{name}\", dtype: {dtype} }},\n"));
+    }
+    out.push_str("];\n");
+    out.push_str("\n/// The objects the acceptance vectors name.\n");
+    out.push_str(&format!("pub const VEC_DIR: &str = \"{root_dir}\";\n"));
+    out.push_str(&format!("pub const VEC_FILE: &str = \"{root_file}\";\n"));
+    out.push_str(&format!("pub const VEC_LINK: &str = \"{root_link}\";\n"));
+    out.push_str(&format!("pub const VEC_CASE_DIR: &str = \"{case_dir}\";\n"));
+    out.push_str(&format!(
+        "/// The same path with the case of every ASCII letter swapped: a name the root\n/// does not hold, because the mount declares `case_sensitive 1`.\npub const VEC_CASE_SWAPPED: &str = \"{}\";\n",
+        swap_case(&case_dir)
+    ));
+    let leaf = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    out.push_str(&format!(
+        "/// The one-component names of `VEC_DIR`, `VEC_FILE` and `VEC_LINK`.\npub const VEC_DIR_NAME: &str = \"{}\";\n",
+        leaf(&root_dir)
+    ));
+    out.push_str(&format!("pub const VEC_FILE_NAME: &str = \"{}\";\n", leaf(&root_file)));
+    out.push_str(&format!("pub const VEC_LINK_NAME: &str = \"{}\";\n", leaf(&root_link)));
+    out.push_str(&format!("pub const VEC_FILE_LEN: i64 = {};\n", file_entry.len));
+    out.push_str(&format!("pub const VEC_LINK_TARGET: &str = \"{LINK_TARGET}\";\n"));
+    out.push_str(&format!(
+        "pub const VEC_LINK_LEN: i64 = {};\n",
+        LINK_TARGET.len()
+    ));
+    out.push_str(&format!("pub const BIG_FILE: &str = \"{big_file}\";\n"));
+    out.push_str(&format!("pub const BIG_LEN: u64 = {};\n", pattern.len()));
+    out.push_str("/// The first 64 bytes of that file, so a check compares a mapping with its own input.\npub const BIG_HEAD: [u8; 64] = [\n    ");
+    out.push_str(
+        &big_head
+            .iter()
+            .map(|b| format!("{b}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    out.push_str("\n];\n");
+    out.push_str("\n/// One acceptance vector: its verdict topic and the rows that decide it.\n");
+    out.push_str("pub struct Vector {\n    pub topic: &'static str,\n    pub rows: &'static [&'static str],\n}\n\n");
+    out.push_str("/// The eight vectors, in the order of `acceptance_criteria/vfs_m1`.\n");
+    out.push_str("pub static VECTORS: &[Vector] = &[\n");
+    for (topic, ids) in &vector_topics {
+        out.push_str(&format!("    Vector {{ topic: \"{topic}\", rows: &["));
+        out.push_str(
+            &ids.iter()
+                .map(|r| format!("\"{r}\""))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        out.push_str("] },\n");
+    }
+    out.push_str("];\n");
+    out.push_str(&format!(
+        "\n/// The number of rows the eight vectors carry.\npub const ROW_COUNT: usize = {row_count};\n"
+    ));
+
+    let path = out_dir.join("vfs_contract_spec.rs");
+    fs::write(&path, &out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    println!(
+        "cargo:vfs_contract_spec={} placed node(s), {} row(s), {} refusal(s)",
+        placed.len(),
+        row_count,
+        refusals.len()
+    );
+}
+
+/// The bytes of an inline `b"..."` expression, for the link check.
+fn quoted_target(expr: &str) -> Option<Vec<u8>> {
+    let body = expr.strip_prefix("b\"")?.strip_suffix('"')?;
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            match bytes.get(i + 1)? {
+                b'x' => {
+                    let hex = body.get(i + 2..i + 4)?;
+                    out.push(u8::from_str_radix(hex, 16).ok()?);
+                    i += 4;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(out)
 }

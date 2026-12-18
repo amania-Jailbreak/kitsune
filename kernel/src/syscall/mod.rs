@@ -49,7 +49,6 @@ pub mod proc;
 pub mod report_contract;
 pub mod trace;
 pub mod vm_contract;
-pub mod vfs;
 
 /// The trap table's index sets and routing vectors, generated from
 /// `specs/mach_traps.jsonl` by `build.rs`.
@@ -86,6 +85,75 @@ pub type BsdHandler = fn(args: &[u64; 8]) -> SyscallResult;
 /// Mach trap handler signature: arguments x0..x7.
 pub type MachHandler = fn(args: &[u64; 8]) -> u64;
 
+/// One call number and the one handler bound to it.
+///
+/// A table of these is how a module claims its calls: [`install_table`] binds
+/// every row once and nothing replaces a row afterwards. The `const fn`s above
+/// are how a module states — and the compiler refuses — the two mistakes this
+/// table exists to prevent: the same call number twice in one module, and the
+/// same call number in two modules.
+#[derive(Clone, Copy)]
+pub struct Binding {
+    /// The call number, `x16` (or `x0` when `x16` is zero) of the call.
+    pub number: u32,
+    /// The one implementation of that number.
+    pub handler: BsdHandler,
+}
+
+/// The number of rows of `table` that carry `number`.
+///
+/// A call is bound once when this is 1 and not bound at all when it is 0; any
+/// other value is two implementations of one number, and the last one would
+/// silently answer the call.
+pub const fn bound_count(table: &[Binding], number: u32) -> usize {
+    let mut i = 0;
+    let mut found = 0;
+    while i < table.len() {
+        if table[i].number == number {
+            found += 1;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// The number of pairs of rows of one table that share a call number.
+pub const fn repetitions(table: &[Binding]) -> usize {
+    let mut i = 0;
+    let mut found = 0;
+    while i < table.len() {
+        let mut j = i + 1;
+        while j < table.len() {
+            if table[i].number == table[j].number {
+                found += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// The number of call numbers that both tables bind.
+pub const fn overlaps(a: &[Binding], b: &[Binding]) -> usize {
+    let mut i = 0;
+    let mut found = 0;
+    while i < a.len() {
+        if bound_count(b, a[i].number) != 0 {
+            found += 1;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Bind every row of `table` once.
+pub fn install_table(table: &[Binding]) {
+    for row in table {
+        register_bsd(row.number, row.handler);
+    }
+}
+
 /// Maximum number of slots in the handler registry.
 const HANDLER_SLOTS: usize = 1024;
 
@@ -112,6 +180,12 @@ impl Registry {
 static mut REGISTRY: Registry = Registry::new();
 
 /// Register a BSD syscall handler (number < HANDLER_SLOTS).
+///
+/// This writes one slot, so a second call for the same number replaces the
+/// first. Modules bind through a [`Binding`] table and [`install_table`]
+/// instead, because a replacement has no diagnostic and is how one number came
+/// to have an implementation that could not answer the calls the earlier one
+/// did. [`has_bsd`] lets a layer that runs late ask before it writes.
 pub fn register_bsd(number: u32, h: BsdHandler) {
     unsafe {
         let reg = &mut *core::ptr::addr_of_mut!(REGISTRY);

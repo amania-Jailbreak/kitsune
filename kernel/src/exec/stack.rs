@@ -40,8 +40,16 @@ pub const USRSTACK64: u64 = 0x0000_0001_6fe0_0000;
 
 /// Maximum number of argv/envp/apple entries the builder accepts.
 pub const MAX_VEC: usize = 16;
-/// Pages of initial stack used when the image requests none (`stacksize = 0`).
-pub const DEFAULT_STACK_PAGES: usize = 4;
+/// Pages of initial stack used when the image requests none.
+///
+/// `macho_loader.jsonl/struct/entry_point_command.stacksize_rule` leaves the size
+/// to the kernel ("0 => kernel default initial stack size"). 4 pages (16 KiB) is
+/// enough for this kernel's own programs and not enough for a dynamic linker's
+/// startup, which reads below that bottom and stops on a translation fault. The
+/// default is therefore 64 pages (256 KiB): a quarter of the frame pool's 1024
+/// pages, and still well inside the region between `USRSTACK64` and the anonymous
+/// window, which `exec::milestone3b` asserts.
+pub const DEFAULT_STACK_PAGES: usize = 64;
 /// Reserved area at the very top of the stack region (not user data).
 pub const RESERVED_TOP_BYTES: u64 = 16;
 /// Prefix of `apple[0]`; the pointer targets the key, not the bare path.

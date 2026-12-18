@@ -25,10 +25,10 @@
 use crate::abi::constants::{CPU_SUBTYPE_ARM64_ALL, CPU_TYPE_ARM64};
 use crate::abi::contract::{entries, status};
 use crate::abi::errno;
-use crate::abi::structs::{Stat64, Timespec};
 use crate::mm::uaccess;
 use crate::mm::vm::{self, kern_return, Cell};
-use crate::syscall::{mach_vm, ports, register_bsd, register_mach, vfs, SyscallResult};
+use crate::syscall::{mach_vm, ports, register_bsd, register_mach, SyscallResult};
+use crate::vfs;
 
 /// Longest path/name string read from user space.
 const MAX_PATH: usize = 1024; // MAXPATHLEN, per `syscall_error_rules` for 274
@@ -188,199 +188,6 @@ fn publish_u32(old: u64, oldlenp: u64, v: u32) -> SyscallResult {
 
 fn publish_u64(old: u64, oldlenp: u64, v: u64) -> SyscallResult {
     publish(old, oldlenp, &v.to_le_bytes())
-}
-
-/// Fill a `stat64` for an embedded file.
-fn publish_stat(addr: u64, size: u64, ino: u64) -> SyscallResult {
-    if addr == 0 {
-        return SyscallResult::err(errno::EFAULT);
-    }
-    let zero = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let st = Stat64 {
-        st_dev: 1,
-        st_mode: S_IFREG_RDONLY,
-        st_nlink: 1,
-        st_ino: ino,
-        st_uid: 0,
-        st_gid: 0,
-        st_rdev: 0,
-        _pad0: 0,
-        st_atimespec: zero,
-        st_mtimespec: zero,
-        st_ctimespec: zero,
-        st_birthtimespec: zero,
-        st_size: size as i64,
-        st_blocks: ((size + 511) / 512) as i64,
-        st_blksize: crate::mm::desc::PAGE_SIZE as u32,
-        st_flags: 0,
-        st_gen: 0,
-        st_lspare: 0,
-        st_qspare: [0; 2],
-    };
-    if unsafe { put_struct(addr, &st) } {
-        SyscallResult::ok(0)
-    } else {
-        SyscallResult::err(errno::EFAULT)
-    }
-}
-
-/// Stable inode-like id for a path (FNV-1a).
-fn path_id(path: &str) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in path.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-// ---------------------------------------------------------------------------
-// open / close / fcntl / pread
-// ---------------------------------------------------------------------------
-fn h_open(args: &[u64; 8]) -> SyscallResult {
-    let mut buf = [0u8; MAX_PATH];
-    let path = match read_cstr(args[0], &mut buf) {
-        Some(p) => p,
-        None => return SyscallResult::err(errno::EFAULT),
-    };
-    match vfs::open(path) {
-        Ok(fd) => {
-            crate::println!("[vfs] open(\"{}\", flags={:#x}) -> fd {}", path, args[1], fd);
-            SyscallResult::ok(fd as u64)
-        }
-        Err(e) => {
-            // The requested path is traced before the failure, so the transcript
-            // shows exactly which file a loader asked for.
-            crate::println!(
-                "[vfs] open(\"{}\", flags={:#x}) -> errno {} (not in the embedded file table)",
-                path,
-                args[1],
-                e
-            );
-            SyscallResult::err(e)
-        }
-    }
-}
-
-fn h_close(args: &[u64; 8]) -> SyscallResult {
-    match vfs::close(args[0] as i32) {
-        Ok(()) => SyscallResult::ok(0),
-        Err(e) => SyscallResult::err(e),
-    }
-}
-
-fn h_fcntl(args: &[u64; 8]) -> SyscallResult {
-    let fd = args[0] as i32;
-    let cmd = args[1] as i32;
-    // `degradation_rule/no_console.console_absence_observation`: the descriptor
-    // flags query of this call "on descriptor 1 and on descriptor 2, which
-    // transfers no bytes: -1 in the return register with the error value 9 for a
-    // descriptor that is not open, and the descriptor's flag word with the carry
-    // flag clear for one that is open (0 when no flag is set)". The three standard
-    // descriptors are open from the start (`descriptor_contract/
-    // standard_descriptors`, `boot_program_rule`) and carry no flag, so the query
-    // answers 0 for them and 9 for every other descriptor this kernel does not
-    // hold open.
-    if matches!(fd, 0 | 1 | 2) {
-        // F_GETFD (1) reads the flag word, F_SETFD (2) sets it from the third
-        // argument. Nothing in this kernel can be set on a console descriptor, so
-        // the setter accepts the call and changes nothing — the flag word stays 0
-        // and a later query still reports 0.
-        let _ = args[2];
-        return match cmd {
-            c if c == crate::abi::contract::console::F_GETFD => {
-                SyscallResult::ok(crate::abi::contract::console::OPEN_FLAGS)
-            }
-            // F_SETFD (2) would set the flag word; no flag of this kernel can be
-            // set on a console descriptor, so the call is accepted and the word
-            // stays 0.
-            _ => SyscallResult::ok(0),
-        };
-    }
-    if vfs::size(fd).is_err() {
-        return SyscallResult::err(errno::EBADF);
-    }
-    // Descriptors of the embedded file table carry no flags: every command is a
-    // no-op that reports success.
-    SyscallResult::ok(0)
-}
-
-fn h_pread(args: &[u64; 8]) -> SyscallResult {
-    let fd = args[0] as i32;
-    let buf = args[1];
-    let nbyte = args[2];
-    let off = args[3];
-    if nbyte == 0 {
-        return SyscallResult::ok(0);
-    }
-    if buf == 0 || !uaccess::validate_user_buffer(buf, nbyte) {
-        return SyscallResult::err(errno::EFAULT);
-    }
-    let mut tmp = [0u8; 128];
-    let mut done = 0u64;
-    while done < nbyte {
-        let want = core::cmp::min(tmp.len() as u64, nbyte - done) as usize;
-        match vfs::read_at(fd, off + done, &mut tmp[..want]) {
-            Ok(0) => break,
-            Ok(n) => {
-                if unsafe { vm::write_user(buf + done, &tmp[..n]) }.is_none() {
-                    return SyscallResult::err(errno::EFAULT);
-                }
-                done += n as u64;
-            }
-            Err(e) => {
-                if done == 0 {
-                    return SyscallResult::err(e);
-                }
-                break;
-            }
-        }
-    }
-    SyscallResult::ok(done)
-}
-
-// ---------------------------------------------------------------------------
-// stat family
-// ---------------------------------------------------------------------------
-fn h_fstat(args: &[u64; 8]) -> SyscallResult {
-    let fd = args[0] as i32;
-    match vfs::size(fd) {
-        Ok(size) => publish_stat(args[1], size, fd as u64),
-        Err(e) => SyscallResult::err(e),
-    }
-}
-
-fn h_stat(args: &[u64; 8]) -> SyscallResult {
-    let mut buf = [0u8; MAX_PATH];
-    let path = match read_cstr(args[0], &mut buf) {
-        Some(p) => p,
-        None => return SyscallResult::err(errno::EFAULT),
-    };
-    match vfs::lookup(path) {
-        Some(data) => publish_stat(args[1], data.len() as u64, path_id(path)),
-        None => {
-            crate::println!("[vfs] stat(\"{}\") -> ENOENT", path);
-            SyscallResult::err(errno::ENOENT)
-        }
-    }
-}
-
-fn h_fstatat(args: &[u64; 8]) -> SyscallResult {
-    // (fd, path, ub, flag)
-    let mut buf = [0u8; MAX_PATH];
-    match read_cstr(args[1], &mut buf) {
-        Some("") | None => h_fstat(&[args[0], args[2], 0, 0, 0, 0, 0, 0]),
-        Some(path) => match vfs::lookup(path) {
-            Some(data) => publish_stat(args[2], data.len() as u64, path_id(path)),
-            None => {
-                crate::println!("[vfs] fstatat(\"{}\") -> ENOENT", path);
-                SyscallResult::err(errno::ENOENT)
-            }
-        },
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1281,20 +1088,6 @@ fn h_mach_msg2(_args: &[u64; 8]) -> u64 {
 
 /// Register every handler above. Called once during boot.
 pub fn install() {
-    register_bsd(5, h_open); // open
-    register_bsd(398, h_open); // open_nocancel
-    register_bsd(6, h_close); // sys_close
-    register_bsd(399, h_close); // close_nocancel
-    register_bsd(92, h_fcntl); // sys_fcntl
-    register_bsd(406, h_fcntl); // fcntl_nocancel
-    register_bsd(153, h_pread); // pread
-    register_bsd(414, h_pread); // pread_nocancel
-    register_bsd(188, h_stat); // stat
-    register_bsd(338, h_stat); // stat64
-    register_bsd(189, h_fstat); // sys_fstat
-    register_bsd(339, h_fstat); // sys_fstat64
-    register_bsd(469, h_fstatat); // fstatat
-    register_bsd(470, h_fstatat); // fstatat64
     register_bsd(169, h_csops); // csops
     register_bsd(170, h_csops_audittoken); // csops_audittoken
     register_bsd(202, h_sysctl); // sysctl

@@ -830,3 +830,262 @@ report rows read back initialized output cells and an actual exited task.
 | Use PID 1 for the explicit target comparison in `dyld_init::csops_common` | PID-4 |
 | Skip the PID check on a readable audit token, or compare it with PID 1 | PID-5 |
 | Record the ordinary task end under PID 1, or consume the pending record before refusing the wrong positive PID | PID-6 |
+
+## 8. The filesystem layer (`50_vfs_contract.jsonl`)
+
+Wall-B built this block and did **not** run it. Every value below is what the
+implementation derives from a record; none of it is an observation.
+
+The block runs after the payload run and before the exception self-test, and it
+drives the real BSD dispatcher from EL1 with the calls and the arguments the eight
+`test_vector` records state. Its buffers are the check's own two pages; its
+premises are the build's list of what it placed and a sentinel written to a cell
+it mapped itself — never the answer of the call under test.
+
+This section describes the block as it is built today. Three vector records were
+revised after the block's rows were written — `test_vector/root_and_relative_open`
+(`revision_note/relative_open_without_a_directory_change`),
+`test_vector/enumeration_sets` (`revision_note/enumeration_byte_account`) and
+`test_vector/mapped_file_matches_read` (`revision_note/mapping_page_tail`) — and
+the rows and premises below are the earlier text: **they are not yet the revised
+vectors' rows**. The write path of §8.7 and the registration checks are written
+against the revision (`backend_contract/staging_tree.one_binding_per_call`,
+`refusal_order/decision_order` field `scope.standard_descriptors`). Closing the
+gap is the vector work of a later round and not part of this one.
+
+### 8.1 The lines the block prints
+
+The `N placed node(s)` count of the third line is the number of **paths** the
+backend presents, and the build derives it (`cargo:vfs_placed_nodes` in the build
+transcript, asserted against the tree it wrote):
+
+* `7` — the paths the kernel places itself: `/dev/null`, `/etc/motd`, `/hello`,
+  `/link`, `/usr/bin/true`, `/usr/lib/dyld`, `/usr/share/pattern.bin`. This is the
+  number a build without `KITSUNE_PAYLOAD_DIR` prints.
+* `8` — the same seven plus `/usr/bin/hello`, when the build stages its own dummy
+  payload (`target/dummy_payload`, three files: `usr/bin/hello`, `usr/bin/true`,
+  `usr/lib/dyld`). Three files do not make three new paths: `/usr/bin/true` and
+  `/usr/lib/dyld` are paths the kernel places too, so the payload's bytes are what
+  those two names serve and each name is presented once. `7 + 1 = 8`.
+
+The same rule fixes the `> 3a: embedded file …` lines of group 3a: one line per
+placed node, so 7 without a payload tree and 8 with this build's dummy payload.
+A transcript that counts 8 there and 7 in §8.5's list is not a disagreement
+between two rounds; it is a build with the dummy payload against a section that
+lists the seven the kernel places.
+
+```text
+---------------------------------------------
+[vfs] the filesystem layer (50_vfs_contract.jsonl)
+[vfs]   7 placed node(s), 41 row(s) of 8 vector(s), 21 refusal(s) of the read-only table
+[vfs]   <premise lines, then 41 row lines, per vector>
+[vfs] root and relative open: PASS
+[vfs] enumeration: PASS
+[vfs] type report: PASS
+[vfs] name resolution errors: PASS
+[vfs] directory read and descriptor life: PASS
+[vfs] capability absence: PASS
+[vfs] read-only tree and case policy: PASS
+[vfs] mapped file: PASS
+[vfs] the filesystem layer: PASS
+```
+
+A row line is `[vfs]   <ID> ok   <what it observed>` or
+`[vfs]   <ID> FAIL <what it observed>`. The verdict topic of each vector is the
+record's own `verdict` string, generated into the kernel, so a renamed topic is a
+build-time difference and not a silently different line.
+
+### 8.2 The 41 rows, and what each must read
+
+`FAIL premise '<name>'` replaces the row lines that depend on it; the dependent
+rows are then **not printed at all** and the vector's verdict is `FAIL`. That is
+the required behaviour (`reading.premise`), not a missing line.
+
+| row | the line must read | one edit that must turn it `FAIL` |
+|---|---|---|
+| VF1-1 | `the root opens by name: value N carry false`, `N >= 0` | `vfs/ops.rs`, `open_path`: answer `ENOENT` when `path == b"/"` |
+| VF1-2 | `mode` masked `0x4000` | `vfs/ops.rs`, `publish`: `st_mode: spec::S_IFREG \| permissions(..)` |
+| VF1-3 | `value` greater than 0 | `vfs/ops.rs`, `h_getdirentries`: answer `ok(0)` for the first call |
+| VF1-4 | `inode 0x…` equal to `from the enumeration Some(0x…)` | `vfs/ops.rs`, `h_openat`: use `vfs::cwd()` instead of `dir.loc` |
+| VF1-5 | both values `>= 0` | `vfs/ops.rs`, `open_path`: refuse when `path[0] != b'/'` |
+| VF1-6 | `-> 2 carry true` | `vfs/mod.rs`, `resolve`: resolve a relative path from `tree::ROOT` |
+| VF2-1 | `'.' Some((1, 4)) '..' Some((1, 4)) '.vfs' Some((1, 4))` | `vfs/tree.rs`, `entry_at`: return `None` for ordinals 0 and 1 |
+| VF2-2 | `the set of 8 name(s) equals the 5 the build placed plus …` | `vfs/tree.rs`, `entry_at`: skip the dedupe of a repeated component |
+| VF2-3 | `error 0`, `last call N byte(s)` with `N % 8 == 0` | `vfs/ops.rs`, `h_getdirentries`: write `reclen - 1` bytes for the last record |
+| VF2-4 | `lseek(0) -> 0` and equal record counts | `vfs/mod.rs`, `seek`: ignore a directory descriptor's `0`/`SEEK_SET` |
+| VF2-5 | the reserved name opens and enumerates 4 records | `vfs/tree.rs`, `lookup`: return `Missing` for `VFS_ROOT_NAME` |
+| VF2-6 | the capability directory holds 2 names | `vfs/tree.rs`, `lookup` (`Res::Root`): answer `Missing` for `CAPABILITIES_NAME` |
+| VF3-1 | `0x41ed 0x81a4 0xa1ff` | `vfs/tree.rs`, `Kind::file_type`: return `S_IFREG` for `Link` |
+| VF3-2 | `file 19 (placed 19) link target 9 (placed 9)` | `vfs/ops.rs`, `publish`: report the *target's* length for a file |
+| VF3-3 | `0x81a4 length 19 inode 0x…` with a non-zero inode | `vfs/ops.rs`, `publish`: build the `Stat64` from a fresh descriptor number instead of the object |
+| VF3-4 | `file 8 dir 4 link 10` | `vfs/ops.rs`, `h_getdirentries`: write `0` as the type byte |
+| VF3-5 | masked value one of the table's and the unmasked one larger | `vfs/ops.rs`, `publish`: `st_mode: obj.kind.file_type()` without permissions |
+| VF4-1 | `-> 2 carry true` | `vfs/mod.rs`, `resolve_at`: treat an empty path as `.` |
+| VF4-2 | `-> 20 carry true` | `vfs/mod.rs`, `resolve_at`: drop the trailing-slash rule |
+| VF4-3 | `-> 20 carry true` | `vfs/mod.rs`, `walk`: continue past a component that is not a directory |
+| VF4-4 | `63 without truncation` | `vfs/mod.rs`, `walk`: `component = &component[..spec::NAME_MAX]` |
+| VF4-5 | two equal, non-zero inodes | `vfs/mod.rs`, `walk`: treat the bytes between two separators as a component |
+| VF4-6 | two equal, non-zero inodes | `vfs/mod.rs`, `walk`: return `ENOENT` for `..` at the root |
+| VF5-1 | `is refused with 21 … bytes intact true` | `vfs/mod.rs`, `read`: answer `Ok(0)` for a directory |
+| VF5-2 | `getdirentries -> N (N byte(s))` with `N > 0` | `vfs/mod.rs`, `read`: `advance(fd)` before answering `EISDIR` |
+| VF5-3 | `first entry "." on both` | `vfs/mod.rs`, `open_obj`: initialise `index` from the last descriptor of the same directory |
+| VF5-4 | `close succeeds once (0) … answers 9 twice (-1) … (-1 and -1)` | `vfs/mod.rs`, `close`: leave the slot `open` |
+| VF6-1 | `the list of facilities is a fact and it is empty: 2 name(s)` | `vfs/tree.rs`, `lookup` (`Res::Caps`): answer `Facility` for `"."` |
+| VF6-2 | `an absent facility answers 45 for its name: [45, 45, 45, 45, 45]` | `vfs/tree.rs`, `lookup` (`Res::Caps`): return `Missing` for a known name |
+| VF6-3 | `-> 2 carry true` | `vfs/tree.rs`, `lookup` (`Res::Caps`): answer `Facility` for every name |
+| VF6-4 | `16 byte(s) "0000000000000000"` | `vfs/tree.rs`, `data` (`Res::Field`): report the mount index instead of the word |
+| VF7-1 | `answers 30 and returns no descriptor` | `vfs/ops.rs`, `refuses_change`: answer `ENOTSUP` (45) |
+| VF7-2 | `mkdir -1 unlink -1 rename -1 answer 30 and the tree is unchanged (true)` | `vfs/ops.rs`, `h_unlink`: perform the removal and answer 30 |
+| VF7-3 | `answers 30 (-1) and the listing still holds 0 name(s)` | `vfs/ops.rs`, `h_setxattr`: answer `ok(0)` |
+| VF7-4 | `a flush of an unchanged object answers 0: 0` | `vfs/ops.rs`, `h_fsync`: answer `EROFS` |
+| VF7-5 | `answers 2 (-1), and the file states "1"` | `vfs/tree.rs`, `lookup`: compare names case-insensitively |
+| VF8-1 | `value 0x…` a multiple of `0x4000`, `carry false` | `vfs/ops.rs`, `map_place`: pass `align = 0` to `vm::map_region` |
+| VF8-2 | `true / true / true` | `vfs/ops.rs`, `map_place`: skip the copy of the content |
+| VF8-3 | `the mapping survives close (0) and still reads the same bytes` | `vfs/ops.rs`, `h_close`: `vm::unmap` the frames the descriptor backed |
+| VF8-4 | `answers 13` | `vfs/ops.rs`, `map_file`: drop the `PROT_WRITE`/`MAP_SHARED` check |
+| VF8-5 | `an offset of 1 answers 22 and nothing was rounded` | `vfs/ops.rs`, `map_file`: `pos & !(MMAP_OFFSET_ALIGN - 1)` instead of a refusal |
+
+### 8.3 The premises, and the exact wording of a failed one
+
+A premise line is `[vfs]   ok   premise '<name>': <what it observed>`; a failed one
+is `[vfs]   FAIL premise '<name>': …` followed by
+`[vfs]   FAIL premise '<name>' did not hold: the rows that need it are reported as not carried out`.
+The names, and how to break each on purpose:
+
+| premise | break it by |
+|---|---|
+| `the placed tree holds a directory entry and a regular file` | `build.rs`, drop `/hello` from the placed tree |
+| `the observation cells are writable` | map the data page read-only in `selftest::page` |
+| `the placed tree holds at least three entries` | place one file below the root |
+| `the placed names are known to the harness` | make `h_open` refuse `/` |
+| `the placed tree holds a directory, a file and a link` | drop `/link` from the placed tree |
+| `the root enumerates` | answer `ok(0)` from `h_getdirentries` |
+| `the placed tree holds a file and a directory at the root` | place only directories below the root |
+| `a directory opens` | make `open_path` refuse a directory with `EISDIR` |
+| `the mounted backend has no capability` | set bit 0 of the mount's capability word in `build.rs` |
+| `a lettered name exists whose case-swapped form is absent` | place `/DEV` as well as `/dev` |
+| `a placed file of one page or more exists` | shrink `PATTERN_LEN` below `0x4000` in `build.rs` |
+| `the address cells are writable` | map the data page read-only |
+
+### 8.4 The initial stack, and the transcripts that predate this revision
+
+`stack::DEFAULT_STACK_PAGES` is 64 (256 KiB) instead of 4 (16 KiB):
+`macho_loader.jsonl/struct/entry_point_command.stacksize_rule` leaves the size to
+the kernel, and a dynamic linker's startup read below the 16 KiB bottom and
+stopped on a translation fault. The lines that carry the stack are therefore
+expected to change, and **none of the two values below was observed by Wall-B**:
+
+| line | before | expected from this revision |
+|---|---|---|
+| `> 3a: stack [..] N page(s), arg_bytes=368` | `[0x16fdfc000..0x16fe00000) 4 page(s)` | `[0x16fdc0000..0x16fe00000) 64 page(s)` |
+| `> 3b: stack [..] N page(s) top=…` | `[0x16fdfc000..0x16fe00000) 4 page(s)` | `[0x16fdc0000..0x16fe00000) 64 page(s)` |
+| `> 3a: apple[5] = "main_stack=0x16fdffff0,0x3ff0,0x16fdfc000,0x4000"` | as shown | `main_stack=0x16fdffff0,0x3ff0,0x16fdc0000,0x40000` |
+| `> pauth_lr: … stack [0x16fdfc000..0x16fe00000) sp=…` | as shown | `stack [0x16fdc0000..0x16fe00000)` |
+
+The three `[vfs] open(…)` trace lines a loader's transcript carries are unchanged
+in shape; the open of a name that is not in the tree still answers `ENOENT` and is
+traced.
+
+### 8.5 What is required of the run
+
+1. `cargo build --release` finishes with **zero** warnings and `build.rs` passes.
+2. The boot transcript holds the ten `[vfs]` lines of §8.1, all `PASS`.
+3. Every row line of §8.2 is present with `ok`; a missing row is a failure.
+4. No `[vfs]   FAIL` line and no `FAIL premise` line other than one produced by
+   §8.3 on purpose.
+5. The stack lines of §8.4 read the expected values.
+6. Every earlier group's verdict and detail rows are unchanged, except the stack
+   lines above and the `3a: embedded file …` lines, which now list the whole
+   placed tree, one line per node and in path order, because the one table of what
+   the system serves is the tree's: `/dev/null`, `/etc/motd`, `/hello`, `/link`,
+   `/usr/bin/true`, `/usr/lib/dyld`, `/usr/share/pattern.bin` — seven lines — and,
+   when the run's build staged its dummy payload, one more for
+   `/usr/bin/hello`, eight lines in all. `/usr/bin/true` and `/usr/lib/dyld` are
+   one line each even though both the kernel and the payload supply them (§8.1).
+7. No `[vfs] refusing to bind call …` line (§8.7). That line is printed only when
+   the filesystem layer meets a call number another module has already bound; it
+   is the runtime half of the check, and its presence means the console route has
+   been taken over again.
+
+### 8.6 What this section does not establish
+
+No part of this block has been run. In particular, unobserved here:
+
+* the descriptor numbers the layer hands out (any value `>= 0` is conforming);
+* the order of the entries of any directory (no row depends on it);
+* the fault an access to a page past the object's length produces — the record
+  requires the bus signal 10 and no row of this block measures it, because a fault
+  needs a handler and an observation of its own;
+* the bytes between the object's last byte and the end of its final page read as
+  zero: the kernel's granule is 4 KiB and the record's alignment is 16 KiB, so no
+  leaf descriptor can end the object inside that page. Left as a stated limit, not
+  as a pass;
+* whether the case-swapped name would resolve on a mount that declares
+  `case_sensitive 0` (no such mount exists in this table).
+
+### 8.7 The write path, and the check one call number has one implementation
+
+`backend_contract/staging_tree.one_binding_per_call` states the rule: "a call
+number has exactly one implementation in a system, and that implementation decides
+between the kinds of object a descriptor number may be bound to", and forbids
+"two entries of one structure keyed by the call number". `write` (4) is answered
+by exactly one handler, `syscall::bsd::h_write`, and that handler decides between
+the destinations:
+
+| descriptor | route | answer |
+|---|---|---|
+| 0 (`write_entry::FD_STDIN`) | the console, `syscall::bsd::console_write` | 9 (`EBADF`: the standard input is open for reading only) |
+| 1, 2 (`FD_STDOUT`, `FD_STDERR`) | the console, `syscall::bsd::console_write` | the count accepted, or 22/14/… |
+| 3 and above, not open | the descriptor table of the filesystem layer, `vfs::ops::write_file` | 9 |
+| 3 and above, open on the read-only tree | the same | 30 (`EROFS`) |
+
+The three standard descriptors reach none of the six steps of
+`refusal_order/decision_order` — the record says so and says why: "30 (EROFS) is
+not an answer they may have. A system that applies step 5 to them answers a
+console write with a refusal from a store that was never asked." `write_file` is
+the store's route and decides the arguments (22, 14), then the descriptor (9),
+then the mount (30); its descriptor step is reached in practice, for every number
+that is neither open nor one of the three, so it is a branch and not a dead
+guard.
+
+**What went wrong once.** `vfs::ops::install()` bound call 4 as well — the
+refusal table lists it (`backend_contract/staging_tree.changes.table`, answer 30)
+and the walk bound every row of that table. The filesystem layer is installed
+last, so its handler replaced `h_write`, and the console branch of `h_write` could
+not be reached at all. Descriptors 1 and 2 are not in the filesystem layer's
+table, so the replacement answered them at its descriptor step — 9, `EBADF` — and
+no byte a program wrote reached the console; every later report of every group
+then failed at the call that reports it. (The round-12 report describes those
+writes as answering `EROFS`. Read against this code the answer is 9: `write_file`
+refuses `!is_open(fd)` before it reaches the mount. Wall-C's transcript settles
+which value the run produced, and the row to compare is the payload program's own
+report, not this table.)
+
+**What now refuses it, before the image exists.**
+
+| check | where | what it refuses |
+|---|---|---|
+| one number twice in a table | `syscall/bsd.rs`, `vfs/ops.rs`: `const _: () = assert!(repetitions(CALLS) == 0, …)` | two rows of one table with one call number |
+| the filesystem layer and `syscall::bsd` bind no common number | `vfs/ops.rs`: `const _: () = assert!(overlaps(CALLS, crate::syscall::bsd::CALLS) == 0, …)` | `write` (4) or `read` (3) bound by both modules — the defect above, as a compile error |
+| a row of the refusal table that another module answers | `vfs/ops.rs`, the `REFUSAL_NUMBERS` walk assertion | letting the generated table bind 4 through `h_creates`; the message names `ANSWERED_ELSEWHERE` |
+| a call declared answered elsewhere is one, and is bound once by the table it names | `vfs/ops.rs`, the `ANSWERED_ELSEWHERE` assertion | a stale entry: a number no longer in the table, or no longer bound outside |
+| one call number, one implementation, whole tree | `build.rs`, `verify_call_ownership` (`cargo:call_ownership=…` in the build transcript) | any call number bound by two modules, with the files and the number in the message; `write` and `read` must be bound by `src/syscall/bsd.rs` alone |
+| the second bindings that exist today | `build.rs`, `KNOWN_SECOND_BINDINGS` | a **new** duplicate (11 numbers are recorded with the module that answers each: `getpid`, `getuid`, `geteuid`, `getegid`, `getgid`, `issetugid`, `thread_selfid`, and Mach slots 19, 31, 32, 47). An entry that is no longer a duplicate also fails: the list cannot rot |
+| the late layer cannot replace an earlier answer | `vfs/ops.rs`, `bind`: `syscall::has_bsd(number)` | a binding that would replace a handler, reported as `[vfs] refusing to bind call N: …` and **not** performed — the console keeps answering |
+
+Wall-B ran none of these on a machine. What was observed is only the build, by
+introducing each mistake on purpose and reading the message that stopped it:
+
+| mistake introduced | the check that stopped the build | the message |
+|---|---|---|
+| `Binding { number: 4, handler: h_fsync }` added to `vfs::ops::CALLS` | `build.rs`, the `write`/`read` assertion | `write (4) is bound by ["src/syscall/bsd.rs", "src/vfs/ops.rs"]: the console route needs exactly one implementation …` |
+| `Binding { number: 6, … }` written twice in `vfs::ops::CALLS` | `build.rs`, the duplicate rule | `call 6 of the bsd table is bound by ["src/vfs/ops.rs", "src/vfs/ops.rs"], which is two implementations of one call number …` |
+| `ANSWERED_ELSEWHERE` emptied | the `REFUSAL_NUMBERS` walk assertion (compile time) | `vfs::ops: a row of the refusal table is a call syscall::bsd binds; name it in ANSWERED_ELSEWHERE instead of letting the walk bind it` |
+| `("bsd", 9999, …)` added to `KNOWN_SECOND_BINDINGS` | `build.rs`, the stale-entry rule | `KNOWN_SECOND_BINDINGS records call 9999 of the bsd table (…) and no two modules bind it: the entry is stale` |
+| `Binding { number: 3, handler: h_fsync }` added to `vfs::ops::CALLS`, with the `build.rs` call commented out | the `overlaps` assertion (compile time) | `vfs::ops and syscall::bsd bind the same call number: the console route and the filesystem route are two branches of one handler, not two handlers` |
+
+The last experiment needed the `build.rs` call commented out because that check
+runs first and stops the build before the compiler sees the table; with both in
+place the earlier message is the one a reader sees, and either one refuses the
+mistake. The `[vfs] refusing to bind call …` line is a runtime behaviour and has
+not been observed at all: no step of this revision reached it.

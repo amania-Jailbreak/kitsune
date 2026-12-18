@@ -27,5 +27,6 @@ pub mod macho;
 pub mod mm;
 pub mod syscall;
 pub mod thread;
+pub mod vfs;
 
 pub use lib_support::{kernel_main, panic_handler_impl};
