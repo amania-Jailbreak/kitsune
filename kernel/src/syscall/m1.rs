@@ -51,7 +51,12 @@ fn h_thread_create(args: &[u64; 8]) -> SyscallResult {
     // the first thread of the task
     // (`thread_model/task_and_threads.thread_count.at_exec`).
     if !thread::active() {
+        // The caller is already executing at EL0. Creating bookkeeping for
+        // it is not a new thread entry, so it keeps any platform value it
+        // installed before the first child was created.
+        let caller_value = crate::syscall::platform::value();
         thread::begin_task();
+        crate::syscall::platform::set_value(caller_value);
     }
     // The new thread's port object, and the name the caller receives for it.
     let port = ipc::new_thread_port(0);
