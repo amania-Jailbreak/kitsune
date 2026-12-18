@@ -19,6 +19,7 @@ path = "src/main.rs"
 [features]
 experimental-tmpfs = []
 experimental-tmpfs-large = ["experimental-tmpfs"]
+experimental-brew-prefix = ["experimental-tmpfs"]
 quiet-payload = []
 
 [profile.dev]

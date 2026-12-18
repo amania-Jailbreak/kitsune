@@ -591,7 +591,7 @@ fn walk(base:Loc,path:&[u8],follow_last:bool,create_leaf:bool,links:&mut u32,rea
         if component.len()>spec::NAME_MAX{return Err(errno::ENAMETOOLONG);}
         let last=!path[i..].iter().any(|&b|b!=b'/');
         #[cfg(feature="experimental-tmpfs")]
-        if matches!(cur,Loc::TmpRoot|Loc::TmpDir(_)){
+        if matches!(cur,Loc::TmpRoot|Loc::TmpPrefix|Loc::TmpDir(_)){
             if !tmpfs::linked_dir(cur){return Err(errno::ENOENT);}
             if !ops::may_access(Obj::at(cur),1,real){return Err(errno::EACCES);}
         }
