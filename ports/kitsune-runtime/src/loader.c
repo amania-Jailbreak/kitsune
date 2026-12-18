@@ -30,6 +30,7 @@ typedef struct {
     Span paths[MAX_LIBS];
     u64 entry, text_vm, symoff, nsyms, stroff, strsize, bindoff, bindsize;
     u64 chainoff, chainsize, exportoff, exportsize;
+    u64 rebaseoff, rebasesize, lazyoff, lazysize;
     int has_exports, seen_exports_command, seen_dyld_info;
 } Image;
 
@@ -135,9 +136,10 @@ static int parse(Span bytes, u32 type, Image *m) {
             m->symoff=word(p+8); m->nsyms=word(p+12);
             m->stroff=word(p+16); m->strsize=word(p+20);
         } else if (tag==DYLD_INFO || tag==DYLD_INFO_BASE) {
-            if (len!=48 || m->seen_dyld_info++ || word(p+12) || word(p+28) || word(p+36))
-                return 0;
+            if (len!=48 || m->seen_dyld_info++ || word(p+28)) return 0;
+            m->rebaseoff=word(p+8); m->rebasesize=word(p+12);
             m->bindoff=word(p+16); m->bindsize=word(p+20);
+            m->lazyoff=word(p+32); m->lazysize=word(p+36);
             if ((word(p+40) || word(p+44)) && !export_range(m,word(p+40),word(p+44)))
                 return 0;
         } else if (tag==EXPORTS_TRIE) {
@@ -236,54 +238,182 @@ static int add(u64 *number, u64 inc) {
     return 1;
 }
 
-static int bind(const byte *base, const Image *m, const Library *library) {
-    const byte *stream=in_main(base,m,m->bindoff,m->bindsize,R);
-    if (!stream || !m->bindsize || m->bindsize>PAGE) return 0;
-    Span s={stream,m->bindsize}, symbol={0};
-    unsigned ordinal=0, segment=MAX_SEGMENTS, kind=1, applied=0;
+/* Classic main-image pointer fixups. Store validated writes off-image;
+ * the only permitted overlap is a lazy slot replacing its helper rebase. */
+enum { CLASSIC_SLOTS = 16384, CLASSIC_LIMIT = 8192, CLASSIC_PROBES = 64 };
+enum ClassicKind { FIX_REBASE=1, FIX_BIND, FIX_LAZY };
+typedef struct { u64 address, value; enum ClassicKind kind; } ClassicFix;
+typedef struct { ClassicFix *slot; u64 count; Span missing; } ClassicPlan;
+
+static int plan_pointer(ClassicPlan *plan, u64 address, u64 value, enum ClassicKind kind) {
+    u64 index=((address>>3)*0x9e3779b97f4a7c15UL)>>50;
+    for (unsigned probe=0;probe<CLASSIC_PROBES;probe++,index=(index+1)&(CLASSIC_SLOTS-1)) {
+        ClassicFix *f=&plan->slot[index];
+        if (f->kind && f->address!=address) continue;
+        if (f->kind) {
+            if (f->kind!=FIX_REBASE || kind!=FIX_LAZY) return 0;
+        } else if (plan->count++>=CLASSIC_LIMIT) return 0;
+        *f=(ClassicFix){address,value,kind};
+        return 1;
+    }
+    return 0;
+}
+
+static u64 classic_slot(const byte *base, const Image *m, unsigned n, u64 offset) {
+    if (n>=m->count || offset%8) return 0;
+    const Segment *seg=&m->seg[n];
+    if (seg->linkedit || !(seg->prot&W) || seg->prot&X || seg->vm<m->text_vm
+        || !fits(seg->len,offset,8)) return 0;
+    u64 where=(u64)base;
+    return add(&where,seg->vm-m->text_vm) && add(&where,offset) && !(where%8) ? where : 0;
+}
+
+static Span classic_stream(const byte *base, const Image *m, u64 off, u64 len) {
+    if (!len || len>PAGE || !linkedit_range(m,off,len)) return (Span){0};
+    return (Span){in_main(base,m,off,len,R),len};
+}
+
+static int only_padding(Span s, u64 cursor) {
+    while (cursor<s.len) if (s.at[cursor++]) return 0;
+    return 1;
+}
+
+static int parse_rebases(const byte *base, const Image *m, ClassicPlan *plan) {
+    Span s=classic_stream(base,m,m->rebaseoff,m->rebasesize);
+    if (!s.at) return 0;
+    unsigned kind=0, segment=MAX_SEGMENTS;
     u64 offset=0, cursor=0;
     while (cursor<s.len) {
+        byte code=s.at[cursor++], imm=code&15;
+        u64 count=0, skip=0;
+        switch (code&0xf0) {
+            case 0x00: return code==0 && plan->count && only_padding(s,cursor);
+            case 0x10: if (imm!=1) return 0; kind=imm; continue;
+            case 0x20: segment=imm; if (!uleb(s,&cursor,&offset)) return 0; continue;
+            case 0x30: if (imm || !uleb(s,&cursor,&skip) || !add(&offset,skip)) return 0; continue;
+            case 0x40: if (!add(&offset,(u64)imm*8)) return 0; continue;
+            case 0x50: count=imm; break;
+            case 0x60: if (imm || !uleb(s,&cursor,&count)) return 0; break;
+            case 0x70: count=1; if (imm || !uleb(s,&cursor,&skip)) return 0; break;
+            case 0x80: if (imm || !uleb(s,&cursor,&count) || !uleb(s,&cursor,&skip)) return 0; break;
+            default: return 0;
+        }
+        if (kind!=1 || count>CLASSIC_LIMIT || !add(&skip,8)) return 0;
+        for (u64 j=0;j<count;j++) {
+            u64 location=classic_slot(base,m,segment,offset);
+            if (!location) return 0;
+            u64 original=wide((const byte *)location), value=(u64)base;
+            if (!content_segment(m,original) || original<m->text_vm
+                || !add(&value,original-m->text_vm)
+                || !plan_pointer(plan,location,value,FIX_REBASE) || !add(&offset,skip)) return 0;
+        }
+    }
+    return 0;
+}
+
+/* All known lazy slots are eagerly resolved. A helper still reached at
+ * runtime signals an unsupported lazy dispatch, rather than a bogus export. */
+__attribute__((noreturn))
+static void unexpected_lazy_dispatch(void) {
+    STOP(74,"unexpected lazy dispatch");
+}
+
+static int parse_binds(const byte *base, const Image *m, const Library *library,
+                       ClassicPlan *plan, int lazy) {
+    Span s=classic_stream(base,m,lazy?m->lazyoff:m->bindoff,lazy?m->lazysize:m->bindsize);
+    if (!s.at) return 0;
+    Span symbol={0};
+    u64 ordinal=0, offset=0, cursor=0;
+    unsigned segment=MAX_SEGMENTS, kind=1, applied=0, record=0;
+    int pending=0;
+    while (cursor<s.len) {
         byte code=s.at[cursor++], op=code&0xf0, imm=code&15;
-        u64 skip=0;
+        u64 count=1, skip=0;
+        if (!code) {
+            if (!lazy) return applied && only_padding(s,cursor);
+            if (record!=1 || !pending) return 0;
+            record=0; pending=0; ordinal=0; segment=MAX_SEGMENTS; offset=0; kind=1; symbol=(Span){0};
+            if (only_padding(s,cursor)) return 1;
+            continue;
+        }
+        if (lazy && record) return 0;
+        pending=1;
         switch (op) {
-            case 0x00: return code==0 && applied!=0;
-            case 0x10: ordinal=imm; break;
+            case 0x10: ordinal=imm; continue;
+            case 0x20: if (imm || !uleb(s,&cursor,&ordinal)) return 0; continue;
             case 0x40:
-                if (imm || !(symbol=string_at(s,cursor)).len) return 0;
-                cursor+=symbol.len+1; break;
-            case 0x50: kind=imm; break;
+                if (imm || !(symbol=string_at(s,cursor)).len || symbol.len>1024) return 0;
+                cursor+=symbol.len+1; continue;
+            case 0x50: kind=imm; continue;
             case 0x60:
-                if (cursor==s.len || s.at[cursor++]!=0) return 0;
-                break;
+                if (imm || cursor==s.len || s.at[cursor++]!=0) return 0;
+                continue;
             case 0x70:
                 segment=imm;
                 if (!uleb(s,&cursor,&offset)) return 0;
-                break;
+                continue;
             case 0x80:
-                if (!uleb(s,&cursor,&skip) || !add(&offset,skip)) return 0;
+                if (imm || !uleb(s,&cursor,&skip) || !add(&offset,skip)) return 0;
+                continue;
+            case 0x90: if (imm) return 0; break;
+            case 0xa0: if (lazy || imm || !uleb(s,&cursor,&skip)) return 0; break;
+            case 0xb0: if (lazy) return 0; skip=(u64)imm*8; break;
+            case 0xc0:
+                if (lazy || imm || !uleb(s,&cursor,&count) || !uleb(s,&cursor,&skip)) return 0;
                 break;
-            case 0x90: case 0xa0: case 0xb0: {
-                if (op==0xa0 && !uleb(s,&cursor,&skip)) return 0;
-                if (op==0xb0) skip=(u64)imm*8;
-                if (ordinal!=1 || kind!=1 || !symbol.len || segment>=m->count || offset%8)
-                    return 0;
-                const Segment *seg=&m->seg[segment];
-                if (!(seg->prot&W) || seg->vm<m->text_vm || !fits(seg->mem,offset,8))
-                    return 0;
-                ExportAddress target;
-                if (lookup_export(library,symbol,&target)!=EXPORT_FOUND || !add(&skip,8))
-                    return 0;
-                u64 *slot=(u64 *)(base+(seg->vm-m->text_vm)+offset);
-                *slot=target.address;
-                if (!add(&offset,skip)) return 0;
-                applied++;
-                break;
-            }
             default: return 0;
         }
+        if (ordinal!=1 || kind!=1 || !symbol.len || !count || count>CLASSIC_LIMIT
+            || !add(&skip,8)) return 0;
+        ExportAddress target;
+        static const byte binder[]="dyld_stub_binder";
+        if (!lazy && m->lazysize && same(symbol,(Span){binder,sizeof(binder)-1})) {
+            target.address=(u64)unexpected_lazy_dispatch;
+        } else {
+            enum ExportResult result=lookup_export(library,symbol,&target);
+            if (result!=EXPORT_FOUND) {
+                if (result==EXPORT_MISSING) plan->missing=symbol;
+                return 0;
+            }
+        }
+        for (u64 j=0;j<count;j++) {
+            u64 location=classic_slot(base,m,segment,offset);
+            if (!location || !plan_pointer(plan,location,target.address,lazy?FIX_LAZY:FIX_BIND)
+                || !add(&offset,skip)) return 0;
+            applied++;
+        }
+        record++;
     }
-    // The stream may fill its segment exactly, but an explicit terminator is required.
     return 0;
+}
+
+static void bind_classic(const byte *base, const Image *m, const Library *library) {
+    const u64 bytes=CLASSIC_SLOTS*sizeof(ClassicFix);
+    i64 scratch=ksys(0,bytes,R|W,PRIVATE_MAP|ANON_MAP,(u64)-1,0,SYS_MMAP);
+    if (scratch<=0) STOP(77,"classic workspace unavailable");
+    ClassicPlan plan={(ClassicFix *)(u64)scratch,0,{0}};
+    if (m->rebasesize && !parse_rebases(base,m,&plan))
+        STOP(74,"invalid classic pointer rebase");
+    if ((!m->bindsize && !m->lazysize)
+        || (m->bindsize && !parse_binds(base,m,library,&plan,0))
+        || (m->lazysize && !parse_binds(base,m,library,&plan,1))) {
+        if (plan.missing.at) {
+            static const char prefix[]="kitsune bootstrap: unresolved import: ";
+            byte line[sizeof(prefix)+160];
+            u64 used=0;
+            for (u64 i=0;i<sizeof(prefix)-1;i++) line[used++]=(byte)prefix[i];
+            for (u64 i=0;i<plan.missing.len && i<160;i++) {
+                byte c=plan.missing.at[i];
+                line[used++]=(c>=0x21 && c<=0x7e)?c:'?';
+            }
+            line[used++]='\n';
+            (void)sc(SYS_WRITE,2,(u64)line,used);
+        }
+        STOP(74,"unsupported or unresolved imports");
+    }
+    for (u64 slot=0;slot<CLASSIC_SLOTS;slot++)
+        if (plan.slot[slot].kind) *(u64 *)plan.slot[slot].address=plan.slot[slot].value;
+    if (sc(SYS_MUNMAP,(u64)scratch,bytes,0)<0) STOP(77,"cannot release classic workspace");
 }
 
 static void load_library(Span path, Library *out) {
@@ -295,7 +425,7 @@ static void load_library(Span path, Library *out) {
     if (file_addr<0) STOP(73,"cannot read dependency");
     Span file={(const byte *)file_addr,(u64)len};
     Image *d=&out->image;
-    if (!parse(file,DYLIB,d) || d->libs || d->bindsize || d->chainsize) STOP(72,"unsupported library");
+    if (!parse(file,DYLIB,d) || d->libs || d->bindsize || d->rebasesize || d->lazysize || d->chainsize) STOP(72,"unsupported library");
     if (d->has_exports && ((d->exportsize
         && !linkedit_range(d,d->exportoff,d->exportsize)) || (d->exportoff && !d->exportsize)))
         STOP(72,"invalid export trie extent");
@@ -457,7 +587,7 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
     if (!entry) STOP(70,"missing main entry");
     Library libraries[MAX_LIBS]={0};
     if (!m.chainsize && m.libs!=1) STOP(70,"unsupported classic dependency count");
-    if (m.chainsize && m.bindsize) STOP(70,"ambiguous fixup mechanism");
+    if (m.chainsize && (m.bindsize || m.rebasesize || m.lazysize)) STOP(70,"ambiguous fixup mechanism");
     for (unsigned i=0;i<m.libs;++i) load_library(m.paths[i],&libraries[i]);
 #ifdef KITSUNE_CHAINS
     if (m.chainsize) {
@@ -469,7 +599,7 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
         (void)sc(SYS_WRITE,1,(u64)marker,sizeof(marker)-1);
     } else
 #endif
-    if (!bind(base,&m,&libraries[0])) STOP(74,"unsupported or unresolved imports");
+    bind_classic(base,&m,&libraries[0]);
     start_libsystem(&m,libraries,envp);
     ((void (*)(int, char **, char **, char **))entry)((int)argc, argv, envp, apple);
     STOP(75,"main returned without exit");
