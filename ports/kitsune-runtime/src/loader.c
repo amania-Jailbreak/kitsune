@@ -24,10 +24,16 @@ enum {
 
 typedef struct { const byte *at; u64 len; } Span;
 typedef struct { u64 vm, mem, off, len; u32 prot; int linkedit; } Segment;
+#ifdef KITSUNE_TLV_SINGLE
+typedef struct { u64 vm, size, align; } TlvSection;
+#endif
 typedef struct {
     Segment seg[MAX_SEGMENTS];
     unsigned count, libs;
     Span paths[MAX_LIBS];
+#ifdef KITSUNE_TLV_SINGLE
+    TlvSection tlv[3];
+#endif
     u64 entry, text_vm, symoff, nsyms, stroff, strsize, bindoff, bindsize;
     u64 chainoff, chainsize, exportoff, exportsize;
     u64 rebaseoff, rebasesize, lazyoff, lazysize;
@@ -97,6 +103,10 @@ static int export_range(Image *m, u64 offset, u64 length) {
     return 1;
 }
 
+#ifdef KITSUNE_TLV_SINGLE
+#include "tlv_single.inc"
+#endif
+
 static int parse(Span bytes, u32 type, Image *m) {
     if (bytes.len < 32 || word(bytes.at) != MH_MAGIC64 ||
         word(bytes.at+4) != CPU_ARM64 || word(bytes.at+12) != type) return 0;
@@ -117,6 +127,16 @@ static int parse(Span bytes, u32 type, Image *m) {
             if (s.len > s.mem || s.vm+s.mem < s.vm || s.off+s.len < s.off ||
                 (type == DYLIB && !fits(bytes.len,s.off,s.len))) return 0;
             if (!s.off && s.len >= 32 && (s.prot & X)) m->text_vm=s.vm;
+#ifdef KITSUNE_TLV_SINGLE
+            u32 sections=word(p+64);
+            if (sections>(len-72)/80 || len!=72+80*sections) return 0;
+            for (u32 j=0;j<sections;j++) {
+                const byte *section=p+72+80*j;
+                u32 kind=word(section+64)&255;
+                if (kind>=17 && kind<=21
+                    && (type!=MAIN || !tlv_section(m,&s,section))) return 0;
+            }
+#endif
             m->seg[m->count++]=s;
         } else if (tag==ENTRY) {
             if (len<24 || m->entry) return 0;
@@ -300,6 +320,9 @@ enum ClassicKind { FIX_REBASE=1, FIX_BIND, FIX_LAZY };
 typedef struct { u64 address, value; enum ClassicKind kind; } ClassicFix;
 typedef struct {
     ClassicFix *slot; u64 count; Span missing;
+#ifdef KITSUNE_TLV_SINGLE
+    u64 tlv_bound;
+#endif
 #ifdef KITSUNE_DEFER_CLASSIC_FUNCTIONS
     LazyContext *context; LazyCode *code;
 #endif
@@ -322,6 +345,9 @@ static int plan_pointer(ClassicPlan *plan, u64 address, u64 value, enum ClassicK
 static u64 classic_slot(const byte *base, const Image *m, unsigned n, u64 offset) {
     if (n>=m->count || offset%8) return 0;
     const Segment *seg=&m->seg[n];
+#ifdef KITSUNE_TLV_SINGLE
+    if (fits(seg->len,offset,8) && tlv_overlap(m,seg->vm+offset)) return 0;
+#endif
     if (seg->linkedit || !(seg->prot&W) || seg->prot&X || seg->vm<m->text_vm
         || !fits(seg->len,offset,8)) return 0;
     u64 where=(u64)base;
@@ -425,6 +451,21 @@ static int parse_binds(const byte *base, const Image *m, const Library *library,
         }
         if (ordinal!=1 || kind!=1 || !symbol.len || !count || count>CLASSIC_LIMIT
             || !add(&skip,8)) return 0;
+#ifdef KITSUNE_TLV_SINGLE
+        static const byte tlv[]="__tlv_bootstrap";
+        if (same(symbol,(Span){tlv,sizeof(tlv)-1})) {
+            if (lazy) return 0;
+            for (u64 j=0;j<count;j++) {
+                u64 i;
+                if (!tlv_bind_destination(m,segment,offset,&i) || i>=TLV_LIMIT
+                    || (plan->tlv_bound&(1UL<<i)) || !add(&offset,skip)) return 0;
+                plan->tlv_bound|=1UL<<i;
+                applied++;
+            }
+            record++;
+            continue;
+        }
+#endif
 #ifdef KITSUNE_DEFER_CLASSIC_FUNCTIONS
         if (lazy) {
             const u64 location=classic_slot(base,m,segment,offset);
@@ -488,6 +529,9 @@ static void bind_classic(const byte *base, const Image *m, const Library *librar
     if (m->lazysize && (sc(RT_SYS_MPROTECT,(u64)plan.context,context_size,R)<0
         || sc(RT_SYS_MPROTECT,(u64)plan.code,code_size,R|X)<0))
         STOP(77,"cannot protect lazy resolver mapping");
+#endif
+#ifdef KITSUNE_TLV_SINGLE
+    install_tlv(base,m,plan.tlv_bound);
 #endif
     for (u64 slot=0;slot<CLASSIC_SLOTS;slot++)
         if (plan.slot[slot].kind) *(u64 *)plan.slot[slot].address=plan.slot[slot].value;
@@ -672,6 +716,10 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
     Image m={0};
     if (!parse((Span){base,PAGE},MAIN,&m) || !m.entry)
         STOP(70,"unsupported main image");
+#ifdef KITSUNE_TLV_SINGLE
+    if (m.chainsize && (m.tlv[0].size || m.tlv[1].size || m.tlv[2].size))
+        STOP(79,"chained TLV unsupported");
+#endif
     const byte *entry=in_main(base,&m,m.entry,4,R|X);
     if (!entry) STOP(70,"missing main entry");
     Library libraries[MAX_LIBS]={0};

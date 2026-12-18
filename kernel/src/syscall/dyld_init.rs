@@ -656,6 +656,13 @@ fn h_sysctlbyname(args: &[u64; 8]) -> SyscallResult {
     if args[4] != 0 || args[5] != 0 {
         return SyscallResult::err(errno::EPERM);
     }
+    if name == "kern.kitsune.tlv_context.v1" {
+        let pid=super::proc::current_pid();
+        if pid <= 0 || crate::thread::active() {
+            return SyscallResult::err(errno::ENOTSUP);
+        }
+        return publish(old, oldlenp, &(pid as u64).to_le_bytes());
+    }
     if name == "kern.kitsune.processes.v1" {
         use crate::mm::uaccess::Access;
         let mut bytes = [0; super::child::PROCESS_SNAPSHOT_BYTES];
