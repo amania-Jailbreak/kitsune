@@ -22,6 +22,7 @@ def invalidate_entry(source, destination):
             # points at a guest virtual address outside those segments.
             struct.pack_into("<Q", data, offset + 8, 0x20000000)
             destination.write_bytes(data)
+            destination.chmod(source.stat().st_mode & 0o777)
             return
         offset += size
     raise ValueError("fixture has no LC_MAIN")

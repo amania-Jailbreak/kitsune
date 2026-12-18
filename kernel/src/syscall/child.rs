@@ -106,7 +106,7 @@ struct State {
     next_pid: i32,
     cursor: usize,
     request: Option<Request>,
-    fork_return: Option<(usize, i32)>,
+    fork_return: Option<(usize, i32, super::task_self::Namespace)>,
     exec_return: Option<ArmSavedState64>,
     end: Option<u32>,
     meter: Meter,
@@ -184,6 +184,7 @@ pub(super) fn running_parent_pid() -> Option<i32> {
 }
 
 fn publish_exit(at: usize, status: u32) {
+    super::task_self::retire(at);
     let (parent, orphan_zombie) = {
         let st = state();
         let root = st.owner.expect("published child without supervisor").pid;
@@ -487,6 +488,7 @@ fn vacant() -> Result<(usize, i32), i32> {
 
 /// Discard still-owned children before their root owner is torn down.
 pub(crate) unsafe fn clear_session() {
+    super::task_self::clear();
     assert!(supervising() && space::current() == 0 && state().active.is_none());
     for at in 0..CHILDREN {
         if matches!(state().jobs[at].phase, Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Pipe(_, _) | Phase::Waiting(_, _) | Phase::Running) {
@@ -585,6 +587,7 @@ fn spawn_one(args: &[u64; 8]) -> Result<(), i32> {
         return Err(errno::ENOTSUP);
     }
     let (at, pid) = vacant()?;
+    let task_self = super::task_self::reserve(pid)?;
     // Invalid non-null output addresses are outside the portable Darwin
     // subset. Kitsune's narrowed contract rejects them before allocation.
     if pid_out != 0 && !uaccess::range_has(pid_out, 4, Access::ReadWrite) {
@@ -618,6 +621,7 @@ fn spawn_one(args: &[u64; 8]) -> Result<(), i32> {
         unsafe { assert!(space::retire_child(slot(at)), "failed publication lost child root"); }
         return Err(errno::EFAULT);
     }
+    super::task_self::publish(at, task_self);
     let initial = Context {
         frame: initial_frame, simd: SimdState::zeroed(), read_only_tls: 0, writable_tls: 0,
     };
@@ -658,12 +662,13 @@ pub(super) fn fork(_args: &[u64; 8]) -> SyscallResult {
         Ok(pair) => pair,
         Err(e) => return SyscallResult::err(e),
     };
+    let task_self = match super::task_self::reserve(pid) { Ok(value) => value, Err(e) => return SyscallResult::err(e) };
     if !unsafe { space::fork_child(slot(at)) } {
         return SyscallResult::err(errno::ENOMEM);
     }
     let st = state();
     st.next_pid += 1;
-    st.fork_return = Some((at, pid));
+    st.fork_return = Some((at, pid, task_self));
     SyscallResult::ok(pid as u64)
 }
 
@@ -1027,7 +1032,8 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
         // Close-on-exec can make the parked owner ready. Preserve the new
         // current process entry frame if we hand control back immediately.
     }
-    if let Some((at, pid)) = state().fork_return.take() {
+    if let Some((at, pid, task_self)) = state().fork_return.take() {
+        super::task_self::publish(at, task_self);
         super::signals::fork_child(at);
         frame.x[1] = 0;
         let mut initial = capture(frame, simd);

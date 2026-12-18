@@ -41,6 +41,7 @@ use crate::arch::saved_state::{self, ArmSavedState64};
 pub mod bsd;
 pub(crate) mod credentials;
 pub(crate) mod child;
+mod task_self;
 pub mod clock;
 pub(crate) mod limits;
 pub(crate) mod login;
@@ -384,7 +385,11 @@ pub fn dispatch_from_frame(frame: &mut ArmSavedState64, route: Route) {
                 frame.x[6],
                 frame.x[7],
             ];
-            if child::running_pid().is_some() && !matches!(index, 89 | 90) {
+            if let Some(pid) = child::running_pid().filter(|_| index == 28) {
+                let value = task_self::trap(pid);
+                trace::record_mach(index, &args, elr, value, true);
+                frame.set_x0(value);
+            } else if child::running_pid().is_some() && !matches!(index, 89 | 90) {
                 let denied = u64::from(crate::ipc::KERN_FAILURE);
                 trace::record_mach(index, &args, elr, denied, false);
                 frame.set_x0(denied);
@@ -897,3 +902,5 @@ pub fn routing_selftest() -> bool {
     );
     ok
 }
+
+pub(crate) fn task_self_selftest() { task_self::selftest(); }
