@@ -130,7 +130,9 @@ pub(super) fn ethernet(f: &mut [u8],src:[u8;6],dst:[u8;6],typ:u16) {
 }
 fn sendto(a: &[u64;8]) -> SyscallResult {
     if vfs::tcp_endpoint(a[0] as i32) {
-        if a[3] != 0 || a[4] != 0 || a[5] != 0 {
+        // Darwin MSG_NOSIGNAL selects the bounded TCP transport's actual
+        // no-SIGPIPE behavior; do not accept arbitrary option flags.
+        if !matches!(a[3] as u32, 0 | 0x80000) || a[4] != 0 || a[5] != 0 {
             return SyscallResult::err(errno::EOPNOTSUPP);
         }
         return crate::syscall::bsd::h_write(a);

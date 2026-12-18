@@ -162,6 +162,30 @@ int setvbuf(Stream *s, char *buffer, int mode, size capacity) {
     return 0;
 }
 
+void setbuf(Stream *s, char *buffer) {
+    (void)setvbuf(s,buffer,buffer?IOFBF:IONBF,buffer?1024:0);
+}
+
+/* Existing input profile is unbuffered. Position is the real FD cursor;
+ * refuse write/update and buffered input rather than invent a position. */
+extern long lseek(int,long,int);
+static int seekable_input(Stream *s) {
+    if (unavailable(s, READ)) return 0;
+    if (s->mode != READ || s->buffering) { *__error()=45; return 0; }
+    return 1;
+}
+int fseeko(Stream *s,long offset,int whence) {
+    if (!seekable_input(s)) return END;
+    if (whence<0 || whence>2) { *__error()=RT_EINVAL; return END; }
+    if (lseek(s->fd,offset,whence)<0) return END;
+    s->flags &= ~F_EOF;
+    publish_buffer(s,0);
+    return 0;
+}
+int fseek(Stream *s,long offset,int whence) { return fseeko(s,offset,whence); }
+long ftello(Stream *s) { return seekable_input(s)?lseek(s->fd,0,1):END; }
+long ftell(Stream *s) { return ftello(s); }
+
 static int prepare_read(Stream *s) {
     if (unavailable(s, READ)) { if (s) s->readable=0; return END; }
     if ((s->flags&F_WRITING) && flush_output(s)<0) return END;
