@@ -61,7 +61,7 @@ const STDOUT: i32 = write_entry::FD_STDOUT;
 /// six steps of `refusal_order/decision_order`, and 30 is never their answer —
 /// "a system that applies step 5 to them answers a console write with a refusal
 /// from a store that was never asked".
-fn h_write(args: &[u64; 8]) -> SyscallResult {
+pub(crate) fn h_write(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     if !crate::vfs::is_open(fd) { return SyscallResult::err(errno::EBADF); }
     if crate::vfs::tcp_endpoint(fd) {
@@ -133,7 +133,7 @@ fn console_write(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
 }
 
 /// read(fd, cbuf, nbyte) — simple console read into a user buffer.
-fn h_read(args: &[u64; 8]) -> SyscallResult {
+pub(crate) fn h_read(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     let buf = args[1];
     let nbyte = args[2];

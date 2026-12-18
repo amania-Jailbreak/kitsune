@@ -140,6 +140,7 @@ pub extern "C" fn kernel_main() -> ! {
     vfs::ops::install();
     crate::drivers::virtio_net::udp::install();
     crate::drivers::virtio_net::tcp::install();
+    crate::drivers::virtio_net::sockopt::install();
     syscall::selftest();
     syscall::dispatch_selftest();
 

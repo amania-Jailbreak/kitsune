@@ -129,6 +129,12 @@ pub(super) fn ethernet(f: &mut [u8],src:[u8;6],dst:[u8;6],typ:u16) {
     f[..6].copy_from_slice(&dst); f[6..12].copy_from_slice(&src); put16(f,12,typ);
 }
 fn sendto(a: &[u64;8]) -> SyscallResult {
+    if vfs::tcp_endpoint(a[0] as i32) {
+        if a[3] != 0 || a[4] != 0 || a[5] != 0 {
+            return SyscallResult::err(errno::EOPNOTSUPP);
+        }
+        return crate::syscall::bsd::h_write(a);
+    }
     done((|| {
         let i=slot(a[0])?;
         if a[3]!=0 { return Err(errno::EOPNOTSUPP); }
@@ -205,6 +211,12 @@ fn pump(d: &mut admin::Interface, ip: [u8;4], frame: &mut [u8;FRAME]) -> Result<
     Ok(true)
 }
 fn recvfrom(a: &[u64;8]) -> SyscallResult {
+    if vfs::tcp_endpoint(a[0] as i32) {
+        if a[3] != 0 || a[4] != 0 || a[5] != 0 {
+            return SyscallResult::err(errno::EOPNOTSUPP);
+        }
+        return crate::syscall::bsd::h_read(a);
+    }
     done((|| {
         let i=slot(a[0])?;
         if a[3]&!DONTWAIT!=0 { return Err(errno::EOPNOTSUPP); }
