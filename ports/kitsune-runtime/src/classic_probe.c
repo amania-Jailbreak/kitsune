@@ -17,13 +17,17 @@ static u64 action(u64 number, u64 a, u64 b, u64 c) {
     return x0;
 }
 
-int main(void) {
-    if (relocated!=&marker || *relocated!=29 || classic_left()!=13 || classic_right()!=31) {
+int main(int argc, char **argv) {
+    const int skip_right=argc==2 && argv[1][0]=='s';
+    if (relocated!=&marker || *relocated!=29 || classic_left()!=13 ||
+        (!skip_right && classic_right()!=31)) {
         (void)action(1,61,0,0);
         return 61;
     }
     static const char message[]="kitsune classic probe: rebase and two lazy imports PASS\n";
-    (void)action(4,1,(u64)message,sizeof(message)-1);
+    static const char skipped[]="kitsune classic probe: unused missing import not invoked PASS\n";
+    if (skip_right) (void)action(4,1,(u64)skipped,sizeof(skipped)-1);
+    else (void)action(4,1,(u64)message,sizeof(message)-1);
     (void)action(1,0,0,0);
     return 0;
 }

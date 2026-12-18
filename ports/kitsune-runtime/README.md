@@ -57,6 +57,22 @@ and `KITSUNE_PAYLOAD_ARGV='[]'`. The intact dependency must print
 The missing-symbol control must report `_classic_right`, end with status 74
 and never enter the program.
 
+The optional demand-binding profile is built by setting
+`KITSUNE_RUNTIME_LAZY=1` before the fixture builder. Mandatory rebases
+and ordinary imports still validate before entry. A lazy function has a
+small trampoline that resolves only its designated library export,
+caches the executable address in the validated slot, and preserves
+arguments. The trampoline mapping is published read/execute, not
+writable/executable; its metadata becomes read-only. An absent function
+fails clearly if called. The same `missing-right` fixture can run without
+that call by setting `KITSUNE_PAYLOAD_ARGV='["skip-right"]'`, which must
+print `kitsune classic probe: unused missing import not invoked PASS`
+and exit 0. Calling it must report `unresolved lazy function: _classic_right`
+and exit 74. This profile does not perform library search or fallback.
+Leaf dylibs may also have pointer rebases, applied in the writable private
+copy before final segment permissions and before use of their exports.
+They still may not introduce dependencies, binds or chained fixups.
+
 ## Build and verify
 
 From the repository root, set CLANG or LD64 only if their names differ
