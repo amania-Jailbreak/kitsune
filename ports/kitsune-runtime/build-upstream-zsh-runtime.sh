@@ -78,6 +78,8 @@ ld -dylib -install_name /usr/lib/libSystem.B.dylib -o "$out/rootfs/usr/lib/libSy
     "$out/obj/zsh-passwd.o" "$out/obj/zsh-signals.o" "$out/obj/zsh-sigtramp.o" "$out/obj/zsh-ttyname.o" "$out/obj/zsh-random.o" "$out/obj/zsh-heap.o" "$out/obj/zsh-limits.o" "$out/obj/zsh-format.o" "$out/obj/zsh-errors.o" "$@"
 rm "$out/rootfs/usr/bin/libc-startup-probe"
 mkdir -p "$out/rootfs/bin" "$out/rootfs/private/tmp" "$out/rootfs/private/etc" "$out/rootfs/private/var"
+# Canonical guest directory; this staging tree is still read-only at runtime.
+mkdir -m 0755 -- "$out/rootfs/Applications"
 cp -- "$external/bin/zsh" "$out/rootfs/bin/zsh"
 ln -s private/tmp "$out/rootfs/tmp"
 ln -s private/etc "$out/rootfs/etc"
