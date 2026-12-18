@@ -41,6 +41,8 @@ use crate::arch::saved_state::{self, ArmSavedState64};
 pub mod bsd;
 pub(crate) mod child;
 pub mod clock;
+pub(crate) mod limits;
+pub(crate) mod login;
 pub mod dyld_init;
 pub mod m1;
 pub mod mach;
@@ -48,9 +50,11 @@ pub mod platform;
 pub mod mach_vm;
 pub mod ports;
 pub mod proc;
+pub(crate) mod signals;
 pub mod report_contract;
 mod tty;
 pub mod trace;
+mod rusage;
 pub mod vm_contract;
 
 /// The trap table's index sets and routing vectors, generated from
@@ -357,7 +361,11 @@ pub fn dispatch_from_frame(frame: &mut ArmSavedState64, route: Route) {
             }
             let allowed = child::running_pid().is_none() || child::allows_bsd(number);
             let handled = allowed && has_bsd(number);
-            let res = if allowed { dispatch_bsd(number, &args) } else { SyscallResult::err(errno::ENOSYS) };
+            let mut res = if allowed { dispatch_bsd(number, &args) } else { SyscallResult::err(errno::ENOSYS) };
+            if number == 42 && !res.error {
+                frame.x[1] = res.value >> 32;
+                res.value &= u64::from(u32::MAX);
+            }
             if !child::deferred_wait() {
                 trace::record_bsd(number, &args, elr, res.value, res.error, handled);
                 apply_result(frame, res);

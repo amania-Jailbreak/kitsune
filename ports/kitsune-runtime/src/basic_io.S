@@ -7,7 +7,9 @@
 // immediately after the trap, before touching user-space errno.
 .globl _open
 _open:
+#ifndef KITSUNE_TARGET_IO_FLAGS
     cbnz w1, unsupported_flags
+#endif
     mov x2, #0
     mov x16, #RT_SYS_OPEN
     b io_trap

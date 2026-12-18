@@ -617,6 +617,11 @@ pub unsafe fn init_mmu() {
         map_region(ttbr0_root, base, base, PAGE_SIZE as u64, Attributes::KERNEL_DEVICE);
     }
 
+    // Fixed address for this Kitsune QEMU virt board profile. PL031 checks
+    // its peripheral ID before any use of the data register.
+    let rtc = crate::drivers::pl031::BASE;
+    map_region(ttbr0_root, rtc, rtc, PAGE_SIZE as u64, Attributes::KERNEL_DEVICE);
+
     use crate::drivers::virtio_blk::{MMIO_BASE, MMIO_SIZE};
     map_region(ttbr0_root, MMIO_BASE, MMIO_BASE, MMIO_SIZE, Attributes::KERNEL_DEVICE);
 
@@ -636,6 +641,7 @@ pub unsafe fn init_mmu() {
 
     // 6. Enable MMU + caches in SCTLR_EL1.
     crate::arch::cpu::enable_mmu();
+    crate::drivers::pl031::capture_boot();
 
     // 7. Report the programmed translation control state.
     use crate::arch::cpu;

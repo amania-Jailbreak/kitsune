@@ -1,0 +1,104 @@
+{
+  "title": "LP64 C/POSIX locale interface for the pinned upstream zsh",
+  "license": "MIT OR Apache-2.0",
+  "sources": {
+    "declaration_abi": {
+      "class": "Defined",
+      "reference": "Zig 0.15.2 Darwin public headers: runetype.h, _ctype.h, locale.h, _langinfo.h",
+      "boundary": "ABI data only; no header text, implementation, or table bytes are included."
+    },
+    "upstream_consumer": {
+      "class": "Measured",
+      "version": "zsh 5.9.2",
+      "mach_o_sha256": "1e2165df456946c8e22afbee05ad5136205e9777464a012d36fa2fafabb53493",
+      "method": "Decode load commands and classic import bindings; inspect selected AArch64 GOT references and caller load displacements."
+    },
+    "behavior": {
+      "class": "Defined",
+      "reference": [
+        "https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/setlocale.3.html",
+        "https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/nl_langinfo.3.html"
+      ]
+    }
+  },
+  "rune_data": {
+    "mach_o_symbol": "__DefaultRuneLocale",
+    "kind": "data object, not a pointer variable",
+    "size_bytes": 3208,
+    "alignment_bytes": 8,
+    "byte_order": "little",
+    "byte_offsets": {
+      "format_tag_bytes": 0,
+      "encoding_name_bytes": 8,
+      "legacy_decode_callback": 40,
+      "legacy_encode_callback": 48,
+      "legacy_invalid_value": 56,
+      "classification_table": 60,
+      "lowercase_table": 1084,
+      "uppercase_table": 2108,
+      "classification_extended_ranges": 3136,
+      "lowercase_extended_ranges": 3152,
+      "uppercase_extended_ranges": 3168,
+      "encoding_private_pointer": 3184,
+      "encoding_private_length": 3192,
+      "extra_class_count": 3196,
+      "extra_class_pointer": 3200
+    },
+    "table_element_count": 256,
+    "element_width_bytes": 4,
+    "classification_masks": {
+      "alpha": 256,
+      "control": 512,
+      "digit": 1024,
+      "graph": 2048,
+      "lower": 4096,
+      "punct": 8192,
+      "space": 16384,
+      "upper": 32768,
+      "hex_digit": 65536,
+      "blank": 131072,
+      "print": 262144
+    },
+    "classification_low_byte": "Digit value for ASCII hexadecimal digits; do not shift category masks into the low byte.",
+    "implementation_scope": "C/POSIX ASCII semantics, encoded independently from character ranges, not copied data. Space is print and blank but not graph. Tab is control, space and blank but not print. Newline is control and space but not blank or print. Printable punctuation is graph, print and punct. Letters carry alpha and their case; only A-F/a-f add hex_digit. Digits carry digit and hex_digit. Printable graphics also carry graph and print. For C-only compatibility the case maps translate only ASCII letter ranges; other cached code points use identity. Do not classify bytes 128-255 as printable just because they fit the cache.",
+    "direct_consumer_evidence": [
+      "Eager GOT binding at preferred 0x1001293e8 means the target must resolve as a data address.",
+      "At least 45 inline nearby page-address/load references, including parse-options, pattern matching, quote/diagnostic formatting, case matching and vi word classification.",
+      "Verified 32-bit classification loads at object+60+4*character, e.g. at text positions 0x1e258, 0x2e9d8 and 0x75d44. Inline fast paths depend on the table's actual values.",
+      "Did not establish direct indexed lowercase/uppercase use in this image; layout and case behavior are part of the declared type, not a claim of actual use."
+    ]
+  },
+  "locale_calls": {
+    "mb_cur_max": {
+      "mach_o_symbol": "___mb_cur_max",
+      "kind": "function, no arguments, int result",
+      "consumer": "Eager GOT binding at preferred 0x1001293f0. Use measured binary symbol spelling rather than inferring from the C identifier in a different SDK header.",
+      "c_posix_result": 1
+    },
+    "setlocale": {
+      "categories": {"ALL": 0, "COLLATE": 1, "CTYPE": 2, "MONETARY": 3, "NUMERIC": 4, "TIME": 5, "MESSAGES": 6},
+      "requirements": [
+        "Initial locale C; C and POSIX are supported and semantically equivalent. Null locale name queries without mutation; an invalid category or uninstalled explicit name returns NULL without mutation.",
+        "Empty locale name is environment selection, not automatically a successful request for any encoding. For the first boot start with LC_ALL=C or a clean environment; when supporting selection, use nonempty LC_ALL, then the category's LC_* name, then LANG, then the default.",
+        "Startup asks setlocale(ALL, empty string), and arithmetic saves NUMERIC, applies POSIX, then restores. A supported combined selection must not report successful assignment of an unsupported locale."
+      ]
+    },
+    "nl_langinfo": {
+      "items": {"CODESET": 0, "RADIXCHAR": 50, "THOUSEP": 51},
+      "c_posix": {"CODESET": "US-ASCII (chosen compatible label, not measured on target macOS)", "RADIXCHAR": ".", "THOUSEP": ""},
+      "invalid_item": "Return a pointer to an empty NUL-terminated string.",
+      "consumer": "Compares CODESET to exact UTF-8 in feature paths. Do not report UTF-8 for a C-only implementation."
+    },
+    "scope_limits": "Locale data, MB_CUR_MAX and these locale calls are necessary but not sufficient for whole zsh startup or locale support. Non-ASCII processing, multibyte conversions, wide-character width and collation can be reached in wider workloads and need real semantics; a return-constant stand-in does not implement them."
+  },
+  "acceptance": [
+    "Read public data object inline from a separate original guest; verify offsets 60/1084/2108 via classification and case samples for NUL, tab, newline, space, punctuation, 0, 9, A, F, G, a, f, g and DEL.",
+    "With clean environment or LC_ALL=C verify selection, query, unsupported selection leaves C unchanged, numeric POSIX switch and restore, C MB_CUR_MAX=1, portable codeset label and radix separator. Include an invalid item and distinct sentinel.",
+    "Reject a pointer-variable substitute or zero-filled classification fixture: separate guest classification observations must fail even if resolution succeeds."
+  ],
+  "unobserved": [
+    "No real Mac execution or byte-for-byte target locale table measurement was available.",
+    "Versioned public structure declarations imply the LP64 layout while selected caller loads directly corroborate offset 60.",
+    "Exact macOS 27.3 C CODESET spelling, extended ranges, locale data outside ASCII, legacy metadata/callback values, and full startup/runtime coverage."
+  ]
+}

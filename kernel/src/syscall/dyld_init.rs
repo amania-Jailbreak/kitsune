@@ -109,6 +109,7 @@ const KERN_USRSTACK64: i32 = 59;
 const KERN_OSVERSION: i32 = 65;
 
 // `hw` ids
+const HW_MACHINE: i32 = 1;
 const HW_NCPU: i32 = 3;
 const HW_BYTEORDER: i32 = 4;
 const HW_PHYSMEM: i32 = 5;
@@ -446,6 +447,12 @@ fn h_csops_audittoken(args: &[u64; 8]) -> SyscallResult {
 // ---------------------------------------------------------------------------
 // sysctl: the spec's MIB tree only
 // ---------------------------------------------------------------------------
+// Public Darwin limits queried by the upstream shell. They are derived
+// from the same capacity constants that gate real allocations.
+const KERN_BOOTTIME: i32 = 21;
+const KERN_MAXFILESPERPROC: i32 = 29;
+const KERN_MAXPROCPERUID: i32 = 30;
+
 /// Resolve `kern.<id>` to a published value.
 fn kern_value(id: i32, old: u64, oldlenp: u64) -> Option<SyscallResult> {
     Some(match id {
@@ -455,6 +462,18 @@ fn kern_value(id: i32, old: u64, oldlenp: u64) -> Option<SyscallResult> {
         KERN_VERSION => publish(old, oldlenp, b"Kitsune aarch64 (no_std)\0"),
         KERN_OSVERSION => publish(old, oldlenp, b"0.1\0"),
         KERN_MAXPROC => publish_u32(old, oldlenp, 64),
+        KERN_BOOTTIME => {
+            let Some(seconds) = crate::drivers::pl031::boot_seconds() else {
+                return Some(SyscallResult::err(errno::ENODEV));
+            };
+            let mut timestamp = [0; 16];
+            timestamp[..8].copy_from_slice(&i64::from(seconds).to_le_bytes());
+            publish(old, oldlenp, &timestamp)
+        },
+        KERN_MAXFILESPERPROC => publish_u32(old, oldlenp,
+            super::limits::descriptor_capacity() as u32),
+        // All modeled processes have the same UID: supervisor + child slots.
+        KERN_MAXPROCPERUID => publish_u32(old, oldlenp, super::limits::process_capacity() as u32),
         KERN_ARGMAX => publish_u32(old, oldlenp, 2048),
         KERN_SECURELEVEL => publish_u32(old, oldlenp, 0),
         KERN_HOSTNAME => publish(old, oldlenp, b"kitsune\0"),
@@ -467,6 +486,7 @@ fn kern_value(id: i32, old: u64, oldlenp: u64) -> Option<SyscallResult> {
 fn hw_value(id: i32, old: u64, oldlenp: u64) -> Option<SyscallResult> {
     let page = crate::mm::desc::PAGE_SIZE as u32;
     Some(match id {
+        HW_MACHINE => publish(old, oldlenp, b"arm64\0"),
         HW_NCPU => publish_u32(old, oldlenp, 1),
         HW_BYTEORDER => publish_u32(old, oldlenp, BYTEORDER_LITTLE),
         HW_PHYSMEM => publish_u32(old, oldlenp, PHYS_MEM_BYTES as u32),
@@ -485,6 +505,7 @@ fn hw_value(id: i32, old: u64, oldlenp: u64) -> Option<SyscallResult> {
 fn auto_value(name: &str, old: u64, oldlenp: u64) -> Option<SyscallResult> {
     let page = crate::mm::desc::PAGE_SIZE as u32;
     Some(match name {
+        "hw.machine" => hw_value(HW_MACHINE, old, oldlenp)?,
         "hw.pagesize" => publish_u64(old, oldlenp, page as u64),
         "hw.cachelinesize" => publish_u64(old, oldlenp, 64),
         "hw.physicalcpu" | "hw.physicalcpu_max" => publish_u32(old, oldlenp, 1),

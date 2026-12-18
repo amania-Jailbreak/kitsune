@@ -150,6 +150,7 @@ char *strstr(const char *s, const char *needle) {
     return 0;
 }
 
+#ifndef KITSUNE_ARENA_HEAP
 static word trap(size n, size a, size b, size c, size d, size e, size f) {
     register size x0 __asm__("x0") = a;
     register size x1 __asm__("x1") = b;
@@ -204,18 +205,26 @@ void *realloc(void *ptr, size n) {
     release(ptr);
     return replacement;
 }
+#else
+extern void *malloc(size);
+extern void *realloc(void *,size);
+#endif
+
+#ifndef KITSUNE_ARENA_HEAP
 void *malloc_type_malloc(size n, size type_id) {
     (void)type_id;
-    return allocate(n);
+    return malloc(n);
 }
 void *malloc_type_realloc(void *ptr, size n, size type_id) {
     (void)type_id;
     return realloc(ptr, n);
 }
+#endif
+
 char *strdup(const char *s) {
     size n = strlen(s);
     if (n >= RT_MAX_ALLOC) { *__error() = RT_ENOMEM; return 0; }
-    char *out = allocate(n + 1);
+    char *out = malloc(n + 1);
     if (out) copy_forward((byte *)out, (const byte *)s, n + 1);
     return out;
 }

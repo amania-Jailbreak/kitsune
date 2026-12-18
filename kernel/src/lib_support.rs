@@ -122,6 +122,7 @@ pub extern "C" fn kernel_main() -> ! {
 
     // 5. Install the demo handlers and report dispatcher table status.
     syscall::bsd::install_demo_handlers();
+    syscall::limits::install();
     syscall::mach::install_demo_handlers();
     syscall::clock::install();
     // Milestone 3A: the surface a dynamic linker bootstraps through.

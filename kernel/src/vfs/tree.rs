@@ -30,6 +30,8 @@ pub enum Kind {
     Dir,
     /// A regular file.
     File,
+    /// A built-in character device.
+    Char,
     /// A symbolic link, reported by `lstat` and by an enumeration entry.
     Link,
 }
@@ -40,6 +42,7 @@ impl Kind {
         match self {
             Kind::Dir => spec::DT_DIR,
             Kind::File => spec::DT_REG,
+            Kind::Char => spec::DT_CHR,
             Kind::Link => spec::DT_LNK,
         }
     }
@@ -50,6 +53,7 @@ impl Kind {
         match self {
             Kind::Dir => spec::S_IFDIR,
             Kind::File => spec::S_IFREG,
+            Kind::Char => spec::S_IFCHR,
             Kind::Link => spec::S_IFLNK,
         }
     }
@@ -339,7 +343,9 @@ pub fn kind_of(loc: Loc) -> Kind {
         Loc::Dir { .. } | Loc::Volumes | Loc::DiskRoot => Kind::Dir,
         Loc::DiskFile(_) => Kind::File,
         Loc::Placed(index) => {
-            if spec::PLACED[index as usize].kind == spec::KIND_LINK {
+            if matches!(spec::PLACED[index as usize].path, "/dev/null" | "/dev/tty") {
+                Kind::Char
+            } else if spec::PLACED[index as usize].kind == spec::KIND_LINK {
                 Kind::Link
             } else {
                 Kind::File
@@ -350,6 +356,15 @@ pub fn kind_of(loc: Loc) -> Kind {
         }
         Loc::Reserved(Res::Mount(_)) => Kind::Dir,
         Loc::Reserved(Res::Cap(_)) | Loc::Reserved(Res::Field(_, _)) => Kind::File,
+    }
+}
+
+/// True for the built-in character node that names the actual console.
+pub fn is_tty(loc: Loc) -> bool {
+    match loc {
+        Loc::Placed(index) => spec::PLACED.get(index as usize)
+            .is_some_and(|n| n.path == "/dev/tty"),
+        _ => false,
     }
 }
 
@@ -427,7 +442,8 @@ pub fn capability_word(index: u8) -> u64 {
 /// name the one byte that says the facility exists. A directory has no content.
 pub fn data(loc: Loc) -> Option<&'static [u8]> {
     match loc {
-        Loc::Placed(index) => spec::PLACED.get(index as usize).map(|n| n.data),
+        Loc::Placed(index) => spec::PLACED.get(index as usize)
+            .filter(|n| !matches!(n.path, "/dev/null" | "/dev/tty")).map(|n| n.data),
         Loc::Reserved(Res::Cap(_)) => Some(&spec::CAPABILITY_BYTE),
         Loc::Reserved(Res::Field(index, field)) => {
             let name = *spec::MOUNT_SURFACE_FILES.get(field as usize)?;

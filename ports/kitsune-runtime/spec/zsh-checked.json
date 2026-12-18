@@ -1,0 +1,18 @@
+{
+  "license": "MIT OR Apache-2.0",
+  "slice": "checked memory/string writes and two byte operations",
+  "provenance": [
+    "Compiler public object-size checking contracts: https://gcc.gnu.org/onlinedocs/gcc/Object-Size-Checking.html",
+    "Apple public memccpy(3): https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/memccpy.3.html",
+    "Apple public memset_pattern(3): https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/memset_pattern8.3.html",
+    "Kitsune runtime's real BSD _exit veneer, existing read/write user memory contract, and independent Darwin zsh import inventory."
+  ],
+  "contract": {
+    "checked-copy": "Public compiler fortified entry points accept destination capacity as the final size argument. A verified copy includes its terminating NUL when applicable; reject insufficient capacity before writing any destination byte. Size all ones represents unknown capacity, preserving ordinary behavior for valid strings.",
+    "checked-append": "An existing destination terminator must be found inside capacity before copying. strncat appends at most limit source characters and its own NUL, without requiring source termination within a truncated range. Both successful functions return destination.",
+    "failure": "This independent runtime invokes real BSD _exit(134) on a failed check and does not return or modify destination. This is an explicit Kitsune policy, not a claim of identical signal encoding or diagnostics to Apple's libc.",
+    "memccpy": "Read and copy no more than count bytes; interpret match as unsigned char, copying that byte if seen and returning destination just after it, otherwise return NULL. Non-overlapping buffers used.",
+    "pattern": "Repeat bytes of the supplied 16-byte pattern, including an incomplete final repetition; no pointer access if length is zero. Original implementation snapshots the 16 pattern bytes before the first write.",
+    "unobserved": "Apple fortified failure diagnostics, fortified formatting functions, and these functions executing in a real zsh startup."
+  }
+}

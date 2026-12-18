@@ -67,6 +67,13 @@ fn h_write(args: &[u64; 8]) -> SyscallResult {
     if fd == STDIN || fd == STDOUT || fd == STDERR {
         return console_write(fd, args[1], args[2]);
     }
+    if crate::vfs::is_tty(fd) {
+        return if crate::vfs::tty_writable(fd) {
+            console_write(STDOUT, args[1], args[2])
+        } else {
+            SyscallResult::err(errno::EBADF)
+        };
+    }
     crate::vfs::ops::write_file(fd, args[1], args[2])
 }
 
@@ -135,6 +142,13 @@ fn h_read(args: &[u64; 8]) -> SyscallResult {
     // (`descriptor_contract/directory_descriptor.read_on_a_directory`). Every
     // other descriptor keeps the console path below.
     if fd >= crate::vfs::FIRST_FD && crate::vfs::is_open(fd) {
+        if crate::vfs::is_tty(fd) {
+            return if crate::vfs::tty_readable(fd) {
+                super::tty::read(STDIN, buf, nbyte)
+            } else {
+                SyscallResult::err(errno::EBADF)
+            };
+        }
         return crate::vfs::ops::read_file(fd, buf, nbyte);
     }
     super::tty::read(fd, buf, nbyte)
@@ -286,6 +300,7 @@ fn h_pthread_kill(args: &[u64; 8]) -> SyscallResult {
 
 /// The shared body of `kill` and `__pthread_kill`.
 fn raise_on_self(pid: i32, sig: i32) -> SyscallResult {
+    if super::signals::active() { return super::signals::raise(pid,sig); }
     // `-1` and `0` select any child, and there is one process, so both select
     // this one; any other identifier names a process that does not exist.
     if pid != crate::abi::contract::process_identity::KERNEL_OR_SELECTOR_PID
@@ -348,19 +363,28 @@ fn h_getppid(_args: &[u64; 8]) -> SyscallResult {
 }
 
 fn h_gettimeofday(args: &[u64; 8]) -> SyscallResult {
-    let tp = args[0];
+    let (tp, tz) = (args[0], args[1]);
+    if (tp != 0 && !uaccess::range_has(tp, 16, uaccess::Access::ReadWrite))
+        || (tz != 0 && !uaccess::range_has(tz, 8, uaccess::Access::ReadWrite))
+    {
+        return SyscallResult::err(errno::EFAULT);
+    }
     if tp != 0 {
-        if !uaccess::validate_user_buffer(tp, 16) {
+        let Some(seconds) = crate::drivers::pl031::seconds() else {
+            return SyscallResult::err(errno::ENODEV);
+        };
+        // Darwin arm64 timeval holds signed seconds, micros and padding.
+        // PL031 itself delivers one-second precision.
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&i64::from(seconds).to_le_bytes());
+        if unsafe { crate::mm::vm::write_user(tp, &bytes) } != Some(bytes.len()) {
             return SyscallResult::err(errno::EFAULT);
         }
-        let ticks = crate::arch::cpu::cntpct_el0();
-        let sec = (ticks / 1_000_000_000) as i64;
-        let usec = ((ticks % 1_000_000_000) / 1000) as i32;
-        unsafe {
-            core::ptr::write_volatile(tp as *mut i64, sec);
-            core::ptr::write_volatile((tp + 8) as *mut i32, usec);
-            core::ptr::write_volatile((tp + 12) as *mut i32, 0);
-        }
+    }
+    // This guest keeps its hardware clock in UTC, has no local zone or DST.
+    // The legacy timezone structure is two signed 32-bit values, both zero.
+    if tz != 0 && unsafe { crate::mm::vm::write_user(tz, &[0; 8]) } != Some(8) {
+        return SyscallResult::err(errno::EFAULT);
     }
     SyscallResult::ok(0)
 }
@@ -527,9 +551,12 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 24, handler: h_getuid }, // getuid
     Binding { number: 25, handler: h_geteuid }, // geteuid
     Binding { number: 39, handler: h_getppid }, // getppid
+    Binding { number: 81, handler: super::tty::getpgrp }, // getpgrp
+    Binding { number: 82, handler: super::tty::setpgid }, // setpgid
     Binding { number: 47, handler: h_getgid }, // getgid
     Binding { number: 43, handler: h_getegid }, // getegid
     Binding { number: 116, handler: h_gettimeofday }, // gettimeofday
+    Binding { number: 117, handler: super::rusage::getrusage }, // getrusage
     Binding { number: 327, handler: h_issetugid }, // issetugid
     Binding { number: 73, handler: h_munmap }, // munmap
     Binding { number: 74, handler: h_mprotect }, // mprotect
@@ -545,4 +572,6 @@ const _: () = assert!(
 /// Register the handlers used by the milestone. Called once during boot.
 pub fn install_demo_handlers() {
     install_table(CALLS);
+    install_table(super::signals::CALLS);
+    install_table(super::login::CALLS);
 }

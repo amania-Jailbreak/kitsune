@@ -4565,6 +4565,32 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
         }
     }
     out.push_str("];\n");
+    const ENVP_ENV: &str = "KITSUNE_PAYLOAD_ENVP";
+    println!("cargo:rerun-if-env-changed={ENVP_ENV}");
+    out.push_str("pub const PAYLOAD_ENVP: &[&str] = &[\"KITSUNE=1\",");
+    if let Some(value) = env::var_os(ENVP_ENV) {
+        assert!(main.is_some(), "{ENVP_ENV} requires {MAIN_ENV}");
+        let value = value.into_string().expect("invalid payload envp encoding");
+        let mut parser = JsonParser::new(&value);
+        let entries = parser.parse_value();
+        parser.ws();
+        assert!(parser.peek().is_none(), "{ENVP_ENV} has trailing input");
+        let mut names = std::collections::BTreeSet::from(["KITSUNE"]);
+        let entries = entries.as_arr().expect("payload envp must be a JSON array");
+        assert!(entries.len() <= 15, "too many payload environment entries");
+        for item in entries {
+            let pair = item.as_str().expect("each environment entry must be a string");
+            let (key, _) = pair.split_once('=').expect("environment entry must have NAME=VALUE");
+            let mut chars = key.bytes();
+            let valid = chars.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            assert!(valid && !pair.contains('\0') && pair.len() <= 1024,
+                "invalid payload environment entry");
+            assert!(names.insert(key), "duplicate payload environment name: {key}");
+            out.push_str(&format!("{pair:?},"));
+        }
+    }
+    out.push_str("];\n");
     let path = out_dir.join("payload_bundle.rs");
     fs::write(&path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
     staged
@@ -13745,6 +13771,13 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
         0,
         &mut placed,
     );
+    push(
+        "/dev/tty".to_string(),
+        KIND_FILE,
+        rust_byte_string(&[]),
+        0,
+        &mut placed,
+    );
     // Then the content this build adds so that the vectors of the contract have
     // the objects their premises name. `backend_contract/staging_tree.origin`
     // leaves the content to the build.
@@ -13795,6 +13828,7 @@ fn generate_vfs_spec(out_dir: &Path, staged: &[StagedPayload]) {
         "/usr/lib/dyld",
         "/usr/bin/true",
         "/dev/null",
+        "/dev/tty",
         "/hello",
         link_target,
         "/link",
