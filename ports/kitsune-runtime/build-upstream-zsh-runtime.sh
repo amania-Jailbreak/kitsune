@@ -59,6 +59,7 @@ terminfo=${3:-}
 # and stage the original helpers; third-party Bash and brew are not copied here.
 bash_runtime=${KITSUNE_BASH_RUNTIME:-0}
 set --
+if [ "${KITSUNE_RUNTIME_SSP:-0}" = 1 ]; then set -- "$out/obj/stack-protector.o"; fi
 if [ "$bash_runtime" = 1 ]; then
     for name in bash_c_mb bash_dtablesize bash_faccessat bash_intmax bash_regex bash_strpbrk zsh_group; do
         cc -c "$src/src/$name.c" -o "$out/obj/$name.o"

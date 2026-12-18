@@ -42,10 +42,18 @@ ld() {
 if [ -n "$special" ]; then set -- "$special"; else set --; fi
 cc -c "$src/src/libc_terminal.c" -o "$out/obj/startup_terminal.o"
 cc -c "$src/src/stdio.c" -o "$out/obj/startup_stdio.o"
+case "${KITSUNE_RUNTIME_SSP:-0}" in
+    0) ;;
+    1) cc -c "$src/src/stack_protector.c" -o "$out/obj/stack-protector.o"
+       set -- "$@" -DKITSUNE_RUNTIME_SSP ;;
+    *) echo 'KITSUNE_RUNTIME_SSP must be 0 or 1' >&2; exit 2 ;;
+esac
 cc "$@" -DKITSUNE_STDIO_AUTO_ATTACH -c "$src/src/libc_startup.c" -o "$out/obj/startup.o"
 cc -c "$src/src/libc_startup_probe.c" -o "$out/obj/startup_probe.o"
+set --
+if [ "${KITSUNE_RUNTIME_SSP:-0}" = 1 ]; then set -- "$out/obj/stack-protector.o"; fi
 lib="$out/rootfs/usr/lib/libSystem.B.dylib"
 ld -dylib -install_name /usr/lib/libSystem.B.dylib -o "$lib" \
-    "$out/obj/io.o" "$out/obj/libc_core.o" "$out/obj/startup.o" "$out/obj/startup_stdio.o" "$out/obj/startup_terminal.o"
+    "$out/obj/io.o" "$out/obj/libc_core.o" "$out/obj/startup.o" "$out/obj/startup_stdio.o" "$out/obj/startup_terminal.o" "$@"
 rm "$out/rootfs/usr/bin/libc-core-probe"
 ld -e _main -o "$out/rootfs/usr/bin/libc-startup-probe" "$out/obj/startup_probe.o" "$lib"
