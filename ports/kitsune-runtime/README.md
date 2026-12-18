@@ -33,12 +33,29 @@ boundary; this directory is only for original implementations and probes.
 | io | separate library exports open/read/write/close; known bytes, short read, EOF, ENOENT and EBADF; successful calls preserve a single-context errno | pthread/TLS, all open flags or full libc |
 | thread-errno | the same basic I/O surface uses separately attached errno storage; two guest threads keep distinct values across real hardware-timer waits | automatic Mach-O TLS, pthread or Apple's loader/runtime ABI |
 
-The original bootstrap linker handles only the controlled library's
-unstripped symbol table and a subset of classic eager pointer bindings.
-It forwards argc, argv, envp and the Apple vector from the Kitsune initial
-stack to the original program entry point.
-No shared cache, chained fixups, lazy binding or dependency graph is
-supported here. Neither profile is evidence that the original macOS zsh runs.
+These profiles use the original bootstrap's classic pointer bindings. The
+loader forwards argc, argv, envp and the Apple vector from the Kitsune stack.
+It supports bounded classic rebases and eager resolution of independent lazy
+records, and separately, chained-fixup profiles described below. Actual lazy
+dispatch, the shared cache and a dylib dependency graph are outside this
+profile. These probes do not demonstrate macOS zsh compatibility.
+
+### Classic rebases and lazy binding records
+
+See [the classic contract](spec/classic.json). Neither nonzero addends nor
+weak imports are supported; an absent symbol stops launch before any
+fixups are committed. The runtime test uses original Kitsune fixture code,
+not a vendored program:
+
+    python3 ports/kitsune-runtime/check_classic_host.py
+    sh ports/kitsune-runtime/build-classic.sh kernel/target/runtime-classic
+    sh ports/kitsune-runtime/build-classic.sh kernel/target/runtime-classic-missing missing-right
+
+Boot each resulting rootfs with `KITSUNE_PAYLOAD_MAIN=/usr/bin/classic-probe`
+and `KITSUNE_PAYLOAD_ARGV='[]'`. The intact dependency must print
+`kitsune classic probe: rebase and two lazy imports PASS` and exit 0.
+The missing-symbol control must report `_classic_right`, end with status 74
+and never enter the program.
 
 ## Build and verify
 
