@@ -6,6 +6,10 @@ about to do. Where this file and a habit disagree, this file wins; where this
 file and a measured observation disagree, the observation wins and this file is
 wrong and must be corrected.
 
+If you are taking the project over, read `HANDOVER.md` first: it carries the
+current state, the evidence for every claim in §11, the open items in priority
+order, the plan for the next arrival points, and the environment traps.
+
 ---
 
 ## 1. What this project is
@@ -95,6 +99,7 @@ regardless of whether it makes a test pass.
 | `specs/` | the specification; see `specs/AGENTS.md` |
 | `scripts/` | repository checks (`license_guard.sh`) |
 | `mcp/`, `prompts/` | development pipeline tooling |
+| `HANDOVER.md` | state, evidence, open items and plan for whoever takes over |
 
 Nested `AGENTS.md` files add rules for their subtree and override this file
 where they conflict:
