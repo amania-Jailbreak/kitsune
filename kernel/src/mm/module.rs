@@ -7,11 +7,11 @@
 //! windows in the same tables:
 //!
 //! ```text
-//! 0x4100_0000 .. 0x4200_0000   module window (16 MiB)
-//! 0x4200_0000 .. 0x4300_0000   heap / ioremap window (16 MiB)
+//! identity end .. +16 MiB   module window
+//! module end   .. +16 MiB   heap / ioremap window
 //! ```
 //!
-//! Both windows sit immediately above the 16 MiB kernel-RAM identity map, so a
+//! Both windows sit immediately above the selected kernel-RAM identity map, so a
 //! `R_AARCH64_CALL26` from module code to a kernel function stays inside the
 //! +/-128 MiB branch range.
 //!
@@ -40,12 +40,12 @@ use super::paging::{
 const PAGE: u64 = PAGE_SIZE as u64;
 
 /// Window that holds relocated loadable-module images.
-pub const MODULE_BASE: u64 = 0x4100_0000;
+pub const MODULE_BASE: u64 = super::paging::KERNEL_RAM_BASE + super::paging::KERNEL_RAM_SIZE;
 pub const MODULE_SIZE: u64 = 0x0100_0000; // 16 MiB
 pub const MODULE_END: u64 = MODULE_BASE + MODULE_SIZE;
 
 /// Window used by `kmalloc` and `ioremap`.
-pub const HEAP_BASE: u64 = 0x4200_0000;
+pub const HEAP_BASE: u64 = MODULE_END;
 pub const HEAP_SIZE: u64 = 0x0100_0000; // 16 MiB
 pub const HEAP_END: u64 = HEAP_BASE + HEAP_SIZE;
 

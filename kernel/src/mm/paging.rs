@@ -3,7 +3,7 @@
 //! Strategy for QEMU `virt`:
 //!   * The image is linked low (0x4008_0000). VA[55:48]==0, so all kernel and
 //!     user addresses fall in the **TTBR0** range (with T0SZ covering 48 bits).
-//!   * Kernel RAM  0x4000_0000..0x4100_0000 : Normal, EL1-only (AP=00), UXN=1.
+//!   * Kernel RAM  0x4000_0000 plus selected window: Normal, EL1-only (AP=00), UXN=1.
 //!   * PL011 UART  0x0900_0000             : Device, EL1-only, PXN/UXN=1.
 //!   * User space  `USER_BASE..USER_END`   : the whole TTBR0 48-bit range above
 //!     the kernel windows, i.e. 0x0000_0001_0000_0000..0x0001_0000_0000_0000.
@@ -36,7 +36,7 @@ pub const USER_END: u64 = 0x0001_0000_0000_0000;
 
 /// Kernel RAM window that we identity-map (covers image, pools, boot stack).
 pub const KERNEL_RAM_BASE: u64 = 0x4000_0000;
-pub const KERNEL_RAM_SIZE: u64 = 0x0100_0000; // 16 MiB (QEMU virt has 128MiB)
+pub const KERNEL_RAM_SIZE: u64 = if cfg!(kitsune_large_payload_ram) { 0x0400_0000 } else { 0x0100_0000 };
 
 /// PL011 UART MMIO page.
 pub const UART_BASE: u64 = 0x0900_0000;
@@ -49,7 +49,13 @@ pub const UART_BASE: u64 = 0x0900_0000;
 /// clone, and the next child image during transactional exec. Other boot
 /// profiles retain the original 4 MiB pool. The linker verifies that the
 /// selected pool and staged user payload both fit in the mapped RAM window.
-pub const POOL_PAGES: usize = if crate::exec::payload::ORDINARY_SUPERVISOR { 2560 } else { 1024 };
+pub const POOL_PAGES: usize = if cfg!(kitsune_large_payload_ram) {
+    8192
+} else if crate::exec::payload::ORDINARY_SUPERVISOR {
+    2560
+} else {
+    1024
+};
 /// Number of dedicated page-table pages. Each is 4 KiB (512 entries).
 const TABLE_PAGES: usize = 128;
 
