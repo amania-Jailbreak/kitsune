@@ -62,7 +62,9 @@ ld() {
 }
 
 cc -c "$src/src/start.s" -o "$out/obj/start.o"
-cc -c "$src/src/$library.S" -o "$out/obj/io.o"
+set --
+if [ "${KITSUNE_RUNTIME_LAZY:-0}" = 1 ]; then set -- -DKITSUNE_TARGET_IO_FLAGS; fi
+cc "$@" -c "$src/src/$library.S" -o "$out/obj/io.o"
 deferred=
 case "${KITSUNE_RUNTIME_LAZY:-0}" in
     0) cfile loader ;;

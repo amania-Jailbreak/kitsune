@@ -1,0 +1,20 @@
+{
+  "license": "MIT OR Apache-2.0",
+  "slice": "Darwin CLI configuration and stat veneers",
+  "provenance": [
+    "POSIX and Apple public sysconf(3), sysctl(3), stat(2) contracts; public Darwin TAPI/compiler headers used only to measure numeric selectors and field offsets, no Apple implementation copied.",
+    "Independent upstream zsh config, memory and job-management callsites identify OPEN_MAX, PAGESIZE, CHILD_MAX, CLK_TCK as relevant; executable symbol inventory includes sysconf/stat/fstat/lstat.",
+    "Kitsune specs/bsd_syscalls_extended.jsonl, existing hw.pagesize MIB and kernel/src/abi/structs.rs::Stat64."
+  ],
+  "selectors": {
+    "sysconf": {"CHILD_MAX": 2, "CLK_TCK": 3, "OPEN_MAX": 5, "PAGESIZE": 29},
+    "sysctl": {"OPEN_MAX": [1,29], "CHILD_MAX": [1,30], "PAGESIZE": [6,7]},
+    "bsd_calls": {"stat":188,"fstat":189,"lstat":190,"sysctl":202}
+  },
+  "contract": {
+    "live": "OPEN_MAX returns current kernel per-process FD capacity including stdio, PAGESIZE returns actual kernel VM page size, CHILD_MAX returns the supported simultaneous process capacity for the user via the kernel MIB. No guessed capacity constants in libc.",
+    "errors": "Positive successful kernel values are returned without modifying errno. Invalid sysconf selectors return -1/EINVAL. CLK_TCK returns -1/ENOSYS until a real POSIX processor-accounting tick contract exists; do not substitute a hardware timer frequency. Kernel errors use the BSD carry flag, set errno and return -1. Successful sysctl with missing/zero-sized value is EIO.",
+    "stat": "Opaque caller buffers pass directly to the already realized stat64 kernel handlers. The public AArch64 struct stat measures size 144, alignment 8; dev/mode/nlink/ino/uid/gid/rdev offsets 0/4/6/8/16/20/24, times 32/48/64/80 and size/blocks/blksize/flags/gen 96/104/112/116/120. Unsuffixed public Mach-O names _stat, _fstat, _lstat.",
+    "unobserved": "Other sysconf selectors, unrecognized stat records, complete macOS file metadata, sysconf CLK_TCK accounting, and actual zsh end-to-end."
+  }
+}

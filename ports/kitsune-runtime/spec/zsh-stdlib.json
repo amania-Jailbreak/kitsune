@@ -1,0 +1,19 @@
+{
+  "license": "MIT OR Apache-2.0",
+  "slice": "C-locale integer conversion and pure algorithms",
+  "provenance": [
+    "Apple public strtol(3) and strtoul(3) manual contracts, no source or headers: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/strtol.3.html",
+    "POSIX.1 Issue 8 public qsort, strcasecmp, wcslen, wcscpy, wmemchr and wmemcpy behavior",
+    "LP64 Clang Apple arm64 ABI, and Kitsune specs/11_errno_convention.jsonl"
+  ],
+  "values": { "EINVAL": 22, "ERANGE": 34, "long_bits": 64, "wide_bits": 32 },
+  "contract": {
+    "integer": "In the C locale skip six ASCII whitespace characters, accept one optional sign, fold ASCII base digits, accept 2..36 or infer hexadecimal/decimal/octal for base 0. Consume 0x only if there is a valid hexadecimal digit after it. Do not accept a C23 binary prefix. End pointer is first unconsumed character after conversion, or original input when no conversion; invalid base reports EINVAL and also sets original end as Kitsune policy. No digits reports Darwin EINVAL. Successful conversion leaves errno alone. Signed/unsigned overflow reports ERANGE but consumes all valid digits. Negative unsigned input is reduced modulo unsigned long unless its unsigned magnitude overflowed.",
+    "atoi": "Decimal conversion in the representable int range; this profile preserves previous errno. Out-of-int-range behavior is outside the portable contract.",
+    "sort": "In-place comparator-based sorting; zero objects makes no comparator calls. Equal-item stability is unspecified. No allocation or recursive stack growth.",
+    "case": "Only C/POSIX locale ASCII folding; compare folded unsigned bytes. Bounded variant accesses nothing with count zero.",
+    "wide": "LP64 AArch64 32-bit wchar_t, pure code unit count/copy/search; no codepoint interpretation or multibyte conversion.",
+    "difftime": "Return the difference in seconds as double without overflowing a signed integer intermediate.",
+    "unobserved": "Behavior outside the C locale, floating point string conversion, and running zsh with these routines are not established by the host tests."
+  }
+}

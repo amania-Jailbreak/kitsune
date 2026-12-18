@@ -384,6 +384,8 @@ unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> 
             trace::DEFAULT_STEP_LIMIT,
             trace::DEFAULT_MISSING_LIMIT
         );
+        crate::syscall::signals::begin_ordinary();
+        crate::syscall::login::begin();
         trace::begin_payload(trace::DEFAULT_STEP_LIMIT, trace::DEFAULT_MISSING_LIMIT);
     }
     crate::println!("---------------------------------------------");
@@ -401,6 +403,10 @@ unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> 
     );
     crate::exception::set_user_fault_recovery(false);
     trace::end();
+    if !system_initialization {
+        crate::syscall::login::end();
+        crate::syscall::signals::end_ordinary();
+    }
 
     let status = core::ptr::read_volatile(
         core::ptr::addr_of!(crate::arch::vectors::user_exit_code) as *const u32,
@@ -635,7 +641,7 @@ unsafe fn run_selected(system_initialization: bool) -> i32 {
 
     let mut args = [""; stack::MAX_VEC];
     let argv = payload_argv(main_file.path, &mut args);
-    let envp = ["KITSUNE=1"];
+    let envp = payload::PAYLOAD_ENVP;
     let launch = match (linker_bytes, linker_macho) {
         (Some(bytes), Some(macho)) => launch_dynamic(
             main_file.path,
@@ -645,9 +651,9 @@ unsafe fn run_selected(system_initialization: bool) -> i32 {
             bytes,
             &macho,
             argv,
-            &envp,
+            envp,
         ),
-        _ => launch_static(main_file.path, &main_macho, main_bytes, argv, &envp),
+        _ => launch_static(main_file.path, &main_macho, main_bytes, argv, envp),
     };
     let launch = match launch {
         Ok(l) => l,

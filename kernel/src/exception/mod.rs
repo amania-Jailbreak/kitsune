@@ -135,6 +135,7 @@ pub unsafe extern "C" fn rust_exception_handler(
     if crate::arch::exit_requested() {
         return;
     }
+    if origin_is_lower(origin) { crate::syscall::signals::on_return(f, &mut *simd); }
     // A switch is a lower-EL (EL0) event here: the frame of an interrupted kernel
     // context is never replaced.
     if origin_is_lower(origin) && crate::thread::active() {

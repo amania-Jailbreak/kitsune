@@ -126,6 +126,7 @@ fn permissions(kind: Kind) -> u16 {
     match kind {
         Kind::Dir => 0o755,
         Kind::File => 0o444,
+        Kind::Char => 0o666,
         Kind::Link => 0o777,
     }
 }
@@ -135,7 +136,7 @@ fn publish(addr: u64, obj: Obj) -> SyscallResult {
     if addr == 0 {
         return SyscallResult::err(errno::EFAULT);
     }
-    if !uaccess::validate_user_buffer(addr, core::mem::size_of::<Stat64>() as u64) {
+    if !uaccess::range_has(addr, core::mem::size_of::<Stat64>() as u64, uaccess::Access::ReadWrite) {
         return SyscallResult::err(errno::EFAULT);
     }
     let zero = Timespec {
@@ -156,7 +157,7 @@ fn publish(addr: u64, obj: Obj) -> SyscallResult {
         st_ino: tree::identity(obj.loc),
         st_uid: 0,
         st_gid: 0,
-        st_rdev: 0,
+        st_rdev: if tree::is_tty(obj.loc) { 2 } else if obj.kind == Kind::Char { 1 } else { 0 },
         _pad0: 0,
         // A system without a creation time leaves the field zero rather than
         // inventing one, and this backend reports no time at all.
@@ -215,6 +216,24 @@ fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
         Ok(obj) => obj,
         Err(e) => return SyscallResult::err(e),
     };
+    if obj.kind == Kind::Char {
+        if tree::is_tty(obj.loc) && !crate::drivers::uart::console_present() {
+            return SyscallResult::err(errno::ENXIO);
+        }
+        const NONBLOCK: u32 = 0x4;
+        const NOCTTY: u32 = 0x0002_0000;
+        const CLOEXEC: u32 = 0x0100_0000;
+        let flags = flags as u32;
+        if tree::is_tty(obj.loc) && flags & NONBLOCK != 0 {
+            return SyscallResult::err(errno::ENOTSUP);
+        }
+        let mode = flags & spec::O_ACCMODE;
+        if mode == spec::O_ACCMODE || flags & !(spec::O_ACCMODE | NONBLOCK | NOCTTY | CLOEXEC) != 0 {
+            return SyscallResult::err(errno::EINVAL);
+        }
+        return fd_result(vfs::open_with_flags(obj, mode | (flags & NONBLOCK),
+                                               u32::from(flags & CLOEXEC != 0)).map(|n| n as u64));
+    }
     if wrote && obj.kind == Kind::Dir {
         return SyscallResult::err(errno::EISDIR);
     }
@@ -227,6 +246,34 @@ fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
         Ok(fd) => SyscallResult::ok(fd as u64),
         Err(e) => SyscallResult::err(e),
     }
+}
+
+/// Query the same directory tree, read-only policy and permission bits as
+/// open/stat. The current ordinary identity has uid/gid 0 and does not vary.
+fn h_access(args: &[u64; 8]) -> SyscallResult {
+    let mode = args[1] as u32;
+    if mode & !7 != 0 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    let mut buf = [0u8; PATH_BUF];
+    let n = match path_from_user(args[0], &mut buf) {
+        Ok(n) => n,
+        Err(error) => return SyscallResult::err(error),
+    };
+    let obj = match vfs::resolve(&buf[..n], true) {
+        Ok(obj) => obj,
+        Err(error) => return SyscallResult::err(error),
+    };
+    if mode & 2 != 0 && obj.kind != Kind::Char {
+        return refuses_change();
+    }
+    if mode & 1 != 0 && permissions(obj.kind) & 0o111 == 0 {
+        return SyscallResult::err(errno::EACCES);
+    }
+    if mode != 0 && tree::is_tty(obj.loc) && !crate::drivers::uart::console_present() {
+        return SyscallResult::err(errno::ENXIO);
+    }
+    SyscallResult::ok(0)
 }
 
 fn h_open(args: &[u64; 8]) -> SyscallResult {
@@ -324,18 +371,63 @@ fn h_close(args: &[u64; 8]) -> SyscallResult {
 fn h_fcntl(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     let cmd = args[1] as i32;
-    if matches!(fd, 0 | 1 | 2) {
-        return match cmd {
-            c if c == crate::abi::contract::console::F_GETFD => {
-                SyscallResult::ok(crate::abi::contract::console::OPEN_FLAGS)
+    // Public Darwin F_GETPATH: the caller supplies PATH_MAX writable bytes.
+    // This uses the descriptor's resolved object, not the input alias or PWD.
+    if cmd == 50 {
+        if vfs::is_pipe(fd) { return SyscallResult::err(errno::ENOTSUP); }
+        let mut path = [0u8; PATH_BUF];
+        if vfs::is_tty(fd) {
+            path[..8].copy_from_slice(b"/dev/tty");
+        } else {
+            if matches!(fd, 0 | 1 | 2) {
+                return SyscallResult::err(errno::ENOTSUP);
             }
-            _ => SyscallResult::ok(0),
-        };
+            let Some(obj) = (if fd >= vfs::FIRST_FD { vfs::object(fd) } else { None }) else {
+                return SyscallResult::err(errno::EBADF);
+            };
+            if tree::is_tty(obj.loc) {
+                return SyscallResult::err(errno::ENOTSUP);
+            }
+            if matches!(obj.loc, Loc::Dir { depth: 0, .. }) {
+                path[0] = b'/';
+            } else if !tree::path_of(obj.loc, &mut path).is_some_and(|len| len > 0) {
+                return SyscallResult::err(errno::ENOENT);
+            }
+        }
+        if !uaccess::range_has(args[2], PATH_BUF as u64, uaccess::Access::ReadWrite)
+            || unsafe { vm::write_user(args[2], &path) } != Some(PATH_BUF)
+        {
+            return SyscallResult::err(errno::EFAULT);
+        }
+        return SyscallResult::ok(0);
     }
-    if !vfs::is_open(fd) {
-        return SyscallResult::err(errno::EBADF);
-    }
-    SyscallResult::ok(0)
+    fd_result(match cmd {
+        0 => vfs::duplicate(fd, args[2] as i32).map(|n| n as u64),
+        1 => vfs::descriptor_flags(fd).map(u64::from),
+        2 => vfs::set_descriptor_flags(fd, args[2] as u32).map(|()| 0),
+        3 => vfs::status_flags(fd).map(u64::from),
+        _ => match vfs::descriptor_flags(fd) {
+            Ok(_) => Err(errno::ENOTSUP),
+            Err(e) => Err(e),
+        },
+    })
+}
+
+fn fd_result(result: Result<u64, i32>) -> SyscallResult {
+    match result { Ok(v) => SyscallResult::ok(v), Err(e) => SyscallResult::err(e) }
+}
+
+fn h_pipe(_args: &[u64; 8]) -> SyscallResult {
+    // Internal transport only. The actual ARM64 trap splits the two words.
+    fd_result(vfs::create_pipe().map(|(read, write)| read as u64 | ((write as u64) << 32)))
+}
+
+fn h_dup(args: &[u64; 8]) -> SyscallResult {
+    fd_result(vfs::duplicate(args[0] as i32, 0).map(|n| n as u64))
+}
+
+fn h_dup2(args: &[u64; 8]) -> SyscallResult {
+    fd_result(vfs::duplicate_to(args[0] as i32, args[1] as i32).map(|n| n as u64))
 }
 
 // ---------------------------------------------------------------------------
@@ -347,6 +439,18 @@ fn h_fcntl(args: &[u64; 8]) -> SyscallResult {
 /// A directory is refused with `EISDIR` and the enumeration position is left
 /// alone; a regular file is read at the descriptor's position, which advances.
 pub fn read_file(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
+    if let Some(result) = vfs::read_pipe(fd, buf, nbyte) { return fd_result(result); }
+    if vfs::object(fd).is_some_and(|o| o.kind == Kind::Char) {
+        if vfs::object(fd).is_some_and(|o| tree::is_tty(o.loc)) {
+            // BSD's real console dispatch must consume tty reads and writes.
+            return SyscallResult::err(errno::ENOTSUP);
+        }
+        if vfs::status_flags(fd).unwrap() & spec::O_ACCMODE == spec::O_WRONLY {
+            return SyscallResult::err(errno::EBADF);
+        }
+        // EOF transfers no bytes and does not touch or validate the destination.
+        return SyscallResult::ok(0);
+    }
     if nbyte == 0 {
         return SyscallResult::ok(0);
     }
@@ -382,8 +486,16 @@ fn h_pread(args: &[u64; 8]) -> SyscallResult {
     let buf = args[1];
     let nbyte = args[2];
     let off = args[3];
+    if vfs::is_pipe(fd) { return SyscallResult::err(errno::ESPIPE); }
     if !vfs::is_open(fd) {
         return SyscallResult::err(errno::EBADF);
+    }
+    if vfs::object(fd).is_some_and(|o| o.kind == Kind::Char) {
+        return SyscallResult::err(if vfs::status_flags(fd).unwrap() & spec::O_ACCMODE == spec::O_WRONLY {
+            errno::EBADF
+        } else {
+            errno::ESPIPE
+        });
     }
     if nbyte == 0 {
         return SyscallResult::ok(0);
@@ -428,8 +540,22 @@ fn h_pread(args: &[u64; 8]) -> SyscallResult {
 /// The descriptor step is therefore reached in practice: every number above the
 /// third that this table does not hold arrives here and answers 9.
 pub fn write_file(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
+    if let Some(result) = vfs::write_pipe(fd, buf, nbyte) { return fd_result(result); }
     if nbyte > crate::abi::contract::write_entry::MAX_LENGTH {
         return SyscallResult::err(errno::EINVAL);
+    }
+    if vfs::object(fd).is_some_and(|o| o.kind == Kind::Char) {
+        if vfs::object(fd).is_some_and(|o| tree::is_tty(o.loc)) {
+            // BSD's real console dispatch must consume tty reads and writes.
+            return SyscallResult::err(errno::ENOTSUP);
+        }
+        if vfs::status_flags(fd).unwrap() & spec::O_ACCMODE == spec::O_RDONLY {
+            return SyscallResult::err(errno::EBADF);
+        }
+        if !uaccess::range_has(buf, nbyte, uaccess::Access::Read) {
+            return SyscallResult::err(errno::EFAULT);
+        }
+        return SyscallResult::ok(nbyte);
     }
     if nbyte != 0 && (buf == 0 || !uaccess::validate_user_buffer(buf, nbyte)) {
         return SyscallResult::err(errno::EFAULT);
@@ -441,6 +567,10 @@ pub fn write_file(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
 }
 
 fn h_lseek(args: &[u64; 8]) -> SyscallResult {
+    if vfs::is_pipe(args[0] as i32) { return SyscallResult::err(errno::ESPIPE); }
+    if vfs::object(args[0] as i32).is_some_and(|o| o.kind == Kind::Char) {
+        return SyscallResult::err(errno::ESPIPE);
+    }
     match vfs::seek(args[0] as i32, args[1] as i64, args[2] as i32) {
         Ok(pos) => SyscallResult::ok(pos),
         Err(e) => SyscallResult::err(e),
@@ -575,6 +705,7 @@ fn h_lstat(args: &[u64; 8]) -> SyscallResult {
 }
 
 fn h_fstat(args: &[u64; 8]) -> SyscallResult {
+    if vfs::is_pipe(args[0] as i32) { return SyscallResult::err(errno::ENOTSUP); }
     match vfs::object(args[0] as i32) {
         Some(obj) => publish(args[1], obj),
         None => SyscallResult::err(errno::EBADF),
@@ -1014,6 +1145,9 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 463, handler: h_openat },
     Binding { number: 6, handler: h_close },
     Binding { number: 399, handler: h_close },
+    Binding { number: 42, handler: h_pipe },
+    Binding { number: 41, handler: h_dup },
+    Binding { number: 90, handler: h_dup2 },
     Binding { number: 92, handler: h_fcntl },
     Binding { number: 406, handler: h_fcntl },
     Binding { number: 153, handler: h_pread },
@@ -1023,6 +1157,7 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 188, handler: h_stat },
     Binding { number: 338, handler: h_stat },
     Binding { number: 190, handler: h_lstat },
+    Binding { number: 33, handler: h_access },
     Binding { number: 189, handler: h_fstat },
     Binding { number: 339, handler: h_fstat },
     Binding { number: 469, handler: h_fstatat },

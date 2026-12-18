@@ -318,6 +318,7 @@ fn replace_image(args: &[u64; 8]) -> Result<(), i32> {
     let initial = unsafe {
         process_image::replace_child(&executable, &av.strings()[..av.count], &ev.strings()[..ev.count])
     }?;
+    crate::vfs::close_on_exec();
     state().exec_return = Some(initial);
     Ok(())
 }
@@ -560,5 +561,5 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
 /// Until IDs, descriptor inheritance and Mach namespaces are fully modeled,
 /// no child operation may reach a global task object of another process.
 pub(super) fn allows_bsd(number: u32) -> bool {
-    matches!(number, 1 | 3..=7 | 20 | 24 | 25 | 37 | 39 | 43 | 47 | 54 | 58 | 59 | 73 | 74 | 188..=190 | 196 | 197 | 199 | 400)
+    matches!(number, 1 | 3..=7 | 12 | 13 | 20 | 24 | 25 | 37 | 39 | 41 | 42 | 43 | 47 | 54 | 58 | 59 | 73 | 74 | 90 | 92 | 188..=190 | super::limits::GETRLIMIT | 196 | 197 | 199 | 202 | 400)
 }

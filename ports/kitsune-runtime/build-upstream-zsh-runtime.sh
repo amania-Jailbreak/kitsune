@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Stages separately built upstream userland for this private QEMU profile.
+set -eu
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    echo "usage: $0 NEW_DIRECTORY EXTERNAL_ZSH_PACKAGE [EXTERNAL_TERMINFO_TREE]" >&2
+    exit 2
+fi
+src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+external=$(CDPATH= cd -- "$2" && pwd)
+test -f "$external/bin/zsh"
+test -f "$external/build-info.json"
+test -f "$external/LICENCE"
+python3 - "$external" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+root=Path(sys.argv[1])
+meta=json.loads((root/'build-info.json').read_bytes())
+blob=(root/'bin/zsh').read_bytes()
+expected='36fa734374b44783582cec09bcd67822e2f992c779ec1624ab5596df078d2f81'
+if not (meta['version']=='5.9.2' and meta['source_sha256']==expected
+        and hashlib.sha256(blob).hexdigest()==meta['binary_sha256']
+        and blob[:8]==bytes.fromhex('cffaedfe0c000001')):
+    raise SystemExit("expected a pinned upstream zsh 5.9.2 AArch64 Mach-O package")
+PY
+KITSUNE_RUNTIME_LAZY=1 sh "$src/build-startup.sh" "$1"
+out=$(CDPATH= cd -- "$1" && pwd)
+: "${CLANG:=clang}"
+: "${LD64:=ld64.lld}"
+cc() {
+    "$CLANG" --target=arm64-apple-macos11 -mcpu=generic -march=armv8-a \
+         -I"$out/obj" -O2 -ffreestanding -fno-builtin -fno-stack-protector \
+         -fno-unwind-tables -Wall -Wextra -Werror "$@"
+}
+ld() {
+    "$LD64" -arch arm64 -platform_version macos 11.0 11.0 \
+        -no_uuid -no_adhoc_codesign -no_fixup_chains "$@"
+}
+cc -DKITSUNE_ARENA_HEAP -c "$src/src/libc_core.c" -o "$out/obj/libc_core.o"
+cc -c "$src/src/zsh_heap.c" -o "$out/obj/zsh-heap.o"
+cc -c "$src/src/zsh_process.S" -o "$out/obj/zsh-process.o"
+cc -c "$src/src/zsh_stdlib.c" -o "$out/obj/zsh-stdlib.o"
+cc -c "$src/src/zsh_getcwd.c" -o "$out/obj/zsh-getcwd.o"
+cc -c "$src/src/zsh_exit.c" -o "$out/obj/zsh-exit.o"
+cc -c "$src/src/zsh_passwd.c" -o "$out/obj/zsh-passwd.o"
+cc -c "$src/src/zsh_ttyname.c" -o "$out/obj/zsh-ttyname.o"
+cc -c "$src/src/zsh_signals.c" -o "$out/obj/zsh-signals.o"
+"$CLANG" --target=arm64-apple-macos11 -c "$src/src/zsh_sigtramp.s" -o "$out/obj/zsh-sigtramp.o"
+cc -c "$src/src/zsh_system.c" -o "$out/obj/zsh-system.o"
+cc -c "$src/src/zsh_limits.c" -o "$out/obj/zsh-limits.o"
+cc -c "$src/src/zsh_random.c" -o "$out/obj/zsh-random.o"
+cc -c "$src/src/zsh_format.c" -o "$out/obj/zsh-format.o"
+cc -c "$src/src/zsh_checked.c" -o "$out/obj/zsh-checked.o"
+cc -c "$src/src/zsh_locale.c" -o "$out/obj/zsh-locale.o"
+ld -dylib -install_name /usr/lib/libSystem.B.dylib -o "$out/rootfs/usr/lib/libSystem.B.dylib" \
+    "$out/obj/io.o" "$out/obj/libc_core.o" "$out/obj/startup.o" \
+    "$out/obj/startup_stdio.o" "$out/obj/startup_terminal.o" \
+    "$out/obj/zsh-process.o" "$out/obj/zsh-stdlib.o" "$out/obj/zsh-locale.o" \
+    "$out/obj/zsh-getcwd.o" "$out/obj/zsh-checked.o" "$out/obj/zsh-exit.o" "$out/obj/zsh-system.o" \
+    "$out/obj/zsh-passwd.o" "$out/obj/zsh-signals.o" "$out/obj/zsh-sigtramp.o" "$out/obj/zsh-ttyname.o" "$out/obj/zsh-random.o" "$out/obj/zsh-heap.o" "$out/obj/zsh-limits.o" "$out/obj/zsh-format.o"
+rm "$out/rootfs/usr/bin/libc-startup-probe"
+mkdir -p "$out/rootfs/bin" "$out/rootfs/private/tmp" "$out/rootfs/private/etc" "$out/rootfs/private/var"
+cp -- "$external/bin/zsh" "$out/rootfs/bin/zsh"
+ln -s private/tmp "$out/rootfs/tmp"
+ln -s private/etc "$out/rootfs/etc"
+ln -s private/var "$out/rootfs/var"
+# Actual sole account for the self-contained test system, not host account data.
+printf '%s\n' 'root:*:0:0:Kitsune System Account:/:/bin/zsh' > "$out/rootfs/private/etc/passwd"
+# Copy only the required single independently staged terminfo entry, not a host tree.
+if [ "$#" -eq 3 ]; then
+    mkdir -p "$out/rootfs/usr/share/terminfo/d"
+    test -f "$3/d/dumb"
+    cp -- "$3/d/dumb" "$out/rootfs/usr/share/terminfo/d/dumb"
+fi

@@ -54,3 +54,29 @@ int isatty(int fd) {
     Word termios[9]; // 72-byte Darwin LP64 termios record
     return tcgetattr(fd,termios)==0;
 }
+
+
+// Query/set the foreground group of the genuine controlling terminal.
+int tcgetpgrp(int fd) {
+    int group=0;
+    return request(fd,0x40047477UL,&group) < 0 ? -1 : group;
+}
+
+int tcsetpgrp(int fd,int group) {
+    return request(fd,0x80047476UL,&group);
+}
+
+// These fields are the unsigned 64-bit speeds in the public Darwin record.
+Word cfgetospeed(const void *termios) {
+    const unsigned char *p=(const unsigned char *)termios+64;
+    Word result=0;
+    for (unsigned i=0;i<8;i++) result|=(Word)p[i]<<(8*i);
+    return result;
+}
+
+Word cfgetispeed(const void *termios) {
+    const unsigned char *p=(const unsigned char *)termios+56;
+    Word result=0;
+    for (unsigned i=0;i<8;i++) result|=(Word)p[i]<<(8*i);
+    return result;
+}

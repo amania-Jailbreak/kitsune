@@ -1,0 +1,89 @@
+{
+  "title": "Darwin ARM64 signal ABI for the original zsh runtime",
+  "license": "MIT OR Apache-2.0",
+  "scope": "Ordinary LP64 signal dispositions and masks, delivery to userspace, and restoration. The pinned zsh needs real registration and queries on startup. Installed actions alone are not proof of delivery.",
+  "provenance": [
+    {"class": "Defined", "input": "Zig 0.15.2 public Darwin declarations, local compiler target aarch64-macos.11.0", "verified": "Declaration-only compilation checked action size and offsets, siginfo size, ucontext size/offsets and machine-context size."},
+    {"class": "Open-source derived", "input": "Apple official XNU release xnu-11215.81.4", "release": "https://github.com/apple-oss-distributions/xnu/releases/tag/xnu-11215.81.4", "handoff": "Wall A read only to infer interface facts. No implementation, internal identifier, token derivation, headers or source text is included."},
+    {"class": "Measured", "input": "Kitsune bsd_syscalls_extended.jsonl pins selectors; pinned upstream zsh import metadata and startup callsite inventory show the interface is required.", "limits": "No macOS runtime test and no cross-version claim."}
+  ],
+  "types": {
+    "sigset_t": {"width_bytes": 4, "unsigned": true, "signal_bit": "1 shifted left by (signal number minus 1), for valid numbers 1 through 31"},
+    "public_sigaction": {
+      "size_bytes": 16,
+      "alignment_bytes": 8,
+      "fields": {"handler_or_siginfo_handler": [0, 8], "sa_mask": [8, 4], "sa_flags": [12, 4]}
+    },
+    "bsd_46_input": {
+      "size_bytes": 24,
+      "alignment_bytes": 8,
+      "fields": {"handler_or_siginfo_handler": [0, 8], "trampoline_address": [8, 8], "mask": [16, 4], "flags": [20, 4]}
+    },
+    "siginfo_t": {
+      "size_bytes": 104,
+      "alignment_bytes": 8,
+      "fields": {"si_signo": [0, 4], "si_errno": [4, 4], "si_code": [8, 4], "si_pid": [12, 4], "si_uid": [16, 4], "si_status": [20, 4], "si_addr": [24, 8], "si_value": [32, 8], "si_band": [40, 8]}
+    },
+    "signal_ucontext": {
+      "size_bytes": 56,
+      "alignment_bytes": 8,
+      "fields": {"uc_onstack": [0, 4], "uc_sigmask": [4, 4], "uc_stack": [8, 24], "uc_link": [32, 8], "uc_mcsize": [40, 8], "uc_mcontext": [48, 8]},
+      "stack_layout": {"relative_offsets": {"ss_sp": [0, 8], "ss_size": [8, 8], "ss_flags": [16, 4]}}
+    },
+    "signal_mcontext": {
+      "size_bytes": 816,
+      "alignment_bytes": 16,
+      "sections": {"exception_state": [0, 16], "general_state": [16, 272], "vector_state": [288, 528]},
+      "general_relative_offsets": {"x0_to_x28": [0, 232], "fp": [232, 8], "lr": [240, 8], "sp": [248, 8], "pc": [256, 8], "cpsr": [264, 4], "format_or_padding_word": [268, 4]},
+      "vector_relative_offsets": {"v0_to_v31": [0, 512], "fpsr": [512, 4], "fpcr": [516, 4]}
+    }
+  },
+  "constants": {
+    "handlers": {"SIG_DFL": 0, "SIG_IGN": 1, "SIG_ERR": "0xffffffffffffffff"},
+    "actions": {"SA_ONSTACK": 1, "SA_RESTART": 2, "SA_RESETHAND": 4, "SA_NOCLDSTOP": 8, "SA_NODEFER": 16, "SA_NOCLDWAIT": 32, "SA_SIGINFO": 64},
+    "mask_operations": {"SIG_BLOCK": 1, "SIG_UNBLOCK": 2, "SIG_SETMASK": 3},
+    "signals": {"SIGHUP": 1, "SIGINT": 2, "SIGQUIT": 3, "SIGKILL": 9, "SIGPIPE": 13, "SIGALRM": 14, "SIGTERM": 15, "SIGSTOP": 17, "SIGTSTP": 18, "SIGCONT": 19, "SIGCHLD": 20, "SIGTTIN": 21, "SIGTTOU": 22, "SIGWINCH": 28, "SIGUSR1": 30, "SIGUSR2": 31}
+  },
+  "syscalls": {
+    "sigaction": {
+      "bsd": 46,
+      "arguments": {"x0": "signed signal number", "x1": "pointer to 24-byte registration input or zero", "x2": "pointer to 16-byte previous public action output or zero"},
+      "normal_success": "Zero. Null input queries only. With both inputs present, store the previous disposition before replacing it. Registration is not a request for immediate delivery.",
+      "errors": "Invalid signal number or SIGKILL/SIGSTOP gives EINVAL. For valid signals, an inaccessible input or required output fails EFAULT. Querying does not change disposition."
+    },
+    "sigprocmask": {
+      "bsd": 48,
+      "arguments": {"x0": "operation", "x1": "pointer to a four-byte input set or zero", "x2": "pointer to four-byte old set output or zero"},
+      "normal_success": "Zero; Block adds bits, Unblock removes bits, Set replaces. SIGKILL and SIGSTOP cannot be blocked. A null input is query-only and does not use the operation to change state.",
+      "errors": "Bad non-null input yields EFAULT; invalid operation on a modifying request yields EINVAL. No claim about inaccessible old-output behavior.",
+      "boundary": "Raw ABI uses pointers, not an immediate mask."
+    },
+    "sigpending": {"bsd": 52, "arguments": {"x0": "pointer to a four-byte output set"}, "scope": "Observed source stores the pending bits into that cell and returns zero with a valid pointer. Other error priorities unverified."},
+    "sigsuspend": {"bsd": 111, "arguments": {"x0": "four-byte signal set by value"}, "scope": "The public wrapper takes a pointer. Raw valid request temporarily applies the set, waits, and produces EINTR after a caught signal with prior mask restored."},
+    "sigreturn": {
+      "bsd": 184,
+      "arguments": {"x0": "signal ucontext pointer", "x1": "integer style", "x2": "opaque delivery token"},
+      "ordinary_success": "Read valid context through its user pointers, restore the prior user general/vector state and mask, remain at EL0 and resume saved program counter. No ordinary syscall return to the trampoline or normal output-register decoration.",
+      "validation": "The reference requires the ordinary 816-byte context shape. Do not accept frames from another process/thread or report success for wrong/stale tokens, inaccessible storage or privileged return state. Token representation, task-dependent PAC and exact mismatch precedence are outside the compatibility claim.",
+      "special_style_values": {"set_alternate_stack_flag": 1073741824, "clear_alternate_stack_flag": 2147483648},
+      "special_style_scope": "Separate operations in the reference, not required for the initial ordinary handler path."
+    }
+  },
+  "delivery": {
+    "entry": "Program counter becomes the registered trampoline; user stack remains 16-byte aligned and the interrupted stack's 128-byte red zone is kept untouched.",
+    "register_arguments": {"x0": "selected handler pointer", "x1": "1 for traditional handler or 30 for SA_SIGINFO", "x2": "signal number", "x3": "signal info pointer", "x4": "ucontext pointer", "x5": "opaque signal-return token"},
+    "handler_api": {"traditional": "handler receives just the signal number", "SA_SIGINFO": "handler receives signal number, signal info pointer, signal ucontext pointer"},
+    "continuation": "A successful catch adds the disposition's mask and normally the delivered signal to the active mask during execution; SA_NODEFER suppresses automatic self-blocking. After normal return the pre-handler mask is restored. A blocked non-ignored standard signal remains pending and becomes eligible when unblocked; changing a disposition to ignore discards that pending signal."
+  },
+  "acceptance": [
+    "Separately compile a guest against the public ABI. Register and query a controlled SIGUSR1 handler/mask/flags, use boundary sentinels to distinguish 16-byte old output from 24-byte input, replace it and observe the previous value; invalid signals cannot modify state.",
+    "Block SIGUSR1, send to self, verify pending with valid output and no handler entry; unblock, observe exactly one entry, meaningful signal number and mask, then original continuation and restored mask.",
+    "Observe six trampoline argument roles plus both public handler calling conventions on a known process and verify saved PC/SP/callee state, NZCV and representative SIMD value across delivery and return.",
+    "Process-level integration: children that exit cause actual SIGCHLD handling with a meaningful wait result, not just accepted registration; test real default SIGTERM and explicit ignore independently.",
+    "Run plain upstream zsh with -f -c and real interactive terminal separately. Observe signal initialization and one user-directed interrupt rather than claiming the call exists from an eager symbol or source callsite."
+  ],
+  "unobserved": [
+    "Exact behavior on macOS 27.3 build 26C5047e, task-specific arm64e signing and token representation, signal error arbitration outside checked scope.",
+    "Nested alternate stacks, edited ucontext, job-control stop/continue, asynchronous wait interruption/restart, full threading semantics and libc trampoline binary compatibility require independent verification. Do not advertise unsupported flag behavior."
+  ]
+}

@@ -8,6 +8,9 @@ const GET: u64 = 0x4048_7413;
 const SET: u64 = 0x8048_7414;
 const SET_WAIT: u64 = 0x8048_7415;
 const SET_FLUSH: u64 = 0x8048_7416;
+// Darwin public ttycom.h: _IOR/_IOW('t', 119/118, int).
+const GET_PGRP: u64 = 0x4004_7477;
+const SET_PGRP: u64 = 0x8004_7476;
 const GET_WINSIZE: u64 = 0x4008_7468;
 
 const SIZE: usize = 72;
@@ -23,13 +26,16 @@ const ECHOE: u64 = 2;
 const ECHOK: u64 = 4;
 const ECHO: u64 = 8;
 const ECHONL: u64 = 16;
+const ISIG: u64 = 0x80;
 const ICANON: u64 = 0x100;
+const NOFLSH: u64 = 0x8000_0000;
 
 const VEOF: usize = 0;
 const VEOL: usize = 1;
 const VEOL2: usize = 2;
 const VERASE: usize = 3;
 const VKILL: usize = 5;
+const VINTR: usize = 8;
 const VMIN: usize = 16;
 const VTIME: usize = 17;
 const DISABLED: u8 = 0xff;
@@ -39,13 +45,14 @@ const fn initial_termios() -> [u8; SIZE] {
     t[1] = 1; // ICRNL
     t[8] = (OPOST | ONLCR) as u8;
     t[17] = 0x0b; // CS8 and CREAD (fixed PL011 framing)
-    t[24] = (ECHO | ECHOE | ECHOK) as u8;
+    t[24] = (ECHO | ECHOE | ECHOK | ISIG) as u8;
     t[25] = 1; // ICANON
     t[CC + VEOF] = 4;
     t[CC + VEOL] = DISABLED;
     t[CC + VEOL2] = DISABLED;
     t[CC + VERASE] = 127;
     t[CC + VKILL] = 21;
+    t[CC + VINTR] = 3;
     t[CC + VMIN] = 1;
     t[CC + VTIME] = 0;
     // 115200 in both LP64 speed members.
@@ -57,6 +64,8 @@ const fn initial_termios() -> [u8; SIZE] {
 }
 
 struct Terminal {
+    control_sid: i32,
+    foreground_pgid: i32,
     settings: [u8; SIZE],
     pending: [u8; MAX_INPUT],
     used: usize,
@@ -65,6 +74,8 @@ struct Terminal {
 }
 
 static mut TERMINAL: Terminal = Terminal {
+    control_sid: 0,
+    foreground_pgid: 0,
     settings: initial_termios(),
     pending: [0; MAX_INPUT],
     used: 0,
@@ -76,6 +87,55 @@ fn terminal() -> &'static mut Terminal {
     // This is one physical TTY. All its callers run on the boot CPU with IRQs
     // masked; the UART has no interrupt handler that could reenter this code.
     unsafe { &mut *core::ptr::addr_of_mut!(TERMINAL) }
+}
+
+// An ordinary stand-alone payload is the leader and sole member of its
+// own session and process group. launchd and its descendants are not enrolled.
+#[derive(Clone, Copy)]
+struct OrdinarySession {
+    sid: i32,
+    pgid: i32,
+}
+static mut ORDINARY_SESSION: Option<OrdinarySession> = None;
+
+fn session() -> Option<OrdinarySession> {
+    // Serialized by the same single boot CPU as the terminal.
+    unsafe { ORDINARY_SESSION }.filter(|s| super::signals::active()
+        && s.sid == super::proc::current_pid())
+}
+
+pub(super) fn begin_ordinary(pid: i32) {
+    unsafe { ORDINARY_SESSION = Some(OrdinarySession { sid: pid, pgid: pid }); }
+    let tty = terminal();
+    tty.control_sid = pid;
+    tty.foreground_pgid = pid;
+}
+
+pub(super) fn end_ordinary() {
+    unsafe { ORDINARY_SESSION = None; }
+    let tty = terminal();
+    tty.control_sid = 0;
+    tty.foreground_pgid = 0;
+}
+
+pub(super) fn getpgrp(_: &[u64; 8]) -> SyscallResult {
+    match session() {
+        Some(s) => SyscallResult::ok(s.pgid as u64),
+        None => SyscallResult::err(errno::EOPNOTSUPP),
+    }
+}
+
+pub(super) fn setpgid(args: &[u64; 8]) -> SyscallResult {
+    let (pid, pgid) = (args[0] as i32, args[1] as i32);
+    let Some(s) = session() else { return SyscallResult::err(errno::EOPNOTSUPP); };
+    SyscallResult::err(if pgid < 0 {
+        errno::EINVAL
+    } else if pid != 0 && pid != s.sid {
+        errno::ESRCH
+    } else {
+        // setpgid cannot change a session leader, including to its own PGID.
+        errno::EPERM
+    })
 }
 
 fn flag(t: &[u8; SIZE], off: usize) -> u64 {
@@ -98,7 +158,20 @@ impl Terminal {
         flag(&self.settings, 24) & ICANON != 0
     }
 
-    fn read_line(&mut self, output: &mut [u8]) -> usize {
+    // No software output queue: output already handed to PL011 is not recalled.
+    fn interrupt_char(&mut self, b: u8) -> Option<(bool, bool)> {
+        let lf = flag(&self.settings, 24);
+        if lf & ISIG == 0 || !self.control(VINTR, b)
+            || !session().is_some_and(|s| s.sid == self.control_sid && s.pgid == self.foreground_pgid)
+        {
+            return None;
+        }
+        let flush = lf & NOFLSH == 0;
+        if flush { self.clear_input(); }
+        Some((flush, super::signals::terminal_interrupt()))
+    }
+
+    fn read_line(&mut self, output: &mut [u8]) -> Result<usize, i32> {
         let lf = flag(&self.settings, 24);
         let of = flag(&self.settings, 8);
         while !self.ready {
@@ -107,6 +180,10 @@ impl Terminal {
                 continue;
             };
             let Some(b) = self.map_input(raw) else { continue };
+            if let Some((_, interrupt)) = self.interrupt_char(b) {
+                if interrupt { return Err(errno::EINTR); }
+                continue;
+            }
             if self.control(VEOF, b) {
                 self.ready = true;
             } else if self.control(VERASE, b) {
@@ -138,7 +215,7 @@ impl Terminal {
                 self.ready = end;
             }
         }
-        self.take_pending(output)
+        Ok(self.take_pending(output))
     }
 
     fn take_pending(&mut self, output: &mut [u8]) -> usize {
@@ -161,7 +238,7 @@ impl Terminal {
         })
     }
 
-    fn read_raw(&mut self, output: &mut [u8]) -> usize {
+    fn read_raw(&mut self, output: &mut [u8]) -> Result<usize, i32> {
         let mut n = self.take_pending(output);
         let min = usize::from(self.settings[CC + VMIN]).min(output.len());
         let tenths = u64::from(self.settings[CC + VTIME]);
@@ -170,6 +247,13 @@ impl Terminal {
         while n < output.len() {
             if let Some(byte) = uart::getc() {
                 let Some(byte) = self.map_input(byte) else { continue };
+                if let Some((flush, interrupt)) = self.interrupt_char(byte) {
+                    if flush { n = 0; since = cpu::cntpct_el0(); }
+                    if interrupt {
+                        return if n != 0 { Ok(n) } else { Err(errno::EINTR) };
+                    }
+                    continue;
+                }
                 output[n] = byte;
                 n += 1;
                 if flag(&self.settings, 24) & ECHO != 0 {
@@ -192,7 +276,7 @@ impl Terminal {
                 core::hint::spin_loop();
             }
         }
-        n
+        Ok(n)
     }
 }
 
@@ -228,7 +312,10 @@ pub(super) fn read(fd: i32, addr: u64, len: u64) -> SyscallResult {
     let mut bytes = [0; MAX_INPUT];
     let out = &mut bytes[..count as usize];
     let t = terminal();
-    let n = if t.canonical() { t.read_line(out) } else { t.read_raw(out) };
+    let n = match if t.canonical() { t.read_line(out) } else { t.read_raw(out) } {
+        Ok(n) => n,
+        Err(e) => return SyscallResult::err(e),
+    };
     if n != 0 && unsafe { vm::write_user(addr, &out[..n]) } != Some(n) {
         return SyscallResult::err(errno::EFAULT);
     }
@@ -248,19 +335,40 @@ fn copyout(addr: u64, bytes: &[u8]) -> SyscallResult {
 pub(super) fn ioctl(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     let [_, request, addr, ..] = *args;
-    if !(0..=2).contains(&fd) {
-        // Avoid the file table's arithmetic on extreme negative descriptors.
-        return SyscallResult::err(if fd >= crate::vfs::FIRST_FD && crate::vfs::is_open(fd) {
+    if !crate::vfs::is_tty(fd) {
+        return SyscallResult::err(if (0..=2).contains(&fd) || crate::vfs::is_open(fd) {
             errno::ENOTTY
         } else {
             errno::EBADF
         });
     }
-    if !uart::console_present() {
-        return SyscallResult::err(errno::ENOTTY);
-    }
 
     match request {
+        GET_PGRP | SET_PGRP => {
+            let Some(s) = session() else { return SyscallResult::err(errno::ENOTTY); };
+            let t = terminal();
+            if s.sid != t.control_sid {
+                return SyscallResult::err(errno::ENOTTY);
+            }
+            if request == GET_PGRP {
+                return copyout(addr, &t.foreground_pgid.to_le_bytes());
+            }
+            let mut bytes = [0; 4];
+            if !uaccess::range_has(addr, 4, Access::Read)
+                || unsafe { vm::read_user(addr, &mut bytes) } != Some(4)
+            {
+                return SyscallResult::err(errno::EFAULT);
+            }
+            let group = i32::from_le_bytes(bytes);
+            if group <= 0 {
+                return SyscallResult::err(errno::EINVAL);
+            }
+            if group != s.pgid {
+                return SyscallResult::err(errno::EPERM);
+            }
+            t.foreground_pgid = group;
+            SyscallResult::ok(0)
+        }
         GET => {
             let bytes = terminal().settings;
             copyout(addr, &bytes)
