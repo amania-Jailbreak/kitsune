@@ -168,6 +168,18 @@ pub fn deliveries() -> u32 {
     DELIVERIES.load(Relaxed)
 }
 
+/// Borrow the comparator while the ordinary single task executes at EL0.
+/// Its owner must disarm before processing any lower-EL synchronous exception.
+pub(crate) fn arm_el0_timer(deadline: u64) -> bool {
+    if !available() || !irq_masked() { return false; }
+    arm(deadline);
+    true
+}
+
+pub(crate) fn disarm_el0_timer() {
+    disable_ppi();
+}
+
 /// Wait for a local one-shot, without repeatedly sampling the clock in the
 /// wait loop. The IRQ sends an event after EOI, closing the check/WFE race.
 /// Called only from masked, single-core scheduler or syscall context.

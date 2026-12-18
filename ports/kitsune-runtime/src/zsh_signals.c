@@ -48,3 +48,15 @@ Traditional signal(int signo,Traditional next) {
     if (sigaction(signo,&action,&previous)<0) return (Traditional)(Word)-1;
     return (Traditional)previous.handler;
 }
+
+typedef struct { long seconds; int microseconds; unsigned padding; } TimerTime;
+typedef struct { TimerTime interval, remaining; } TimerPair;
+_Static_assert(sizeof(TimerPair)==32 && __builtin_offsetof(TimerPair,remaining)==16,
+               "Darwin LP64 itimerval ABI");
+
+unsigned alarm(unsigned seconds) {
+    TimerPair next={{0,0,0},{(long)seconds,0,0}}, previous={0};
+    if (request(83,0,(Word)&next,(Word)&previous)<0) return (unsigned)-1;
+    Word remain=(Word)previous.remaining.seconds+(previous.remaining.microseconds!=0);
+    return remain>(unsigned)-1 ? (unsigned)-1 : (unsigned)remain;
+}

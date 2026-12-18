@@ -168,9 +168,11 @@ fn runtime() -> &'static mut Runtime {
 }
 pub(crate) fn begin_ordinary() {
     *runtime() = Runtime::new(true);
+    super::itimer::reset();
     super::tty::begin_ordinary(proc::current_pid());
 }
 pub(crate) fn end_ordinary() {
+    super::itimer::reset();
     super::tty::end_ordinary();
     *runtime() = Runtime::new(false);
 }
@@ -216,11 +218,16 @@ pub(super) fn raise(pid:i32,s:i32)->SyscallResult {
 }
 /// Queue a terminal interrupt for the verified ordinary foreground task.
 pub(super) fn terminal_interrupt() -> bool {
-    const SIGINT: u32 = 2;
+    queue_interrupting(2)
+}
+pub(super) fn alarm_expired() -> bool {
+    queue_interrupting(14)
+}
+fn queue_interrupting(signal: u32) -> bool {
     if !active() { return false; }
     let rt = runtime();
-    rt.state.queue(SIGINT);
-    rt.saved.is_none() && rt.state.pending & !rt.state.mask() & (1 << (SIGINT - 1)) != 0
+    rt.state.queue(signal);
+    rt.saved.is_none() && rt.state.pending & !rt.state.mask() & (1 << (signal - 1)) != 0
 }
 fn action(a:&[u64;8])->SyscallResult {
     result((||{

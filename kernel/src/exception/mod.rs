@@ -118,12 +118,20 @@ pub unsafe extern "C" fn rust_exception_handler(
     simd: *mut crate::arch::saved_state::SimdState,
 ) {
     EXCEPTION_COUNT += 1;
+    let lower = origin_is_lower(ExceptionOrigin::from_idx(origin as usize));
     if matches!(ExceptionKind::from_idx(kind as usize), ExceptionKind::Irq) {
-        // The asynchronous path does not interpret the ESR, change the saved
-        // frame, or enter the cooperative scheduler.
+        // The asynchronous path does not interpret ESR or enter the scheduler.
+        // Only ordinary lower-EL alarm delivery can replace the saved frame.
         crate::drivers::virt_irq::dispatch(origin);
+        if lower {
+            crate::syscall::itimer::suspend_el0();
+            crate::syscall::itimer::poll();
+            crate::syscall::signals::on_return(&mut *frame, &mut *simd);
+            if !crate::arch::exit_requested() { crate::syscall::itimer::arm_el0(); }
+        }
         return;
     }
+    if lower { crate::syscall::itimer::suspend_el0(); }
     let f = &mut *frame;
     handle_exception(f, kind, origin);
 
@@ -135,7 +143,11 @@ pub unsafe extern "C" fn rust_exception_handler(
     if crate::arch::exit_requested() {
         return;
     }
-    if origin_is_lower(origin) { crate::syscall::signals::on_return(f, &mut *simd); }
+    if lower {
+        crate::syscall::itimer::poll();
+        crate::syscall::signals::on_return(f, &mut *simd);
+        if !crate::arch::exit_requested() { crate::syscall::itimer::arm_el0(); }
+    }
     // A switch is a lower-EL (EL0) event here: the frame of an interrupted kernel
     // context is never replaced.
     if origin_is_lower(origin) && crate::thread::active() {

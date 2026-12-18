@@ -145,6 +145,28 @@ def run_interactive(opt):
         guest.require(check_exit(view, 0), "interactive guest did not exit 0 cleanly")
 
 
+def run_interactive_cancel(opt):
+    """Cancel a genuine partially entered line, then evaluate a fresh command."""
+    with Guest(opt, opt.interactive) as guest:
+        guest.await_output(lambda x: b"kitsune# " in payload(x), "Kitsune zsh prompt")
+        partial = b"print BAD"
+        guest.send(partial)
+        view = guest.await_output(
+            lambda x: partial in ANSI.sub(b"", TRACE.sub(b"", payload(x))),
+            "echo of incomplete line before Ctrl+C")
+        before = len(payload(view))
+        guest.send(b"\x03")
+        interrupted = re.compile(rb"bsd #3 \(read\)[^\n]*-> errno 4(?:\n|$)")
+        guest.await_output(lambda x: interrupted.search(payload(x)[before-1:]) is not None,
+                           "TTY read interrupted by Ctrl+C")
+        guest.send(b"echo $((6*7))\n")
+        guest.await_output(lambda x: full_line(payload(x), b"42"), "post-Ctrl+C evaluation")
+        guest.send(b"exit\n")
+        view = guest.await_output(lambda x: full_line(x, IDLE), "post-Ctrl+C exit")
+        guest.require(not full_line(payload(view), b"BAD") and check_exit(view, 0),
+                      "partial line executed and/or final exit was not clean")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zero", type=Path, required=True,
@@ -156,6 +178,7 @@ def main():
     parser.add_argument("--zero-marker", default="KITSUNE-ZSH-OK")
     parser.add_argument("--nonzero-marker", default="KITSUNE-ZSH-EXIT23")
     parser.add_argument("--qemu", default="qemu-system-aarch64", help="QEMU executable/path")
+    parser.add_argument("--ctrl-c", action="store_true", help="also verify Ctrl+C cancels only the unfinished shell input")
     parser.add_argument("--cpu", default="max,pauth-impdef=on", help="QEMU CPU string")
     parser.add_argument("--timeout", type=float, default=30, help="seconds per stage")
     opt = parser.parse_args()
@@ -174,6 +197,9 @@ def main():
         print("PASS: upstream zsh distinct batch marker and exit 23")
         run_interactive(opt)
         print("PASS: upstream zsh real TTY echo, evaluated output and exit 0")
+        if opt.ctrl_c:
+            run_interactive_cancel(opt)
+            print("PASS: Ctrl+C cancels an unfinished zsh input; next command and clean exit work")
     except (ValueError, OSError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1

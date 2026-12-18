@@ -553,6 +553,8 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 39, handler: h_getppid }, // getppid
     Binding { number: 81, handler: super::tty::getpgrp }, // getpgrp
     Binding { number: 82, handler: super::tty::setpgid }, // setpgid
+    Binding { number: 83, handler: super::itimer::set }, // setitimer
+    Binding { number: 86, handler: super::itimer::get }, // getitimer
     Binding { number: 47, handler: h_getgid }, // getgid
     Binding { number: 43, handler: h_getegid }, // getegid
     Binding { number: 116, handler: h_gettimeofday }, // gettimeofday

@@ -17,7 +17,7 @@ sh ports/kitsune-runtime/build-zsh-test-images.sh \
 python3 ports/kitsune-runtime/check_upstream_zsh_qemu.py \
   --zero kernel/target/real-zsh-images/zero \
   --nonzero kernel/target/real-zsh-images/nonzero \
-  --interactive kernel/target/real-zsh-images/interactive
+  --interactive kernel/target/real-zsh-images/interactive --ctrl-c
 ```
 
 The third argument to the first script optionally selects the separately
@@ -38,6 +38,12 @@ the stock macOS shell, or permission to share any Apple runtime binaries.
 
 All three guests have the same externally built upstream binary. The
 command controls print exact separate markers and terminate with statuses
-0 and 23, with zero unhandled calls or EL0 faults. The interactive guest
-has reached its prompt and echoed typed input; evaluation still requires
-the real alarm timer primitive in this revision.
+0 and 23, with zero unhandled calls or EL0 faults. On both QEMU max/IMPDEF and
+Cortex-A72, the interactive guest additionally echoed terminal input,
+evaluated the encoded marker, and exited 0. A separate serial control
+typed but did not execute a partial command, then sent Ctrl+C. The
+terminal read returned EINTR, the incomplete command did not run, and
+the shell evaluated a different command and exited 0.
+
+This verifies interrupt recovery at the shell prompt, not Ctrl+C for an
+external child or asynchronous interruption of an arbitrary computation.

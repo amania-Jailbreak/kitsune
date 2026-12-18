@@ -175,6 +175,7 @@ impl Terminal {
         let lf = flag(&self.settings, 24);
         let of = flag(&self.settings, 8);
         while !self.ready {
+            if super::itimer::poll() { return Err(errno::EINTR); }
             let Some(raw) = uart::getc() else {
                 core::hint::spin_loop();
                 continue;
@@ -245,6 +246,9 @@ impl Terminal {
         let duration = cpu::read_cntfrq_el0().saturating_mul(tenths).div_ceil(10);
         let mut since = cpu::cntpct_el0();
         while n < output.len() {
+            if super::itimer::poll() {
+                return if n != 0 { Ok(n) } else { Err(errno::EINTR) };
+            }
             if let Some(byte) = uart::getc() {
                 let Some(byte) = self.map_input(byte) else { continue };
                 if let Some((flush, interrupt)) = self.interrupt_char(byte) {
