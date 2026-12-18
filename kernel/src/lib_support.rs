@@ -153,6 +153,8 @@ pub extern "C" fn kernel_main() -> ! {
     println!("[mm] enabling MMU (4KB granule, TTBR0/TTBR1)...");
     uart::flush();
     unsafe { crate::mm::init_mmu() };
+    #[cfg(feature = "pci-discovery")]
+    crate::drivers::pci_discovery::probe();
     println!("[mm] MMU enabled. TCR_EL1 set, VBAR still {:#x}.", cpu::read_vbar_el1());
     crate::drivers::virt_irq::selftest();
     // The page that contains address 0 is reserved as soon as there is an address

@@ -21,6 +21,7 @@
 pub mod elf;
 pub mod kpi;
 pub mod loader;
+pub mod linux_preflight;
 
 use core::arch::global_asm;
 use core::ptr::addr_of_mut;

@@ -337,6 +337,16 @@ pub fn heap_pages_in_use() -> usize {
 /// # Safety
 /// `pa` must be a valid MMIO region.
 pub unsafe fn ioremap(pa: u64, size: u64) -> Option<u64> {
+    ioremap_attributed(pa, size, Attributes::KERNEL_DEVICE)
+}
+
+#[cfg(feature = "pci-discovery")]
+pub unsafe fn ioremap_readonly(pa: u64, size: u64) -> Option<u64> {
+    let attrs = Attributes { ap: crate::mm::desc::Ap::KernelRo, ..Attributes::KERNEL_DEVICE };
+    ioremap_attributed(pa, size, attrs)
+}
+
+unsafe fn ioremap_attributed(pa: u64, size: u64, attrs: Attributes) -> Option<u64> {
     if size == 0 {
         return None;
     }
@@ -347,7 +357,6 @@ pub unsafe fn ioremap(pa: u64, size: u64) -> Option<u64> {
         return None;
     }
     let va = arena.next;
-    let attrs = Attributes::KERNEL_DEVICE;
     for i in 0..pages {
         let page_va = va + i as u64 * PAGE;
         if !map_kernel_page_at(page_va, page_of(pa) + i as u64 * PAGE, attrs) {
