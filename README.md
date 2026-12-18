@@ -1,17 +1,19 @@
-Kitsune
-=======
+# Kitsune
 
-An independent, clean-room AArch64 kernel that runs Mach-O userland at EL0:
-it loads universal and arm64e images, supplies the two fixed user pages and the
-dynamic-linker launch ABI, and replaces instruction groups the running core
-does not implement (pointer authentication link-register forms, pointer
-arithmetic, three system-register encodings) with software emulation.
+<img src="assets/kitsune-logo.png" alt="Kitsune logo" width="128">
 
-Licence
--------
+Kitsune is a clean-room AArch64 kernel written in Rust that runs Mach-O binaries
+and aims for Darwin userland compatibility.
 
-MIT or Apache-2.0, at your option. Full texts: `LICENSE-MIT`, `LICENSE-APACHE`.
-`NOTICE` states the clean-room position and the trademark position.
+It loads universal and arm64e images, provides the dynamic-linker launch ABI,
+and emulates selected instructions not supported by the host CPU. See
+[the kernel documentation](kernel/README.md) for implementation status and QEMU
+instructions.
+
+## License
+
+**License for future releases: TBD.** See [NOTICE](NOTICE) for project provenance
+and trademark information.
 
 Clean-room boundary
 -------------------
