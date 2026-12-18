@@ -8950,6 +8950,17 @@ fn generate_virtio_block_spec(out: &std::path::Path) {
 }
 
 fn main() {
+    const LARGE_RAM_ENV: &str = "KITSUNE_LARGE_PAYLOAD_RAM";
+    println!("cargo:rerun-if-env-changed={LARGE_RAM_ENV}");
+    println!("cargo:rustc-check-cfg=cfg(kitsune_large_payload_ram)");
+    match env::var_os(LARGE_RAM_ENV).as_deref() {
+        None => {}
+        Some(value) if value == "1" => {
+            println!("cargo:rustc-cfg=kitsune_large_payload_ram");
+            println!("cargo:rustc-link-arg=--defsym=__kitsune_large_payload_ram=1");
+        }
+        Some(_) => panic!("{LARGE_RAM_ENV}, if specified, must be 1"),
+    }
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     generate_virt_irq_spec(&out_dir);
     generate_mach_clock_spec(&out_dir);

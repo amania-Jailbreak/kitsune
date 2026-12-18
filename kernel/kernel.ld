@@ -53,7 +53,8 @@ SECTIONS
 
     /* Keep this limit in sync with the identity window in mm/paging.rs.
      * Fail the build rather than boot with an identity-unmapped image tail. */
-    ASSERT(__kernel_end <= 0x41000000, "kernel image exceeds the 16 MiB identity RAM window")
+    ASSERT(__kernel_end <= (DEFINED(__kitsune_large_payload_ram) ? 0x44000000 : 0x41000000),
+           "kernel image exceeds the selected identity RAM window (16 MiB default / 64 MiB opt-in)")
 
     /DISCARD/ : {
         *(.comment)

@@ -27,7 +27,7 @@ typedef struct { u64 vm, mem, off, len; u32 prot; int linkedit; } Segment;
 typedef struct {
     Segment seg[MAX_SEGMENTS];
     unsigned count, libs;
-    Span paths[MAX_LIBS];
+    Span paths[MAX_LIBS], install_name;
     u64 entry, text_vm, symoff, nsyms, stroff, strsize, bindoff, bindsize;
     u64 chainoff, chainsize, exportoff, exportsize;
     u64 rebaseoff, rebasesize, lazyoff, lazysize;
@@ -121,6 +121,11 @@ static int parse(Span bytes, u32 type, Image *m) {
         } else if (tag==ENTRY) {
             if (len<24 || m->entry) return 0;
             m->entry=wide(p+8);
+        } else if (tag==0x0d /* LC_ID_DYLIB */) {
+            if (type!=DYLIB || len<24 || m->install_name.at || word(p+8)<24) return 0;
+            Span name=string_at((Span){p,len},word(p+8));
+            if (!name.len || name.len>255 || name.at[0]!='/') return 0;
+            m->install_name=name;
         } else if (tag==LOAD_DYLIB) {
             if (len<24 || m->libs == MAX_LIBS || word(p+8)<24) return 0;
             Span path=string_at((Span){p,len},word(p+8));
@@ -255,8 +260,8 @@ static void report_missing(Span symbol, int lazy) {
 
 #ifdef KITSUNE_DEFER_CLASSIC_FUNCTIONS
 enum { LAZY_MAX=1024 };
-typedef struct { u64 *destination; Span name; } LazyRecord;
-typedef struct { Library library; unsigned used; LazyRecord record[LAZY_MAX]; } LazyContext;
+typedef struct { u64 *destination; Span name; unsigned library_index; } LazyRecord;
+typedef struct { Library libraries[MAX_LIBS]; unsigned used, libs; LazyRecord record[LAZY_MAX]; } LazyContext;
 typedef struct {
     u32 instruction[4];
     u64 context, dispatch;
@@ -268,7 +273,9 @@ u64 kitsune_lazy_resolve(const LazyContext *context, u64 index) {
     if (index>=context->used || index>=LAZY_MAX) STOP(74,"invalid lazy index");
     const LazyRecord *r=&context->record[index];
     ExportAddress target;
-    enum ExportResult result=lookup_export(&context->library,r->name,&target);
+    if (r->library_index>=context->libs || r->library_index>=MAX_LIBS)
+        STOP(74,"invalid lazy dependency");
+    enum ExportResult result=lookup_export(&context->libraries[r->library_index],r->name,&target);
     if (result==EXPORT_MISSING) report_missing(r->name,1);
     if (result!=EXPORT_FOUND || !(target.segment->prot&X) || target.address%4)
         STOP(74,"unavailable lazy function");
@@ -278,10 +285,10 @@ u64 kitsune_lazy_resolve(const LazyContext *context, u64 index) {
     return target.address;
 }
 
-static u64 queue_lazy(LazyContext *context, LazyCode *code, Span name, u64 *destination) {
+static u64 queue_lazy(LazyContext *context, LazyCode *code, Span name, u64 *destination, unsigned library_index) {
     if (context->used>=LAZY_MAX) return 0;
     const unsigned n=context->used++;
-    context->record[n]=(LazyRecord){destination,name};
+    context->record[n]=(LazyRecord){destination,name,library_index};
     code[n]=(LazyCode){
         {0xd2800010U|(n<<5),    // movz x16, #n
          0x58000071U,           // ldr x17, context literal at pc + 12
@@ -378,7 +385,7 @@ static void unexpected_lazy_dispatch(void) {
     STOP(74,"unexpected lazy dispatch");
 }
 
-static int parse_binds(const byte *base, const Image *m, const Library *library,
+static int parse_binds(const byte *base, const Image *m, const Library *libraries,
                        ClassicPlan *plan, int lazy) {
     Span s=classic_stream(base,m,lazy?m->lazyoff:m->bindoff,lazy?m->lazysize:m->bindsize);
     if (!s.at) return 0;
@@ -423,13 +430,13 @@ static int parse_binds(const byte *base, const Image *m, const Library *library,
                 break;
             default: return 0;
         }
-        if (ordinal!=1 || kind!=1 || !symbol.len || !count || count>CLASSIC_LIMIT
+        if (!ordinal || ordinal>m->libs || kind!=1 || !symbol.len || !count || count>CLASSIC_LIMIT
             || !add(&skip,8)) return 0;
 #ifdef KITSUNE_DEFER_CLASSIC_FUNCTIONS
         if (lazy) {
             const u64 location=classic_slot(base,m,segment,offset);
             if (!location) return 0;
-            const u64 stub=queue_lazy(plan->context,plan->code,symbol,(u64 *)location);
+            const u64 stub=queue_lazy(plan->context,plan->code,symbol,(u64 *)location,(unsigned)ordinal-1);
             if (!stub || !plan_pointer(plan,location,stub,FIX_LAZY)) return 0;
             applied++; record++;
             continue;
@@ -440,11 +447,12 @@ static int parse_binds(const byte *base, const Image *m, const Library *library,
         if (!lazy && m->lazysize && same(symbol,(Span){binder,sizeof(binder)-1})) {
             target.address=(u64)unexpected_lazy_dispatch;
         } else {
-            enum ExportResult result=lookup_export(library,symbol,&target);
+            enum ExportResult result=lookup_export(&libraries[ordinal-1],symbol,&target);
             if (result!=EXPORT_FOUND) {
                 if (result==EXPORT_MISSING) plan->missing=symbol;
                 return 0;
             }
+            if (lazy && (!(target.segment->prot&X) || target.address%4)) return 0;
         }
         for (u64 j=0;j<count;j++) {
             u64 location=classic_slot(base,m,segment,offset);
@@ -457,7 +465,7 @@ static int parse_binds(const byte *base, const Image *m, const Library *library,
     return 0;
 }
 
-static void bind_classic(const byte *base, const Image *m, const Library *library) {
+static void bind_classic(const byte *base, const Image *m, const Library *libraries) {
     const u64 bytes=CLASSIC_SLOTS*sizeof(ClassicFix);
     i64 scratch=ksys(0,bytes,R|W,PRIVATE_MAP|ANON_MAP,(u64)-1,0,SYS_MMAP);
     if (scratch<=0) STOP(77,"classic workspace unavailable");
@@ -471,16 +479,17 @@ static void bind_classic(const byte *base, const Image *m, const Library *librar
         if (context<=0 || code<=0) STOP(77,"lazy workspace unavailable");
         plan.context=(LazyContext *)(u64)context;
         plan.code=(LazyCode *)(u64)code;
-        byte *dst=(byte *)&plan.context->library;
-        const byte *src=(const byte *)library;
-        for (u64 i=0;i<sizeof(*library);i++) dst[i]=src[i];
+        plan.context->libs=m->libs;
+        byte *dst=(byte *)plan.context->libraries;
+        const byte *src=(const byte *)libraries;
+        for (u64 i=0;i<m->libs*sizeof(*libraries);i++) dst[i]=src[i];
     }
 #endif
     if (m->rebasesize && !parse_rebases(base,m,&plan))
         STOP(74,"invalid classic pointer rebase");
     if ((!m->bindsize && !m->lazysize)
-        || (m->bindsize && !parse_binds(base,m,library,&plan,0))
-        || (m->lazysize && !parse_binds(base,m,library,&plan,1))) {
+        || (m->bindsize && !parse_binds(base,m,libraries,&plan,0))
+        || (m->lazysize && !parse_binds(base,m,libraries,&plan,1))) {
         if (plan.missing.at) report_missing(plan.missing,0);
         STOP(74,"unsupported or unresolved imports");
     }
@@ -515,6 +524,7 @@ static void load_library(Span path, Library *out) {
     Span file={(const byte *)file_addr,(u64)len};
     Image *d=&out->image;
     if (!parse(file,DYLIB,d) || d->libs || d->bindsize || d->lazysize || d->chainsize) STOP(72,"unsupported library");
+    if (!same(d->install_name,path)) STOP(72,"dependency install name mismatch");
     if (d->has_exports && ((d->exportsize
         && !linkedit_range(d,d->exportoff,d->exportsize)) || (d->exportoff && !d->exportsize)))
         STOP(72,"invalid export trie extent");
@@ -676,7 +686,7 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
     const byte *entry=in_main(base,&m,m.entry,4,R|X);
     if (!entry) STOP(70,"missing main entry");
     Library libraries[MAX_LIBS]={0};
-    if (!m.chainsize && m.libs!=1) STOP(70,"unsupported classic dependency count");
+    if (!m.chainsize && !m.libs) STOP(70,"missing required dependency");
     if (m.chainsize && (m.bindsize || m.rebasesize || m.lazysize)) STOP(70,"ambiguous fixup mechanism");
     for (unsigned i=0;i<m.libs;++i) load_library(m.paths[i],&libraries[i]);
 #ifdef KITSUNE_CHAINS
@@ -689,7 +699,7 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
         (void)sc(SYS_WRITE,1,(u64)marker,sizeof(marker)-1);
     } else
 #endif
-    bind_classic(base,&m,&libraries[0]);
+    bind_classic(base,&m,libraries);
     start_libsystem(&m,libraries,envp);
     ((void (*)(int, char **, char **, char **))entry)((int)argc, argv, envp, apple);
     STOP(75,"main returned without exit");
