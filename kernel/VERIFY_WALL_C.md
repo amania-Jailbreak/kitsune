@@ -1115,3 +1115,42 @@ baseline. Teardown passes when the before/after counts match, rather than
 assuming the old baseline. This slice still has no timer-driven scheduling
 or user-facing sleep ABI, no SMP interrupt routing, and no real hardware
 measurement.
+
+## Integrated Mach wait and modern virtio-blk
+
+Build the release kernel, then create and attach a fresh read-only QEMU image:
+
+    python3 tests/make_virtio_fixture.py target/virtio.raw
+    qemu-system-aarch64 -machine virt,gic-version=2,secure=off,virtualization=off \
+      -smp 1 -cpu max,pauth-impdef=on -nographic -monitor none -nic none \
+      -global virtio-mmio.force-legacy=false \
+      -drive if=none,id=fixture,file=target/virtio.raw,format=raw,readonly=on \
+      -device virtio-blk-device,drive=fixture \
+      -kernel target/aarch64-unknown-none/release/kitsune-kernel
+
+Repeat with Cortex-A72. The same boot must report all three IRQ, all three
+WAIT, all three BLK, and all forty-one VFS detail rows, then reach idle. Match
+the old subsystem verdicts as well as the new assertions. The new board
+mapping adds a permanent table: compare each teardown against that boot's
+initial baseline, not a hard-coded older table count.
+
+| Row | Required observation |
+|---|---|
+| WAIT-1 | timebase ratio converts physical ticks; null output refuses and deadline zero succeeds |
+| WAIT-2 | one hardware IRQ, absolute clock at or past the requested deadline, and original Mach carry preserved |
+| WAIT-3 | a peer runs after the wait begins and before its deadline; one real IRQ makes the sleeping caller eligible |
+| BLK-1 | modern queue and a nonzero capacity |
+| BLK-2 | two valid completions; all 512 bytes match in both distinct sectors |
+| BLK-3 | LBA equal to capacity is rejected without consuming another submission or touching the caller's buffer |
+
+Omit the drive on one run: only BLK is not run. Use
+'make_virtio_fixture.py --wrong-byte' for a separate image: queue setup and
+bounds checks still pass, but BLK-2 and its aggregate fail, and the boot
+still reaches idle. If the SDK-free external hello bundle is available,
+repeat the good drive case with that bundle staged at build time; the same
+boot must print the external hello and exit it with status 0, zero unhandled
+calls and zero EL0 faults.
+
+Virtio completion is polled in this slice; the Mach sleep path is
+interrupt-driven and uses the cooperative scheduler. POSIX sleep, signal
+interruption, on-disk filesystems and SMP aren't tested here.

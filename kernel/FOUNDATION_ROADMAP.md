@@ -1,19 +1,19 @@
 # Kernel foundations after the single-task milestone
 
 Keep QEMU aarch64 virt single-core while moving state ownership out of the
-boot prototype. Each stage below has an observable gate. None of the
-later stages is implemented by the timer patch.
+boot prototype. Each stage below has an observable gate;
+partial boot probes do not count as a finished OS subsystem.
 
 1. **IRQ and timers.** Start with GICv2 and one EL1 physical timer interrupt.
-   Next schedule absolute deadlines and introduce a blocking sleep entry
-   only after the Darwin call and interruption rules are specified. Gate:
-   two waiters wake in deadline order, no polling for the wakeup, and
-   the documented interruption case returns the remaining wait correctly.
-2. **Block I/O and other drivers.** Add virtio-mmio discovery and a read-only
-   virtio-blk queue, then support interrupt-driven completion. Gate: read
-   a known sector from a drive image and propagate a failed read without
-   presenting it as data. The existing PL011 console stays the initial
-   diagnostic path.
+   The cooperative absolute Mach deadline wait and its timebase are the
+   first user-facing slice. Next: signal/abort semantics and POSIX sleep.
+   Gate: two waiters resume in deadline order, and the documented
+   interrupted wait returns the required remaining interval.
+2. **Block I/O and other drivers.** Modern virtio-mmio discovery and a
+   single read-only virtio-blk queue are the first slice. Next: interrupt
+   completion and a buffer cache. Gate: read known sectors from a drive
+   image and propagate a failed read without presenting it as data. The
+   existing PL011 console stays the initial diagnostic path.
 3. **Real filesystem.** Route an independent read-only backend through the
    existing VFS. Use an HFS+ image first, based on the public format
    specification, and keep APFS a separate stage. Gate: enumerate the

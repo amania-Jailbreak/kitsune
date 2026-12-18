@@ -492,6 +492,9 @@ pub unsafe fn init_mmu() {
         map_region(ttbr0_root, base, base, PAGE_SIZE as u64, Attributes::KERNEL_DEVICE);
     }
 
+    use crate::drivers::virtio_blk::{MMIO_BASE, MMIO_SIZE};
+    map_region(ttbr0_root, MMIO_BASE, MMIO_BASE, MMIO_SIZE, Attributes::KERNEL_DEVICE);
+
     // 4. Program MAIR/TCR/TTBR.
     let mair = build_mair();
     asm!("msr mair_el1, {}", in(reg) mair, options(nomem, nostack));

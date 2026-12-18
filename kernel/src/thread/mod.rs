@@ -111,6 +111,8 @@ impl State {
 pub enum Wait {
     /// Not waiting.
     None,
+    /// An absolute Mach-clock deadline, with no associated port.
+    Timer,
     /// A send that found a full queue waits for space on that port object.
     SendSpace(u16),
     /// A receive that found an empty queue waits for a message on that port
@@ -125,6 +127,7 @@ impl Wait {
     pub fn name(self) -> &'static str {
         match self {
             Wait::None => "-",
+            Wait::Timer => "an absolute timer deadline",
             Wait::SendSpace(_) => "space on a full queue",
             Wait::Receive(_) => "a message on an empty queue",
             Wait::ExceptionReply(_) => "the answer of an exception handler",
@@ -134,7 +137,7 @@ impl Wait {
     /// The port object the wait names, if any.
     pub fn object(self) -> Option<u16> {
         match self {
-            Wait::None => None,
+            Wait::None | Wait::Timer => None,
             Wait::SendSpace(o) | Wait::Receive(o) | Wait::ExceptionReply(o) => Some(o),
         }
     }
@@ -783,23 +786,22 @@ pub fn load_frame(dst: &mut ArmSavedState64, src: &ArmSavedState64) {
 unsafe fn switch(frame: &mut ArmSavedState64, simd: &mut SimdState) -> bool {
     let cur_index = current_index();
     loop {
-        // A wait whose deadline has passed makes its thread runnable again; the
-        // call it restarted then reports the timeout itself.
+        // Enqueue every due timeout in deadline order; equal deadlines keep
+        // the stable slot order. A restarted call computes its own result.
         let at = now();
-        let mut woke = 0usize;
-        for i in 0..MAX_THREADS {
-            let expired = match task().threads[i] {
-                Some(th) if th.state == State::Blocked => {
-                    matches!(th.deadline, Some(d) if at >= d)
-                }
-                _ => false,
-            };
-            if expired && make_runnable(i) {
-                woke += 1;
+        loop {
+            let expired = task().threads.iter().enumerate().filter_map(|(slot, thread)| {
+                let th = thread.as_ref()?;
+                let deadline = th.deadline?;
+                (th.state == State::Blocked && deadline <= at).then_some((deadline, slot))
+            }).min();
+            let Some((_, slot)) = expired else { break; };
+            if make_runnable(slot) {
                 task().timeout_wakes += 1;
+            } else {
+                break;
             }
         }
-        let _ = woke;
 
         // The runnable thread that became runnable first.
         let mut best: Option<(usize, u64)> = None;
@@ -840,9 +842,8 @@ unsafe fn switch(frame: &mut ArmSavedState64, simd: &mut SimdState) -> bool {
             return false;
         }
 
-        // A blocked thread with a deadline will become runnable when the counter
-        // reaches it; there is no timer in M1 (`scheduling_contract/tick.m1`), so
-        // the counter is read here, at a switch point, until it does.
+        // Idle until the earliest expiry on the verified board. Preserve the
+        // existing bounded-IPC clock on older profiles without this driver.
         let mut earliest: Option<u64> = None;
         for slot in task().threads.iter().flatten() {
             if slot.state == State::Blocked {
@@ -856,8 +857,10 @@ unsafe fn switch(frame: &mut ArmSavedState64, simd: &mut SimdState) -> bool {
             }
         }
         if let Some(d) = earliest {
-            while now() < d {
-                core::hint::spin_loop();
+            if !crate::drivers::virt_irq::wait_until(d) {
+                while now() < d {
+                    core::hint::spin_loop();
+                }
             }
             continue;
         }

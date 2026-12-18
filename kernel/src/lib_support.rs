@@ -123,6 +123,7 @@ pub extern "C" fn kernel_main() -> ! {
     // 5. Install the demo handlers and report dispatcher table status.
     syscall::bsd::install_demo_handlers();
     syscall::mach::install_demo_handlers();
+    syscall::clock::install();
     // Milestone 3A: the surface a dynamic linker bootstraps through.
     syscall::dyld_init::install();
     // The calls and the traps of milestone M1 (threads, port rights and the
@@ -359,6 +360,9 @@ pub extern "C" fn kernel_main() -> ! {
     let vfs_ok = unsafe { vfs::selftest::run() };
     uart::flush();
     let _ = vfs_ok;
+
+    syscall::clock::selftest();
+    crate::drivers::virtio_blk::selftest();
 
     // 13. Exercise the EL1 exception vector table + register-frame dump.
     crate::exception::trigger_breakpoint_selftest();

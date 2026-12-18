@@ -18,6 +18,7 @@ use spec::*;
 pub const MMIO_PAGES: [u64; 2] = [GICD_BASE as u64, GICC_BASE as u64];
 
 static READY: AtomicBool = AtomicBool::new(false);
+static VERIFIED: AtomicBool = AtomicBool::new(false);
 static DELIVERIES: AtomicU32 = AtomicU32::new(0);
 static UNEXPECTED: AtomicU32 = AtomicU32::new(0);
 static LAST_ID: AtomicU32 = AtomicU32::new(0);
@@ -152,6 +153,42 @@ pub fn dispatch(origin: u32) {
     gic_sync();
     write(GICC_BASE, C_EOIR, raw);
     gic_sync();
+    if id == PHYS_TIMER_IRQ {
+        // SAFETY: publish the event only after the latch and device are updated.
+        unsafe { asm!("sev", options(nostack, preserves_flags)) };
+    }
+}
+
+/// True only after this boot observed actual delivery and successful rearm.
+pub fn available() -> bool {
+    VERIFIED.load(Relaxed)
+}
+
+pub fn deliveries() -> u32 {
+    DELIVERIES.load(Relaxed)
+}
+
+/// Wait for a local one-shot, without repeatedly sampling the clock in the
+/// wait loop. The IRQ sends an event after EOI, closing the check/WFE race.
+/// Called only from masked, single-core scheduler or syscall context.
+pub fn wait_until(deadline: u64) -> bool {
+    if deadline <= cntpct_el0() {
+        return true;
+    }
+    if !available() || !irq_masked() {
+        return false;
+    }
+    let before = deliveries();
+    arm(deadline);
+    unmask_irq();
+    while deliveries() == before {
+        // SAFETY: the sole armed interrupt signals an event on completion. The
+        // event register latches a notification that precedes this instruction.
+        unsafe { asm!("wfe", options(nostack, preserves_flags)) };
+    }
+    mask_irq();
+    disable_ppi();
+    LAST_TICK.load(Relaxed) >= deadline
 }
 
 /// Counter wait independent of the interrupt being tested. The iteration cap
@@ -237,5 +274,7 @@ pub fn selftest() {
     // Entry premise was masked. Keep the mask and timer disabled for normal boot.
     crate::println!("[irq] IRQ-2: {} id={} origin={} ctl={:#x}", verdict(first), first_id, first_origin, first_ctl);
     crate::println!("[irq] IRQ-3: {} quiet={} rearm={} count={}", verdict(quiet && second), quiet, second, DELIVERIES.load(Relaxed));
-    crate::println!("[irq] GICv2 physical timer: {}", verdict(masked && first && quiet && second));
+    let verified = masked && first && quiet && second;
+    VERIFIED.store(verified, Relaxed);
+    crate::println!("[irq] GICv2 physical timer: {}", verdict(verified));
 }
