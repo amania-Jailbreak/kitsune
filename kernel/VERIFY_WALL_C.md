@@ -1089,3 +1089,29 @@ runs first and stops the build before the compiler sees the table; with both in
 place the earlier message is the one a reader sees, and either one refuses the
 mistake. The `[vfs] refusing to bind call …` line is a runtime behaviour and has
 not been observed at all: no step of this revision reached it.
+
+## QEMU virt interrupt and timer bring-up
+
+Scope: one CPU, GICv2, no Secure-world or EL2 virtualization, EL1 physical timer.
+Pin the machine profile for verification; the test is not an EL0 sleep test.
+
+    qemu-system-aarch64 -machine virt,gic-version=2,secure=off,virtualization=off \
+      -smp 1 -cpu max,pauth-impdef=on -nographic -monitor none -nic none \
+      -kernel target/aarch64-unknown-none/release/kitsune-kernel
+
+Repeat with -cpu cortex-a72. Require the three named IRQ lines, aggregate
+PASS, all prior groups, and idle. An IRQ that never arrives must fail a
+bounded probe and not hang the boot. Idle-run timeouts do not count as
+guest failures.
+
+| Row | Required observation | Isolated negative control |
+|---|---|---|
+| IRQ-1 | timer expiry becomes pending while the IRQ bit is masked; delivery count has not moved | do not enable the timer |
+| IRQ-2 | one EL1 SPx IRQ, INTID 30, timer ENABLE and ISTATUS, no early fire, execution resumes | do not enable the GIC PPI |
+| IRQ-3 | no repeat during the quiet interval, then a second arm gives a new delivery | omit the EOIR for an acknowledged IRQ |
+
+The fixed MMIO mappings can raise the kernel's permanent page-table
+baseline. Teardown passes when the before/after counts match, rather than
+assuming the old baseline. This slice still has no timer-driven scheduling
+or user-facing sleep ABI, no SMP interrupt routing, and no real hardware
+measurement.

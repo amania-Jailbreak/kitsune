@@ -118,6 +118,12 @@ pub unsafe extern "C" fn rust_exception_handler(
     simd: *mut crate::arch::saved_state::SimdState,
 ) {
     EXCEPTION_COUNT += 1;
+    if matches!(ExceptionKind::from_idx(kind as usize), ExceptionKind::Irq) {
+        // The asynchronous path does not interpret the ESR, change the saved
+        // frame, or enter the cooperative scheduler.
+        crate::drivers::virt_irq::dispatch(origin);
+        return;
+    }
     let f = &mut *frame;
     handle_exception(f, kind, origin);
 
@@ -243,11 +249,7 @@ unsafe fn handle_exception(frame: &mut ArmSavedState64, kind: u32, origin: u32) 
                 }
             }
         }
-        ExceptionKind::Irq => {
-            // No interrupt controller wired yet: acknowledge & count.
-            // Dump only if it keeps happening from kernel mode would be noisy;
-            // we simply return.
-        }
+        ExceptionKind::Irq => unreachable!("IRQ is dispatched before synchronous decoding"),
         ExceptionKind::Fiq => {}
         ExceptionKind::SError => {
             dump_exception(frame, kind, origin, ec);
