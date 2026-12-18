@@ -640,6 +640,7 @@ fn spawn_one(args: &[u64; 8]) -> Result<(), i32> {
     st.next_pid = pid + 1;
     st.jobs[at] = Job { pid, parent_pid: st.owner.unwrap().pid, phase: Phase::Runnable(initial), usage: Usage::ZERO, reaped: Usage::ZERO, pgid: st.owner.unwrap().pid, execed: true };
     super::credentials::inherit(slot(at));
+    super::compat_identity::inherit(slot(at));
     Ok(())
 }
 
@@ -1053,6 +1054,7 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
         state().jobs[at] = Job { pid, parent_pid, phase: Phase::Runnable(initial), usage: Usage::ZERO,
                                 reaped: Usage::ZERO, pgid, execed: false };
         super::credentials::inherit(slot(at));
+        super::compat_identity::inherit(slot(at));
         return;
     }
     match state().request.take() {

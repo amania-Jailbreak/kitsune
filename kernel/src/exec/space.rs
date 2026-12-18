@@ -193,6 +193,7 @@ pub unsafe fn retire_child(slot: usize) -> bool {
     release_exec_slot();
     assert!(switch_to(if former == slot { PARENT } else { former }));
     (*core::ptr::addr_of_mut!(ROOTS))[slot] = 0;
+    crate::syscall::compat_identity::clear(slot);
     paging::destroy_kernel_root(child);
     true
 }
