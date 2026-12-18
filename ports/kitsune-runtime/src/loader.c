@@ -282,7 +282,27 @@ static u64 chain_export(void *libraries, unsigned ordinal, const byte *name, u64
     return to>=rx && fits(lib->text->len,to-rx,1) ? to : 0;
 }
 
-static int bind_chains(const byte *base, const Image *m, Library *libraries) {
+extern int chain_sign_native(u64, u64, unsigned, u64 *);
+
+static unsigned native_pac_mask(char **apple) {
+    static const char key[]="kitsune_pauth";
+    unsigned mask=0, seen=0;
+    for (unsigned i=0; i<MAX_VECTOR && apple[i]; ++i) {
+        unsigned j=0;
+        while (key[j] && apple[i][j]==key[j]) ++j;
+        if (key[j]) continue;
+        if (seen++ || apple[i][j]!='=' || apple[i][j+1]!='0' || apple[i][j+2]!='x')
+            return 0;
+        unsigned nibble=(byte)apple[i][j+3];
+        if (nibble>='0' && nibble<='9') mask=nibble-'0';
+        else if (nibble>='a' && nibble<='f') mask=nibble-'a'+10;
+        else return 0;
+        if (apple[i][j+4]) return 0;
+    }
+    return mask;
+}
+
+static int bind_chains(const byte *base, const Image *m, Library *libraries, char **apple) {
     const byte *blob=in_main(base,m,m->chainoff,m->chainsize,R);
     if (!blob) return CHAIN_INVALID;
     ChainSegment segments[MAX_SEGMENTS]={0};
@@ -297,7 +317,8 @@ static int bind_chains(const byte *base, const Image *m, Library *libraries) {
     ChainInput chain={
         .blob=blob,.length=m->chainsize,.base=(byte *)base,.preferred_base=m->text_vm,
         .segments=segments,.segment_count=m->count,.libraries=m->libs,
-        .opaque=libraries,.resolve=chain_export
+        .opaque=libraries,.resolve=chain_export,.sign=chain_sign_native,
+        .key_mask=native_pac_mask(apple)
     };
     return chain_apply(&chain);
 }
@@ -327,8 +348,8 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
     for (unsigned i=0;i<m.libs;++i) load_library(m.paths[i],&libraries[i]);
 #ifdef KITSUNE_CHAINS
     if (m.chainsize) {
-        int result=bind_chains(base,&m,libraries);
-        if (result==CHAIN_AUTH) STOP(76,"authenticated chained pointer unsupported");
+        int result=bind_chains(base,&m,libraries,apple);
+        if (result==CHAIN_AUTH) STOP(76,"authenticated chained pointer requires native PAC");
         if (result!=CHAIN_OK) STOP(74,"invalid chained fixup or unresolved import");
         const char marker[]="kitsune bootstrap: chained bindings committed\n";
         (void)sc(SYS_WRITE,1,(u64)marker,sizeof(marker)-1);
