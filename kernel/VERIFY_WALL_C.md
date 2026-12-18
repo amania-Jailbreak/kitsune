@@ -1154,3 +1154,21 @@ calls and zero EL0 faults.
 Virtio completion is polled in this slice; the Mach sleep path is
 interrupt-driven and uses the cooperative scheduler. POSIX sleep, signal
 interruption, on-disk filesystems and SMP aren't tested here.
+
+## External payload: first child preserves the live caller
+
+The clean-room ports thread-errno fixture installs an errno cell through
+the platform entry before creating its first BSD thread. The child checks
+its own initial thread pointer is zero, then installs a distinct cell.
+Require ENOENT (2) to remain in the parent's cell and EBADF (9) in the
+child across hardware deadline waits. The peer, parent, and peer again
+must each run; the parent then prints the marker and exits 0.
+
+On task exit, require the log 'retired thread state before releasing
+mappings'; no saved thread can belong to the following user probe.
+Observe WAIT-1/2/3 and VFS in the same boot, and require idle and a clean
+teardown. Run both max and Cortex-A72 with the same Armv8-A baseline
+user binary. With the same kernel, the isolated fixture in which the
+peer deliberately writes the parent's cell must exit 45 instead of
+printing the PASS marker. No Apple source, SDK, or installed library is
+involved in these reproductions.

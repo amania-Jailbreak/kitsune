@@ -399,6 +399,13 @@ unsafe fn execute(label: &str, launch: &Launch) -> i32 {
 /// # Safety
 /// The MMU must be active; no user context may be running.
 unsafe fn teardown() {
+    // Payloads may create threads after entering through the single-context
+    // launcher. Retire their saved frames, waits and per-thread values before
+    // releasing the address space which made those saved addresses valid.
+    if crate::thread::active() {
+        crate::thread::end_task();
+        crate::println!("> payload: retired thread state before releasing mappings");
+    }
     let (frames, tables) = exec::release_address_space();
     crate::println!(
         "> payload: teardown released {} frame(s), {} page table(s) -> {}/{} frames, {}/{} tables",
