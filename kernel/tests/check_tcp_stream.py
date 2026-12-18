@@ -14,6 +14,7 @@ p.add_argument("--elf",required=True,type=Path)
 p.add_argument("--log",required=True,type=Path)
 p.add_argument("--cpu",default="max,pauth-impdef=on")
 p.add_argument("--mode",choices=["fin","reset","refused","timeout","no-rng"],default="fin")
+p.add_argument("--timed",action="store_true")
 a=p.parse_args()
 
 ACK, SYN, RST, PSH, FIN = 16,2,4,8,1
@@ -163,7 +164,12 @@ expected={
     "timeout":b"tcp: handshake timeout did not connect PASS",
     "no-rng":b"tcp: no trusted entropy, no wire fallback PASS",
 }
-assert expected[a.mode] in data and b"tcp: parent observed real child exit PASS" in data,a.log
-assert b"[init] stopped (status 0)" in data and b"0 without a handler, 0 EL0 fault(s)" in data,a.log
+if a.timed:
+    assert b"tcp-timed: actual connect and data, co-poll pipe, elapsed timeout and alarm EINTR PASS" in data,a.log
+    assert b"/bin/probe stopped with status 0" in data,a.log
+else:
+    assert expected[a.mode] in data and b"tcp: parent observed real child exit PASS" in data,a.log
+    assert b"[init] stopped (status 0)" in data,a.log
+assert b"0 without a handler, 0 EL0 fault(s)" in data,a.log
 assert b"Entering idle loop." in data,a.log
 print("PASS",a.cpu,a.mode,hashlib.sha256(a.elf.read_bytes()).hexdigest())

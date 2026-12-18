@@ -148,6 +148,21 @@ pub(super) fn park_for_signal() -> bool {
 
 pub(crate) fn supervising() -> bool { state().owner.is_some() }
 
+/// Only the root ordinary process can wait directly on the one physical
+/// timer without starving another schedulable guest context.
+pub(crate) fn timed_poll_owner() -> bool {
+    if space::current()!=0 || !super::signals::active() {return false}
+    let st=state();
+    st.active.is_none() && st.parent.is_none() && st.request.is_none()
+        && st.owner.is_none_or(|o|o.ordinary)
+        && st.jobs.iter().all(|j|matches!(j.phase,Phase::Empty|Phase::Exited(_)))
+}
+
+pub(crate) fn timed_poll_interrupted() -> bool {
+    super::itimer::poll() || super::signals::suspend_ready()
+}
+
+
 pub(crate) fn ordinary_profile() -> bool {
     crate::exec::payload::ORDINARY_SUPERVISOR && state().owner.is_some_and(|owner| owner.ordinary)
 }

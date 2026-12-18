@@ -1714,23 +1714,64 @@ fn h_poll(args: &[u64; 8]) -> SyscallResult {
         || unsafe { vm::read_user(user, &mut input[..bytes]) } != Some(bytes)) {
         return SyscallResult::err(errno::EFAULT);
     }
-    let mut ready = 0;
-    for slot in input[..bytes].chunks_exact_mut(8) {
-        let fd = i32::from_le_bytes(slot[..4].try_into().unwrap());
-        let events = u16::from_le_bytes([slot[4],slot[5]]);
-        match vfs::poll_fd(fd, events) {
-            Ok(revents) => {
-                slot[6..8].copy_from_slice(&revents.to_le_bytes());
-                ready += u64::from(revents != 0);
-            }
-            Err(error) => return SyscallResult::err(error),
+    let clock=crate::arch::cpu::cntpct_el0();
+    let ready=match poll_scan(&mut input[..bytes]){
+        Ok(n)=>n,Err(e)=>return SyscallResult::err(e),
+    };
+    let ready=if ready==0&&timeout!=0{
+        match poll_timed(&mut input[..bytes],timeout,clock){
+            Ok(n)=>n,Err(e)=>return SyscallResult::err(e),
         }
-    }
-    if ready == 0 && timeout != 0 { return SyscallResult::err(errno::ENOTSUP); }
+    }else{ready};
     for (i, slot) in input[..bytes].chunks_exact(8).enumerate() {
         if unsafe { vm::write_user(user + (i * 8 + 6) as u64, &slot[6..8]) }.is_none() {
             return SyscallResult::err(errno::EFAULT);
         }
     }
     SyscallResult::ok(ready)
+}
+
+fn poll_scan(input:&mut[u8])->Result<u64,i32>{
+    let mut ready=0;
+    for slot in input.chunks_exact_mut(8){
+        let fd=i32::from_le_bytes(slot[..4].try_into().unwrap());
+        let events=u16::from_le_bytes([slot[4],slot[5]]);
+        let revents=vfs::poll_fd(fd,events)?;
+        slot[6..8].copy_from_slice(&revents.to_le_bytes());
+        ready+=u64::from(revents!=0);
+    }
+    Ok(ready)
+}
+
+/// A narrow wait with real timer sleeps, not a spin. Virtio-net has no RX IRQ
+/// in this profile, so a 2 ms comparator slice drives its validated RX pump.
+/// Pipes can coexist, but no other guest execution may run during this wait.
+fn poll_timed(input:&mut[u8],timeout:i32,start:u64)->Result<u64,i32>{
+    use crate::{arch::cpu,drivers::virt_irq,syscall::child};
+    const MAX_MS:i32=1000;
+    if !(1..=MAX_MS).contains(&timeout)||!child::timed_poll_owner()||!virt_irq::available(){
+        return Err(errno::ENOTSUP)
+    }
+    let mut tcp=false;
+    for slot in input.chunks_exact(8){
+        let fd=i32::from_le_bytes(slot[..4].try_into().unwrap());
+        if fd<0{continue}
+        if vfs::tcp_endpoint(fd){tcp=true;}
+        else if !vfs::is_pipe(fd){return Err(errno::ENOTSUP)}
+    }
+    if !tcp{return Err(errno::ENOTSUP)}
+    let frequency=cpu::read_cntfrq_el0();
+    if frequency==0{return Err(errno::ENOTSUP)}
+    let ticks=|ms:u64|u64::try_from((u128::from(frequency)*u128::from(ms)).div_ceil(1000)).map_err(|_|errno::EINVAL);
+    let end=start.checked_add(ticks(timeout as u64)?).ok_or(errno::EINVAL)?;
+    let quantum=ticks(2)?;
+    loop{
+        if child::timed_poll_interrupted(){return Err(errno::EINTR)}
+        let now=cpu::cntpct_el0();
+        if now>=end{return Ok(0)}
+        if !virt_irq::wait_until(now.saturating_add(quantum).min(end)){return Err(errno::ENOTSUP)}
+        if child::timed_poll_interrupted(){return Err(errno::EINTR)}
+        let ready=poll_scan(input)?;
+        if ready!=0{return Ok(ready)}
+    }
 }
