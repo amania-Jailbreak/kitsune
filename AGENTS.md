@@ -175,7 +175,7 @@ degradation paths the first does not.
 With a staged userland:
 
 ```sh
-KITSUNE_PAYLOAD_DIR=/home/amania/kitsune-verify/kitsune-rootfs cargo build --release
+KITSUNE_PAYLOAD_DIR=/home/amania/kitsune-verify/kitsune-rootfs \
 qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
   -kernel target/aarch64-unknown-none/release/kitsune-kernel
 ```
@@ -224,7 +224,7 @@ defects here:
 Report format: verdict per item, the log line that supports it, defects as
 requirements (never as patches), the next blocker, and the paths of the logs.
 
-Two traps that have produced false green here, both worth remembering:
+Three traps that have produced false green here, all worth remembering:
 
 * **Stale build scripts.** Copying a tree with preserved mtimes while sharing
   `CARGO_TARGET_DIR` can reuse a build script compiled from the *previous*
@@ -233,6 +233,12 @@ Two traps that have produced false green here, both worth remembering:
 * **The test's own placement.** A test that allocates its working page inside
   the range it is about to inspect destroys its own premise; the failure then
   looks like an implementation bug.
+* **A teardown with no verdict row.** Deleting the call that releases a partially
+  loaded image left every verdict line green, because nothing printed the frame
+  and page-table counts of a launch that failed. The behaviour was right and
+  unverified at the same time. If a path is supposed to restore state, it needs
+  a row that reads the restored state on that path — including the failure
+  paths.
 
 ---
 
@@ -380,10 +386,32 @@ Last verified state of the arrival points, with what was actually observed:
   table row is listed twice, and one edit turns a neighbouring row red instead
   of the named one. Those must be corrected to match what was measured before
   the table is trusted again.
-* The external payload advances through the VM surface and stops at an address
-  it does not map; the last trace line names it. That stop is classified by
-  `12_page_zero_and_shared_region.jsonl/stop_point_classification` and is not
-  yet explained end to end.
+* **Confirmed again after the merge** (`6351ad4`, four commits: the licence
+  guard failing closed, guard reservations refused when they cannot be made,
+  teardown of a launch that fails, and document updates). The build finishes
+  with zero warnings, all 26 verdict lines print `PASS` with no `FAIL` or
+  `MISMATCH`, and every teardown group reports `leak: none`. The only change in
+  the transcript against the previous run is one diagnostic line: the guard now
+  prints the reservation it actually took.
+* The new refusal path was exercised rather than assumed: forcing the guard
+  reservation to fail stops the image with `exec: load FAILED: GuardReservation`
+  before anything is entered, and exactly the four groups that depend on a loaded
+  image go red while the rest stay green and the machine reaches its idle loop.
+* The new teardown works — a launch that fails after mapping part of its image
+  releases `3 frame(s), 2 page table(s)` and returns the counters to `0/1024`
+  and `14/128` — but **nothing prints that on the failure path as a verdict**.
+  Deleting the teardown call left all 26 lines green, so the behaviour is
+  correct and unverified at once. The missing row is the open defect here, and
+  the control run that was used to find it is exactly the row to add.
+* The payload stops where it stopped before: the internal dummy on its write to
+  the second fixed page (`status 139`, 22 calls, one fault), the external rootfs
+  on its read of address 0 (`status 139`, 15 calls, two without a handler).
+  Teardown after each returns the pools to baseline.
+* That stop is classified by
+  `12_page_zero_and_shared_region.jsonl/stop_point_classification`; what the
+  reading is *for* — a placeholder the loader must have committed, or a value
+  the loader returned that the program then trusted — is not yet explained end
+  to end.
 
 Nothing in this repository has been measured on Apple hardware. Every
 observation behind the above comes from QEMU with an IMPDEF pointer
