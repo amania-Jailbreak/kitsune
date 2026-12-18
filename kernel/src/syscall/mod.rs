@@ -40,6 +40,7 @@ use crate::arch::saved_state::{self, ArmSavedState64};
 
 pub mod bsd;
 pub(crate) mod credentials;
+pub(crate) mod compat_identity;
 pub(crate) mod child;
 pub mod clock;
 pub(crate) mod limits;

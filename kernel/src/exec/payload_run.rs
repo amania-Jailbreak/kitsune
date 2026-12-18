@@ -370,6 +370,7 @@ unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> 
     use crate::syscall::proc;
 
     crate::syscall::credentials::reset_root();
+    crate::syscall::compat_identity::clear(0);
     let quiet = cfg!(feature = "quiet-payload") && !system_initialization;
     if system_initialization {
         proc::begin_system_initialization();
@@ -473,6 +474,7 @@ unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> 
         proc::end_system_initialization();
     }
     crate::syscall::credentials::reset_root();
+    crate::syscall::compat_identity::clear(0);
     teardown();
     status
 }

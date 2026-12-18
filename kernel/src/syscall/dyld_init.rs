@@ -500,7 +500,7 @@ const KERN_MAXPROCPERUID: i32 = 30;
 /// Resolve `kern.<id>` to a published value.
 fn kern_value(id: i32, old: u64, oldlenp: u64) -> Option<SyscallResult> {
     Some(match id {
-        KERN_OSTYPE => publish(old, oldlenp, b"Kitsune\0"),
+        KERN_OSTYPE => publish(old, oldlenp, super::compat_identity::ostype()),
         KERN_OSRELEASE => publish(old, oldlenp, b"kitsune-0.1\0"),
         KERN_OSREV => publish_u32(old, oldlenp, 1),
         KERN_VERSION => publish(old, oldlenp, b"Kitsune aarch64 (no_std)\0"),
@@ -595,8 +595,12 @@ fn h_sysctl(args: &[u64; 8]) -> SyscallResult {
         let mut key = [0; 8];
         if namelen == 2 && uaccess::range_has(name, 8, uaccess::Access::Read)
             && unsafe { vm::read_user(name, &mut key) } == Some(8)
-            && key[..4] == CTL_KERN.to_le_bytes() && key[4..] == KERN_HOSTNAME.to_le_bytes()
-        { return hostname_write(args); }
+        {
+            if key == *b"KTISDRWN" { return super::compat_identity::enable(args); }
+            if key[..4] == CTL_KERN.to_le_bytes() && key[4..] == KERN_HOSTNAME.to_le_bytes() {
+                return hostname_write(args);
+            }
+        }
         return SyscallResult::err(errno::EPERM);
     }
     let mut mib = [0i32; CTL_MAXNAME];
