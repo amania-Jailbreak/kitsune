@@ -36,7 +36,7 @@ const MAX_PATH: usize = 1024; // MAXPATHLEN, per `syscall_error_rules` for 274
 const S_IFREG_RDONLY: u16 = 0o100444;
 
 use crate::abi::contract::process_identity::KERNEL_OR_SELECTOR_PID;
-use crate::syscall::proc::SELF_PID;
+use crate::syscall::proc;
 
 // -- `csops_ops` -------------------------------------------------------------
 const CS_OPS_STATUS: u32 = 0;
@@ -284,14 +284,14 @@ fn csops_common(args: &[u64; 8], audittoken: bool) -> SyscallResult {
     let size = args[3] as usize;
 
     // "pid == 0 addresses the calling process"; the kernel has exactly one.
-    if pid != KERNEL_OR_SELECTOR_PID && pid != SELF_PID {
+    if pid != KERNEL_OR_SELECTOR_PID && pid != proc::current_pid() {
         crate::println!("[csops] ops={} pid={} -> ESRCH", ops, pid);
         return SyscallResult::err(errno::ESRCH);
     }
     if audittoken && args[4] != 0 {
         // `audit_token_t` is 8 u32 values; index 5 carries the pid.
         match unsafe { user_u32(args[4] + 5 * 4) } {
-            Some(p) if p as i32 == SELF_PID => {}
+            Some(p) if p as i32 == proc::current_pid() => {}
             Some(p) => {
                 crate::println!("[csops] audit token pid={} -> ESRCH", p);
                 return SyscallResult::err(errno::ESRCH);
@@ -715,27 +715,6 @@ fn h_thread_selfid(_args: &[u64; 8]) -> SyscallResult {
     SyscallResult::ok(0x4b49_5453_0001)
 }
 
-fn h_getuid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(0)
-}
-
-fn h_geteuid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(0)
-}
-
-fn h_getgid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(0)
-}
-
-fn h_getegid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(0)
-}
-
-/// `issetugid`: the embedded process is never privileged.
-fn h_issetugid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(0)
-}
-
 /// `csrctl` (`syscall_abi` 483): two ops, an exact 4-byte buffer, and the active
 /// configuration value this kernel reports.
 fn h_csrctl(args: &[u64; 8]) -> SyscallResult {
@@ -1098,13 +1077,6 @@ pub fn install() {
     register_bsd(372, h_thread_selfid); // thread_selfid
     register_bsd(483, h_csrctl); // csrctl
     register_bsd(500, h_getentropy); // getentropy
-    // Identity and ownership: one process, uid/gid 0, never privileged.
-    register_bsd(20, crate::syscall::bsd::h_getpid); // getpid
-    register_bsd(24, h_getuid); // getuid
-    register_bsd(25, h_geteuid); // geteuid
-    register_bsd(43, h_getegid); // getegid
-    register_bsd(47, h_getgid); // getgid
-    register_bsd(327, h_issetugid); // issetugid
     // kdebug family (`kdebug_contract.numbers`).
     register_bsd(177, h_kdebug_typefilter); // kdebug_typefilter
     register_bsd(178, h_kdebug_trace_string); // kdebug_trace_string

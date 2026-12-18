@@ -28,13 +28,58 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
-use crate::abi::contract::{signals, status_word};
+use core::sync::atomic::{AtomicBool, Ordering};
 
-/// The identifier of the one process this kernel runs.
-///
-/// `getpid` reports the same value (`syscall::dyld_init`), so a parent and a
-/// child agree on the identifier a status word belongs to.
-pub use crate::abi::contract::process_identity::ORDINARY_PID as SELF_PID;
+use crate::abi::contract::{process_identity, signals, status_word};
+
+/// Deterministic identifier retained for ordinary launches and fixtures.
+pub use process_identity::ORDINARY_PID as SELF_PID;
+
+// The current kernel runs just one task at a time. Scope the additional role
+// to the explicit system-init image, not to every boot payload or its threads.
+static SYSTEM_INITIALIZATION: AtomicBool = AtomicBool::new(false);
+
+pub fn is_system_initialization() -> bool {
+    SYSTEM_INITIALIZATION.load(Ordering::Relaxed)
+}
+
+pub fn current_pid() -> i32 {
+    if is_system_initialization() {
+        process_identity::SYSTEM_INITIALIZATION_PID
+    } else {
+        SELF_PID
+    }
+}
+
+pub fn parent_pid() -> i32 {
+    if is_system_initialization() {
+        process_identity::KERNEL_OR_SELECTOR_PID
+    } else {
+        100
+    }
+}
+
+// Keep the values the assembled kernel already exposed after installing the
+// dynamic bootstrap handlers. No per-task credential or permission model yet.
+pub fn uid() -> u64 {
+    0
+}
+
+pub fn gid() -> u64 {
+    0
+}
+
+/// Install the init role only for the actual EL0 execution window.
+pub fn begin_system_initialization() {
+    reset();
+    SYSTEM_INITIALIZATION.store(true, Ordering::Relaxed);
+}
+
+/// Keep init's completion diagnostic separate from the ordinary wait fixture.
+pub fn end_system_initialization() {
+    SYSTEM_INITIALIZATION.store(false, Ordering::Relaxed);
+    reset();
+}
 
 /// The end of one program, as a parent observes it.
 #[derive(Clone, Copy)]
@@ -138,9 +183,9 @@ pub fn record_signal(signal: i32) -> u32 {
 fn record(word: u32) {
     let st = state();
     st.last = End {
-        pid: SELF_PID,
+        pid: current_pid(),
         word,
-        pending: true,
+        pending: !is_system_initialization(),
     };
     st.ends += 1;
 }
@@ -188,6 +233,9 @@ pub fn collect(pid: i32) -> Result<(i32, u32), i32> {
     use crate::abi::errno;
     if pid < -1 {
         return Err(errno::EINVAL);
+    }
+    if is_system_initialization() {
+        return Err(errno::ECHILD);
     }
     let st = state();
     let end = st.last;

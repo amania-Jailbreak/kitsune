@@ -45,6 +45,7 @@ use crate::vfs;
 
 /// Path preferred as the program to boot when the bundle carries it.
 const PREFERRED_MAIN: &str = "/usr/bin/true";
+const INIT_MAIN: &str = "/sbin/launchd";
 
 /// Render `write!(buf, ...)` and return the written prefix.
 macro_rules! render {
@@ -80,7 +81,10 @@ fn is_executable(bytes: &[u8]) -> bool {
 }
 
 /// `/usr/bin/true` when the bundle has it, else the first staged executable.
-fn choose_main() -> Option<&'static PayloadFile> {
+fn choose_main(system_initialization: bool) -> Option<&'static PayloadFile> {
+    if system_initialization {
+        return payload::entry(INIT_MAIN).filter(|file| is_executable(file.data));
+    }
     if let Some(path) = payload::PAYLOAD_MAIN {
         return payload::entry(path).filter(|file| is_executable(file.data));
     }
@@ -348,16 +352,28 @@ unsafe fn launch_static(
 }
 
 /// Run one bounded, traced EL0 context, report it, and tear the space down.
-unsafe fn execute(label: &str, launch: &Launch) -> i32 {
-    crate::println!(
-        "> payload: trace ceiling {} call(s), {} consecutive unimplemented call(s)",
-        trace::DEFAULT_STEP_LIMIT,
-        trace::DEFAULT_MISSING_LIMIT
-    );
+unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> i32 {
+    use crate::syscall::proc;
+
+    if system_initialization {
+        proc::begin_system_initialization();
+        crate::println!(
+            "[init] entering /sbin/launchd as pid={} ppid={} uid={} gid={}",
+            proc::current_pid(), proc::parent_pid(), proc::uid(), proc::gid(),
+        );
+        crate::println!("[init] residence is not subject to payload trace ceilings");
+        trace::begin_system_initialization();
+    } else {
+        crate::println!(
+            "> payload: trace ceiling {} call(s), {} consecutive unimplemented call(s)",
+            trace::DEFAULT_STEP_LIMIT,
+            trace::DEFAULT_MISSING_LIMIT
+        );
+        trace::begin_payload(trace::DEFAULT_STEP_LIMIT, trace::DEFAULT_MISSING_LIMIT);
+    }
     crate::println!("---------------------------------------------");
     crate::drivers::uart::flush();
 
-    trace::begin_payload(trace::DEFAULT_STEP_LIMIT, trace::DEFAULT_MISSING_LIMIT);
     crate::exception::set_user_fault_recovery(true);
     crate::arch::clear_exit_request();
     crate::arch::run_user(
@@ -380,8 +396,8 @@ unsafe fn execute(label: &str, launch: &Launch) -> i32 {
         "> payload: {} stopped with status {}: {} call(s) traced, {} without a handler, {} EL0 fault(s)",
         label,
         status,
-        calls.bsd_calls + calls.mach_calls + calls.platform_calls,
-        calls.bsd_missing + calls.mach_missing,
+        u64::from(calls.bsd_calls) + u64::from(calls.mach_calls) + u64::from(calls.platform_calls),
+        u64::from(calls.bsd_missing) + u64::from(calls.mach_missing),
         calls.faults
     );
 
@@ -407,6 +423,19 @@ unsafe fn execute(label: &str, launch: &Launch) -> i32 {
         }
     }
 
+    if system_initialization {
+        let end = proc::last_end();
+        if end.pid == proc::current_pid() {
+            crate::println!("[init] /sbin/launchd returned to kernel: pid={} status={:#06x} signal={}",
+                end.pid, end.word, end.signal());
+        } else {
+            crate::println!("[init] /sbin/launchd returned to kernel without a process exit record: status={}", status);
+        }
+        if crate::thread::active() {
+            crate::thread::end_task();
+        }
+        proc::end_system_initialization();
+    }
     teardown();
     status
 }
@@ -484,6 +513,23 @@ pub unsafe fn run() -> i32 {
     crate::println!("---------------------------------------------");
     crate::println!("[payload] external payload VFS (KITSUNE_PAYLOAD_DIR)");
     failed_launch_selftest();
+    if payload::BOOT_INIT {
+        crate::println!("[init] /sbin/launchd deferred until after boot self-tests");
+        return 0;
+    }
+    run_selected(false)
+}
+
+/// Give the configured system initialization image the last EL0 boot slot.
+/// Never fall back to an ordinary executable.
+pub unsafe fn run_system_initialization() {
+    if payload::BOOT_INIT {
+        let status = run_selected(true);
+        crate::println!("[init] stopped (status {}); no restart or child supervisor", status);
+    }
+}
+
+unsafe fn run_selected(system_initialization: bool) -> i32 {
     if payload::is_empty() {
         crate::println!("> payload: no tree staged by this build -> nothing to run");
         return 0;
@@ -494,9 +540,13 @@ pub unsafe fn run() -> i32 {
     }
 
     // ---- 1. which program, and where its bytes come from ----
-    let main_file = match choose_main() {
+    let main_file = match choose_main(system_initialization) {
         Some(f) => f,
         None => {
+            if system_initialization {
+                crate::println!("[init] /sbin/launchd is not a supported staged MH_EXECUTE");
+                return 1;
+            }
             if let Some(path) = payload::PAYLOAD_MAIN {
                 crate::println!("> payload: explicit program {} is not a supported MH_EXECUTE", path);
                 return 1;
@@ -597,5 +647,5 @@ pub unsafe fn run() -> i32 {
     } else {
         main_file.path
     };
-    execute(label, &launch)
+    execute(label, &launch, system_initialization)
 }

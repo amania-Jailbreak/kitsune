@@ -303,7 +303,7 @@ fn h_pthread_kill(args: &[u64; 8]) -> SyscallResult {
     if thread != 0 && !ports::denotes_kind(thread, ports::Kind::ThreadSelf) {
         return SyscallResult::err(errno::ESRCH);
     }
-    raise_on_self(proc::SELF_PID, sig)
+    raise_on_self(proc::current_pid(), sig)
 }
 
 /// The shared body of `kill` and `__pthread_kill`.
@@ -311,7 +311,7 @@ fn raise_on_self(pid: i32, sig: i32) -> SyscallResult {
     // `-1` and `0` select any child, and there is one process, so both select
     // this one; any other identifier names a process that does not exist.
     if pid != crate::abi::contract::process_identity::KERNEL_OR_SELECTOR_PID
-        && pid != -1 && pid != proc::SELF_PID
+        && pid != -1 && pid != proc::current_pid()
     {
         return SyscallResult::err(errno::ESRCH);
     }
@@ -341,7 +341,7 @@ fn raise_on_self(pid: i32, sig: i32) -> SyscallResult {
 }
 
 pub(crate) fn h_getpid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(proc::SELF_PID as u64)
+    SyscallResult::ok(proc::current_pid() as u64)
 }
 
 /// issetugid() — the test program is not setuid.
@@ -350,23 +350,23 @@ fn h_issetugid(_args: &[u64; 8]) -> SyscallResult {
 }
 
 fn h_getuid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(501)
+    SyscallResult::ok(proc::uid())
 }
 
 fn h_geteuid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(501)
+    SyscallResult::ok(proc::uid())
 }
 
 fn h_getgid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(20)
+    SyscallResult::ok(proc::gid())
 }
 
 fn h_getegid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(20)
+    SyscallResult::ok(proc::gid())
 }
 
 fn h_getppid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(100)
+    SyscallResult::ok(proc::parent_pid() as u64)
 }
 
 fn h_gettimeofday(args: &[u64; 8]) -> SyscallResult {
