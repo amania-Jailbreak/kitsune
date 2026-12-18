@@ -1350,6 +1350,173 @@ of absence. `78` is generated from `answered_by_response` (cross-checked against
 the error table of the syscall records) and compared with `abi::errno::ENOSYS` by
 a compile-time assertion.
 
+## G1–G4: the order of a request, the console a run lacked, the premises of a check, and the two ranges a program must never find mapped
+
+`specs/12_page_zero_and_shared_region.jsonl`, the two fields of
+`memory_error_discrimination` that fix how a check observes (`order_observability`
+and `premise_independence`) and `degradation_rule/no_console.console_absence_observation`
+are the records of this round. Each of them says the same thing in a different
+place: a property that is *stated* is not a property that is *observed*, and a
+check that assumes what it tests reports a fault of the system instead of a
+verdict.
+
+### G1 — the order of the five steps, one boundary per pair of runs
+
+A request of the allocate/map family runs (1) decide the target name, (2) read the
+address cell, (3) judge the rest of the request, (4) place the range, (5) write the
+cell back. The kernel already ordered them that way; the check now *observes* it:
+each boundary is decided by two runs of the same request that differ in **one
+argument or one permission**, and the line names the step, not the operation.
+
+| boundary | the pair | what a swapped implementation prints |
+|---|---|---|
+| (1) < (2) | the same refused name with a cell the caller unmapped and with a writable cell | `10` where `0x10000003` is required |
+| (2) < (3) | one unmapped cell, acceptable flags vs one stray bit | the operation's own status instead of the second `10` |
+| (3) < (4) | one unacceptable request at a free fixed base and at a base already mapped | a mapping at the free base, or a changed mapping at the occupied one |
+| (4) < (5) | a writable cell, a read-only cell, and a request that cannot be placed with a cell holding a sentinel | a base in the cell, or a zero, where the caller's value must survive |
+
+The fourth boundary keeps the record's own `limit`: an address space cannot be
+exhausted by a check, so the two directions that remain open are observed (the
+successful run, and the read-only-cell run), plus the "cannot be placed" run whose
+status 3 leaves the cell alone.
+
+### G3 — a premise is an observation, never the answer of the call under test
+
+Every premise of those pairs is a line of its own, and every one of them is
+confirmed by one of two things:
+
+* a **query of the caller's own address space** — `paging::translate`,
+  `vma::find`, the `AP` bits of the leaf (`mm::uaccess::page_access`), which report
+  "no mapping" and "mapped read-only" without asking the call under test anything;
+* the **published second fixed page** (`0xfffff4000`, `mm::commpage`), which is the
+  one premise the record allows a check to use "without a query of the address
+  space" because it needs no set-up step at all.
+
+A premise that does not hold prints `FAIL premise: <name>: <what was seen>` and the
+case that needed it prints `FAIL … not carried out`, with `ok` already false — so a
+broken premise is a red block and never a green one, and the run does not go on to
+an access it only believed safe. Nothing in a premise path dereferences a user
+address directly: the guarded load and store (`mm::uaccess`) refuse before the
+dereference, which is what keeps a broken premise from becoming a kernel fault.
+
+### G2 — the console a run lacked is observed, not assumed
+
+`degradation_rule/no_console` has two questions and they need two kinds of
+evidence. The program's own values (count, error value, exit code) decide whether
+the degradation is *correct*; they cannot decide whether it *happened*, because the
+same values appear in a run whose bytes reached a destination. So the check adds
+the record's three observations:
+
+* the **descriptor-flags query** of call 92 (`fcntl`, `F_GETFD`) on descriptors 1
+  and 2 — an open descriptor answers its flag word (`0`) with the carry clear, and
+  a descriptor that is not open answers `-1` with `EBADF` 9. This also fixed a real
+  behaviour: `sys_fcntl` used to answer `EBADF` for descriptors 0/1/2, which the
+  descriptor contract says are open from the boot;
+* the **destination side of the same program**: the UART sink keeps two taps, a
+  counter of the bytes it accepted and a capture of the first 64, and the check
+  compares the capture with the program's own report byte for byte. A run whose
+  capture begins with the report had a destination; a console-less run's capture is
+  empty;
+* the **run that must not be possible**: a third run on the console-less
+  configuration, after the descriptor query, whose bytes must reach nowhere.
+
+The kernel's own lines are excluded from the verdict by construction: the capture is
+armed around one run and compared with the program's bytes, and the count is only
+used to say whether anything arrived at all.
+
+### G4 — the guard that contains address 0 and the shared region of the artifact
+
+`mm::page_zero` owns the guard. It is reserved — a `VmaKind::Guard` region of
+`0x0..0x4000`, the largest `L3` leaf of the two table geometries the MMU record
+states — at boot and again whenever an address space is created, with no frame and
+no leaf descriptor. It lies below `paging::USER_BASE`, so a system-chosen allocation
+never starts inside it; a fixed request that names it is refused; a release that
+names it is refused; the loader's `__PAGEZERO` is *absorbed* into it by
+`vma::insert`, so the range an image declares is the range that is reserved without
+the second statement failing. No path in the kernel answers a read from the guard:
+the guarded copy helpers refuse it, and an EL0 access traps.
+
+The fault of that access is now recorded, not just printed. `exception::esr`
+decodes the abort syndrome (`FaultKind`: translation or permission and the level;
+`Direction`: read, write or fetch; the width from `SAS` **only while `ISV` is 1**),
+`syscall::trace` keeps `last_fault()` for the check and prints
+
+```
+[trace]   fault record: address=0x… kind=translation direction=read width=not carried (ISV=0) call_in_progress=false ec=36
+```
+
+and `exec::page_zero_run` runs two generated EL0 blocks — `movz x0, #0; ldr w1, [x0]`
+and `movz x0, #0; blr x0` — whose fault must end the context at 139 with the record
+of `stop_point_classification/address_zero_read` row 0 and row 6. Each block would
+pass a code of its own to `exit` if the access completed, so "the program continued"
+is detectable and not assumed.
+
+`mm::shared_region` owns the other range. The base is never a constant a program may
+assume: `shared_region_check_np` (294) asks the module, which answers 0 and writes
+the base into the caller's cell once an image is committed, 12 while only the
+placeholder exists, and **22** when no region is configured — the degradation, which
+is the state this kernel boots in because it carries no shared cache. The
+placeholder is a `VmaKind::Guard` reservation: it translates nothing, a kernel or EL0
+access into it answers no bytes, and nothing commits it lazily. A committed image is
+mapped with its own protection and its content, and an address of the range that no
+image covers still faults.
+
+### Behaviour this round changed
+
+* `sys_fcntl` (92) answers `0` with the carry clear for descriptors 0, 1 and 2
+  (they are open and carry no flag) instead of `EBADF`; every other descriptor still
+  answers `EBADF` unless the embedded file table holds it. This is
+  `descriptor_contract/standard_descriptors` and the observation point of
+  `console_absence_observation`.
+* `shared_region_check_np` (294) delegates to `mm::shared_region`; the two sentinel
+  arguments still answer 0, and every other argument answers 22 while no region is
+  configured — the same value the previous round answered, now with the contract
+  behind it.
+* A read of address 0 now has a *record*: `trace::last_fault()` plus the
+  `[trace] fault record:` line, with the kind, the direction and the width when the
+  architecture carries one.
+
+## Milestone M1 — the spine: threads, exception delivery and port messages
+
+M1 is the first milestone whose subject is the task rather than a single user
+context. Nothing below has been executed: the groups report at boot, and the run
+that decides them belongs to the verification wall (`VERIFY_WALL_C.md`, §7).
+
+| Area | Files | Spec source |
+|---|---|---|
+| Thread table for one task (8 threads), state, wait reason, fault record, the four switch points | `src/thread/mod.rs` | `40_threads_and_scheduling.jsonl/{thread_model,thread_state,per_thread_value,scheduling_contract}` |
+| Per-thread value: saved and restored with the frame on every switch, 0 at creation, never inherited from the creator, readable at EL0 | `src/thread/mod.rs`, `src/arch/vectors.S` (`TPIDRRO_EL0` in the frame) | `per_thread_value` |
+| Port objects, message queues (5), right bookkeeping, message layout, the boot-time layout check against the generated tables | `src/ipc/mod.rs` | `42_port_messaging.jsonl/{struct,constant,right_lifecycle}` |
+| `mach_msg_trap` / `mach_msg_overwrite_trap` / `mach_msg2_trap`: dispositions, rights, blocking with timeout, header rewrite at delivery, "a failed send moves nothing" | `src/ipc/msg.rs`, `src/syscall/m1.rs` | `42_port_messaging.jsonl/{message_transfer,concurrency_contract}` |
+| Bootstrap name → echo service round trip, `mach_port_mod_refs` (19), the thread/task exception port set/clear requests | `src/ipc/service.rs`, `src/syscall/m1.rs`, `src/syscall/ports.rs` | `bootstrap_port_contract`, `control_message` |
+| Exception delivery: kind from `ESR_EL1.ISS`, address and instruction word in the message, thread scope before task scope, status 0 re-executes the instruction, the task ends with the signal in the status word | `src/ipc/exception.rs`, `src/exception/mod.rs` | `41_exception_delivery.jsonl` (whole file) |
+| The six acceptance vectors as self-tests, each with the record's own row identifiers and named premises | `src/exec/m1_run.rs`, generated `m1_threads.bin` / `m1_bootstrap.bin` / `m1_fault.bin` | `43_m1_acceptance.jsonl/test_vector` |
+| Build-time generation and checking: layout arithmetic, `msgh_bits` recomputation, descriptor words, reply identifier, status-word signals, trap index inversion, the gate labels | `build.rs` (`generate_m1_spec`, `generate_m1_programs`) | `43_m1_acceptance.jsonl/regression_gate`, `38_build_conventions.jsonl` |
+
+The three groups M1 adds are `[threads]`, `[messages]` and `[faults]`; the
+regression gate's eleven existing labels are unchanged, and `build.rs` refuses to
+build if one of them stops appearing in `src/`.
+
+### The eighth round: what a check may rest on
+
+The eighth round of verification found eleven places where a check decided something
+other than what it names. Each one is now arranged as the record asks, and the
+arrangement is a build-time check where it can be:
+
+| requirement | where it lives now | record |
+|---|---|---|
+| the fault vector writes its pattern **at** the address the map call returned and reads it back from the same address, and a mismatch is a named premise that stops the rows | `build.rs` (`m1_fault_program`, and the page check that decodes the store/read-back pair), `exec/m1_run.rs` (`fault_premises`) | `test_vector/exception_delivered_and_retried`, step S3 |
+| the vector with no handler sends **no** set request; the build decodes the branch that skips it | `build.rs` (branch decoding), `exec/m1_run.rs` (premise over the program's own record and both scope masks) | `test_vector/fault_without_handler_ends_task`, premise |
+| a fault no scope takes ends the task, and a run that produces no verdict is reported as `FAIL` instead of parking the machine (`thread::QUIESCENT_WORD`) | `thread/mod.rs` (`switch`), `exec/m1_run.rs` (`run_verdict`) | `reading_rule.no_verdict_outcome` |
+| the end of a thread keeps the name of its port as a **dead name**: sends fail, the deallocation still answers 0 once, and names other threads hold are untouched | `syscall/ports.rs` (`mark_dead`, the dead-name right), `ipc/mod.rs` (`thread_end`), `syscall/m1.rs` | `thread_terminate.what_another_thread_observes`, `dead_name_contract/dead_and_absent` |
+| the two identity names are resolved **at receipt**, inside the delivery, and are shown to be live names of the receiving space by two sends the program makes before it answers | `ipc/msg.rs` (`deliver_out` → `note_identity`), `build.rs` (steps H0a/H0b), `exec/m1_run.rs` | `exception_message/raise_message.identity_at_receipt`, row V3-10 |
+| a check places its own pages outside the range it tests | `mm/shared_region.rs` (`own_page`), `exec/m1_run.rs` (`place_pages`) | `where_a_check_places_its_own_pages`, `premise_notes` |
+| the release of an address space leaves the page-zero guard **and** no page of the old program, and the two statements hold in one run | `mm/vma.rs` (`count_placed`), `exec/milestone3b.rs` | `page_zero_contract/address_zero_inaccessible` |
+| the created thread's **first** read of its per-thread value is observed before it installs one | `build.rs` (step C0), `exec/m1_run.rs` (row V1-9) | `per_thread_value/observing_the_initial_value` |
+| a fault at another address fails the premise instead of turning the rows green | `thread/mod.rs` (`note_fault`), `ipc/exception.rs`, `exec/m1_run.rs` | `test_vector/*`, premise "the address does not translate" |
+| the send-once reply right of a request to a system port is spent by its one answer, and both counters are printed | `ipc/mod.rs` (`hold_reply_right`/`spend_reply_right`, `Counters`), `ipc/service.rs` | `control_message.common.reply_rule` |
+| a failed premise names itself and its dependent rows read `not carried out` | `exec/m1_run.rs` (`Judge`, `row!`, `premise!`) | `reading_rule.rows_of_a_failed_premise` |
+
 ## Notes / scope
 
 * The specs state syscall *handler bodies* and the number→handler mapping live in
@@ -1448,6 +1615,28 @@ a compile-time assertion.
   every build for the same reason.
 * The initial stack is 8-byte aligned only (`stack_alignment_rule`): the kernel
   performs no 16-byte rounding, leaving that to the linker after entry.
+* The size of the guard that contains address 0 is not fixed by
+  `page_zero_contract` ("this specification does not fix a size for it"), so this
+  build reserves the largest `L3` leaf of the two table geometries
+  `arm64_mmu_exceptions.jsonl` states (`0x4000`): it contains the page of address 0
+  under either granule, and a `const` assertion in `mm::page_zero` keeps it a whole
+  number of pages, a multiple of both leaves, and below `USER_BASE`.
+* A request that names the guard answers status 1 and not the record's default 3,
+  because the guard lies below `USER_BASE` and that is the family's documented
+  "leaves the usable address range" case. The record allows this reading: a check
+  "must not depend on the value beyond 'the request did not succeed and nothing was
+  mapped there'", and that is what the check requires. A guard that ever reached
+  into the window would answer 3 through the explicit belt in
+  `mm::vm::map_region_guarded`.
+* The command word of the descriptor-flags query is not in `specs/`: the record
+  names the call (92) and its two answers only, so `F_GETFD` (`1`) is taken from the
+  public BSD interface and documented next to the generated constant.
+* `shared_region_bootstrap.returns.EFAULT` is answered only where a base would be
+  written (the committed state). A configured region that does not exist answers 22
+  without touching the caller's cell, which is the branch dyld's fallback depends on.
+* The width of an access in the fault record is reported only when `ISS[24]`
+  (`ISV`) says the syndrome is valid; a translation fault usually does not carry it,
+  and the trace then says `not carried (ISV=0)` instead of inventing a size.
 
 ## Licence
 

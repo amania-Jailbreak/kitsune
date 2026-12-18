@@ -40,7 +40,9 @@
 
 pub mod dyld;
 pub mod images;
+pub mod m1_run;
 pub mod milestone3b;
+pub mod page_zero_run;
 pub mod pauth_lr_run;
 pub mod payload;
 pub mod payload_run;
@@ -642,5 +644,15 @@ pub unsafe fn release_address_space() -> (usize, usize) {
     let released = crate::mm::paging::release_user_space();
     vma::reset();
     images::reset();
+    // The page that contains address 0 is reserved again for the address space that
+    // follows: `page_zero_contract/address_zero_inaccessible`, duty "reserve, do
+    // not map" and "the guard is present before the program's first instruction".
+    // Nothing is mapped here and no frame is taken; the range is recorded so the
+    // placement search cannot hand it out.
+    let _ = crate::mm::page_zero::reserve();
+    // The shared region of a fresh address space is not mapped either: an image
+    // configures it when it needs it, and this kernel carries no shared cache
+    // (`shared_region_contract/degradation`: the query answers 22 and maps nothing).
+    crate::mm::shared_region::reset();
     released
 }

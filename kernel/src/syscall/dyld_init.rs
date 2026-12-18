@@ -274,12 +274,37 @@ fn h_close(args: &[u64; 8]) -> SyscallResult {
 
 fn h_fcntl(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
+    let cmd = args[1] as i32;
+    // `degradation_rule/no_console.console_absence_observation`: the descriptor
+    // flags query of this call "on descriptor 1 and on descriptor 2, which
+    // transfers no bytes: -1 in the return register with the error value 9 for a
+    // descriptor that is not open, and the descriptor's flag word with the carry
+    // flag clear for one that is open (0 when no flag is set)". The three standard
+    // descriptors are open from the start (`descriptor_contract/
+    // standard_descriptors`, `boot_program_rule`) and carry no flag, so the query
+    // answers 0 for them and 9 for every other descriptor this kernel does not
+    // hold open.
+    if matches!(fd, 0 | 1 | 2) {
+        // F_GETFD (1) reads the flag word, F_SETFD (2) sets it from the third
+        // argument. Nothing in this kernel can be set on a console descriptor, so
+        // the setter accepts the call and changes nothing — the flag word stays 0
+        // and a later query still reports 0.
+        let _ = args[2];
+        return match cmd {
+            c if c == crate::abi::contract::console::F_GETFD => {
+                SyscallResult::ok(crate::abi::contract::console::OPEN_FLAGS)
+            }
+            // F_SETFD (2) would set the flag word; no flag of this kernel can be
+            // set on a console descriptor, so the call is accepted and the word
+            // stays 0.
+            _ => SyscallResult::ok(0),
+        };
+    }
     if vfs::size(fd).is_err() {
         return SyscallResult::err(errno::EBADF);
     }
-    // Descriptors carry no flags in this kernel: every command is a no-op that
-    // reports success.
-    let _ = args[1];
+    // Descriptors of the embedded file table carry no flags: every command is a
+    // no-op that reports success.
     SyscallResult::ok(0)
 }
 
@@ -809,28 +834,59 @@ fn h_sysctlbyname(args: &[u64; 8]) -> SyscallResult {
 // ---------------------------------------------------------------------------
 // miscellaneous bootstrap calls
 // ---------------------------------------------------------------------------
-/// `shared_region_check_np` (`syscall_abi` 294).
+/// `shared_region_check_np` (`syscall_abi` 294) — the bootstrap query of the
+/// shared region.
 ///
-/// A kernel with no shared cache answers exactly like a macOS kernel whose cache
-/// is not configured: `EINVAL`, which is what makes dyld fall back to mapping
-/// individual dylibs. The two sentinel argument values are answered first.
+/// `shared_region_contract/base_and_unmapped_access`: "a program obtains the base
+/// from the bootstrap query of the shared region … A program that assumes
+/// 0x180000000 instead of asking contradicts this record even when the value it
+/// assumed happens to be right". The answer therefore comes from
+/// [`crate::mm::shared_region`] and from nowhere else:
+///
+/// | state of the region | answer |
+/// |---|---|
+/// | no region configured (this kernel carries no shared cache) | 22 (`EINVAL`), and nothing is mapped at any base it could report |
+/// | reserved but empty | 12 (`ENOMEM`) |
+/// | committed images | 0, with the base written to the caller's 64-bit cell |
+/// | the caller's cell cannot be written | 14 (`EFAULT`) |
+///
+/// The two sentinel argument values are answered first, as
+/// `shared_region_bootstrap` states: `-1` forbids any further `map_with_linking`
+/// use and answers 0, and 0 drops the region reference and answers 0. Neither of
+/// them is a base and neither of them maps anything.
 fn h_shared_region_check_np(args: &[u64; 8]) -> SyscallResult {
     let start_address = args[0];
-    if start_address == u64::MAX {
-        // "forbids any further map_with_linking use in that process; returns 0".
-        crate::println!("[dyld] shared_region_check_np(0xffffffffffffffff) -> 0 (map_with_linking forbidden)");
-        return SyscallResult::ok(0);
+    match unsafe { crate::mm::shared_region::query(start_address) } {
+        Ok(0) if start_address == u64::MAX => {
+            crate::println!("[dyld] shared_region_check_np(0xffffffffffffffff) -> 0 (map_with_linking forbidden)");
+            SyscallResult::ok(0)
+        }
+        Ok(0) if start_address == 0 => {
+            crate::println!("[dyld] shared_region_check_np(0) -> 0 (shared region reference dropped)");
+            SyscallResult::ok(0)
+        }
+        Ok(base) => {
+            crate::println!(
+                "[dyld] shared_region_check_np({:#x}) -> 0, base {:#x} (written to the caller's cell)",
+                start_address,
+                base
+            );
+            SyscallResult::ok(0)
+        }
+        Err(e) => {
+            crate::println!(
+                "[dyld] shared_region_check_np({:#x}) -> errno {} ({}), nothing mapped at any base",
+                start_address,
+                e,
+                match e {
+                    crate::mm::shared_region::ERRNO_NOT_CONFIGURED => "no shared region configured",
+                    crate::mm::shared_region::ERRNO_EMPTY => "region empty or incomplete",
+                    _ => "the cell is not a valid user address",
+                }
+            );
+            SyscallResult::err(e)
+        }
     }
-    if start_address == 0 {
-        // "notifies already-unmapped and drops the reference; returns 0".
-        crate::println!("[dyld] shared_region_check_np(0) -> 0 (shared region reference dropped)");
-        return SyscallResult::ok(0);
-    }
-    if !uaccess::validate_user_buffer(start_address, 8) {
-        return SyscallResult::err(errno::EFAULT);
-    }
-    crate::println!("[dyld] shared_region_check_np -> EINVAL (no shared cache configured)");
-    SyscallResult::err(errno::EINVAL)
 }
 
 fn h_bsdthread_register(args: &[u64; 8]) -> SyscallResult {

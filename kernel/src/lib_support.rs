@@ -125,6 +125,9 @@ pub extern "C" fn kernel_main() -> ! {
     syscall::mach::install_demo_handlers();
     // Milestone 3A: the surface a dynamic linker bootstraps through.
     syscall::dyld_init::install();
+    // The calls and the traps of milestone M1 (threads, port rights and the
+    // message trap) are registered last, so the paths they replace are theirs.
+    syscall::m1::install();
     syscall::selftest();
     syscall::dispatch_selftest();
 
@@ -141,6 +144,12 @@ pub extern "C" fn kernel_main() -> ! {
     uart::flush();
     unsafe { crate::mm::init_mmu() };
     println!("[mm] MMU enabled. TCR_EL1 set, VBAR still {:#x}.", cpu::read_vbar_el1());
+    // The page that contains address 0 is reserved as soon as there is an address
+    // space to reserve it in, and before any program's first instruction
+    // (`page_zero_contract/address_zero_inaccessible`: "the guard is present before
+    // the program's first instruction"; duty "reserve, do not map"). Nothing is mapped
+    // and no frame is taken.
+    let _ = crate::mm::page_zero::reserve();
 
     // 7. Mach VM helpers + the Mach-trap reply path (needs the MMU up), then
     //    the BSD VM syscall handlers through the real dispatcher.
@@ -243,15 +252,34 @@ pub extern "C" fn kernel_main() -> ! {
     //      and the report path with the end of a process
     //      (`30_report_and_exit.jsonl`, D3). Each prints one PASS/FAIL line.
     //
-    //      They run after 3B because the case "the range exists but its address
-    //      cell cannot be written" needs a page that the kernel may read and may
-    //      not write, and the second published commpage page is exactly that: it
-    //      is installed by 3B and refused to the kernel's write path.
+    //      The `[vm-contract]` block installs the two published commpage pages
+    //      itself if the address space does not hold them, because one of its cases
+    //      uses the second page as a read-only cell that needs no set-up step of
+    //      its own; the pages are not evidence for anything, the premise line of
+    //      that block is.
     println!();
+    // The two ranges a program must never find mapped by accident
+    // (`12_page_zero_and_shared_region.jsonl`): the guard that contains address 0
+    // and the shared region of the target artifact. Both blocks are bookkeeping and
+    // address-space queries; neither runs a program.
+    unsafe { let _ = crate::exec::release_address_space(); }
+    let page_zero_ok = unsafe { crate::mm::page_zero::selftest() };
+    let shared_region_ok = unsafe { crate::mm::shared_region::selftest() };
+    // The stop a read of address 0 produces, observed through the record the fault
+    // path leaves behind (`stop_point_classification/address_zero_read`).
+    unsafe { let _ = crate::exec::release_address_space(); }
+    let page_zero_fault_ok = unsafe { crate::exec::page_zero_run::run() };
     let status_word_ok = syscall::proc::selftest();
     let vm_contract_ok = unsafe { syscall::vm_contract::selftest() };
     let report_contract_ok = unsafe { syscall::report_contract::selftest() };
-    let _ = (status_word_ok, vm_contract_ok, report_contract_ok);
+    let _ = (
+        status_word_ok,
+        vm_contract_ok,
+        report_contract_ok,
+        page_zero_ok,
+        shared_region_ok,
+        page_zero_fault_ok,
+    );
 
     // 11b. FEAT_PAuth_LR: the six link-register authentication forms, which a
     //      core without the feature reports as undefined instructions, are run
@@ -288,6 +316,16 @@ pub extern "C" fn kernel_main() -> ! {
     let ec0_ok = unsafe { crate::exec::undefined_run::run() };
     uart::flush();
     let _ = ec0_ok;
+
+    // 11d. Milestone M1: the execution spine. The six acceptance vectors of
+    //      `43_m1_acceptance.jsonl` run at EL0 - two threads of one task and the
+    //      per-thread value, one round trip through the bootstrap service, and the
+    //      four fault vectors - and each of the three groups prints one verdict
+    //      line.
+    println!();
+    let m1_ok = unsafe { crate::exec::m1_run::run() };
+    uart::flush();
+    let _ = m1_ok;
 
     // 12. External payload: when the build was pointed at a tree with
     //     `KITSUNE_PAYLOAD_DIR`, boot its executable through the payload VFS

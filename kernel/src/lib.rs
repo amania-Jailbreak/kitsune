@@ -21,9 +21,11 @@ pub mod boot;
 pub mod drivers;
 pub mod exception;
 pub mod exec;
+pub mod ipc;
 pub mod kmod;
 pub mod macho;
 pub mod mm;
 pub mod syscall;
+pub mod thread;
 
 pub use lib_support::{kernel_main, panic_handler_impl};

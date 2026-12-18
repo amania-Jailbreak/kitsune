@@ -97,6 +97,17 @@ pub fn exception_count() -> u64 {
 
 /// The C-ABI entry point invoked from `exc_common` in vectors.S.
 ///
+/// Two things happen around [`handle_exception`] once a task is registered
+/// (`crate::thread::active`):
+///
+/// * a fault of the two abort classes from EL0 is delivered to the registered
+///   exception port instead of the fatal path
+///   (`41_exception_delivery.jsonl/fault_kind_map/abort_to_exception`);
+/// * the frame on its way back to EL0 is handed to
+///   [`crate::thread::on_exception_return`], which is where a switch happens —
+///   the only place, because a switch may only occur at one of the switch points
+///   of `40_threads_and_scheduling.jsonl/scheduling_contract/switch_points_and_order`.
+///
 /// # Safety
 /// Called only from the vector table with a valid frame pointer.
 #[no_mangle]
@@ -106,7 +117,27 @@ pub unsafe extern "C" fn rust_exception_handler(
     origin: u32,
 ) {
     EXCEPTION_COUNT += 1;
-    let frame = &mut *frame;
+    let f = &mut *frame;
+    handle_exception(f, kind, origin);
+
+    // The exit path of the vector code takes no frame: a task that ended has
+    // already asked for the hand-off, and nothing may run after it.
+    if crate::arch::exit_requested() {
+        return;
+    }
+    // A switch is a lower-EL (EL0) event here: the frame of an interrupted kernel
+    // context is never replaced.
+    let origin = ExceptionOrigin::from_idx(origin as usize);
+    if origin_is_lower(origin) && crate::thread::active() {
+        crate::thread::on_exception_return(f);
+    }
+}
+
+/// The body of one exception, before the frame goes back to its context.
+///
+/// # Safety
+/// `frame` must be the frame the vector code built.
+unsafe fn handle_exception(frame: &mut ArmSavedState64, kind: u32, origin: u32) {
     // Capture syndrome/return state that the assembly saved into the frame and
     // fresh system registers (both should agree; the frame is authoritative
     // for the interrupted context).
@@ -146,6 +177,18 @@ pub unsafe extern "C" fn rust_exception_handler(
                     crate::syscall::trace::undefined_emulated(&consumed);
                     return;
                 }
+            }
+            // M1: an abort from EL0 is delivered to the registered exception port
+            // (`41_exception_delivery.jsonl`). The two classes are the ones the
+            // record routes; every other class keeps the record it already has.
+            if is_user && crate::thread::active() && is_lower_el_abort(ec) {
+                let kind = crate::ipc::exception::kind_of(esr::iss(frame.esr));
+                let insn = crate::ipc::exception::instruction_word(frame.pc);
+                crate::ipc::exception::deliver_fault(frame, kind, frame.far, insn);
+                // Delivered: the faulting thread is blocked and waits for the
+                // answer. Not delivered: the task has ended and the hand-off is
+                // requested. Either way this instruction does not run again.
+                return;
             }
             // Probe mode: an EL0 abort is recorded and the faulting instruction
             // is skipped, so a test can prove that a range is unmapped without

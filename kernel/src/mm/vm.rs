@@ -444,6 +444,21 @@ pub unsafe fn map_region_guarded(
             if let Window::Refused(r) = commpage::fixed_map(base, end) {
                 return Err(VmError::refused(r));
             }
+            // The guard that contains address 0 is refused by the same rule: "a
+            // request of the program that would place a mapping over any byte of
+            // the guard does not succeed and creates no mapping"
+            // (`page_zero_contract/address_zero_inaccessible`,
+            // `a_program_that_maps_there`). The guard lies below `USER_BASE`, so
+            // such a request is already the "leaves the usable address range"
+            // case above; this test is the belt for a guard whose range ever
+            // reaches into the user window, and it names the guard's own status
+            // rather than the address rule's.
+            if crate::mm::page_zero::names(base, end) {
+                return Err(VmError::with_status(
+                    errno::ENOMEM,
+                    crate::mm::page_zero::refusal_status(),
+                ));
+            }
             // The outer reserved region around the window is the kernel's own; a
             // fixed request that lands on one of its recorded ranges is refused
             // with the argument error, which is outside the window rule.

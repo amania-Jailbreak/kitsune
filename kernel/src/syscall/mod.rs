@@ -40,6 +40,7 @@ use crate::arch::saved_state::{self, ArmSavedState64};
 
 pub mod bsd;
 pub mod dyld_init;
+pub mod m1;
 pub mod mach;
 pub mod platform;
 pub mod mach_vm;
@@ -266,6 +267,10 @@ pub fn has_mach(index: u32) -> bool {
 /// carry alone and writes only `x0`.
 pub fn dispatch_from_frame(frame: &mut ArmSavedState64, route: Route) {
     let elr = frame.pc;
+    // A call that blocks parks the calling thread through this pointer, so the
+    // frame of the running context has to be reachable while the call runs
+    // (`40_threads_and_scheduling.jsonl/scheduling_contract/switch_points_and_order`).
+    unsafe { crate::thread::set_dispatch_frame(frame as *mut ArmSavedState64) };
 
     match route {
         Route::Bsd { number, arg_base } => {
@@ -331,6 +336,7 @@ pub fn dispatch_from_frame(frame: &mut ArmSavedState64, route: Route) {
             trace::record_platform(elr, &applied);
         }
     }
+    unsafe { crate::thread::set_dispatch_frame(core::ptr::null_mut()) };
     // A bounded payload trace ends the user context once a ceiling is crossed:
     // the vector code unwinds to the launcher instead of eret'ing back.
     if let Some(status) = trace::take_stop_reason() {

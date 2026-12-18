@@ -620,6 +620,23 @@ fn first_number(s: &str) -> Option<u64> {
     None
 }
 
+/// The first decimal number inside parentheses in `s`.
+///
+/// Several records state an architectural number next to its meaning — "ESR_EL1
+/// EC = 0b100100 (36): a data abort", "the descriptor call (92)" — and the value
+/// in parentheses is the decimal one a check compares against. Reading it here
+/// keeps the number out of the checker.
+fn parenthesised_number(s: &str) -> Option<u64> {
+    let open = s.find('(')? + 1;
+    let rest = &s[open..];
+    let close = rest.find(')')?;
+    let inner = rest[..close].trim();
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    inner.parse().ok()
+}
+
 // ---------------------------------------------------------------------------
 // A small JSON reader for the structured fields of a specification
 // ---------------------------------------------------------------------------
@@ -1241,6 +1258,13 @@ fn generate_vm_report_spec(out_dir: &Path, commpage_ro_base: u64) {
     let vm = spec_records("mach_ipc_vm.jsonl");
     let report = spec_records("30_report_and_exit.jsonl");
     let bsd = spec_records("bsd_syscalls_extended.jsonl");
+    // The guard around address 0 and the shared region of the artifact, plus the
+    // two bounds the artifact metadata records. They are read here because the
+    // numbers they state are emitted into the same generated module as the
+    // placement and the report path.
+    let page_zero = spec_records("12_page_zero_and_shared_region.jsonl");
+    let artifact = spec_records("00_artifact_metadata.jsonl");
+    let mmu = spec_records("arm64_mmu_exceptions.jsonl");
 
     // ---- vm_flag_set/vm_flags: one bit selects the placement ----
     let flags = record_named(&vm, "vm_flag_set", "vm_flags");
@@ -1813,6 +1837,31 @@ fn generate_vm_report_spec(out_dir: &Path, commpage_ro_base: u64) {
             .any(|f| f.contains("end the process because the destination is absent")),
         "no_console must forbid ending the process because the destination is absent"
     );
+    // `console_absence_observation/how_the_observation_is_shown_to_be_live`: the check
+    // that judges the degradation must also show that its observation of the destination
+    // can report the opposite value, or the observation decides nothing. The reference
+    // run of `[report]` is that demonstration; the record has to keep asking for one.
+    let observation = no_console
+        .get("console_absence_observation")
+        .expect("no_console.console_absence_observation");
+    let live = observation
+        .get("how_the_observation_is_shown_to_be_live")
+        .expect("console_absence_observation.how_the_observation_is_shown_to_be_live");
+    assert_eq!(
+        live.get("two_admitted_demonstrations")
+            .and_then(Json::as_arr)
+            .expect("how_the_observation_is_shown_to_be_live.two_admitted_demonstrations")
+            .len(),
+        2,
+        "the record must still admit exactly two demonstrations of a live observation"
+    );
+    assert!(
+        !live.get("must_not")
+            .and_then(Json::as_arr)
+            .expect("how_the_observation_is_shown_to_be_live.must_not")
+            .is_empty(),
+        "the record must still forbid what does not count as a demonstration"
+    );
 
     // ---- vm_target_name_acceptance/task_target_denotation ----
     //
@@ -2157,6 +2206,378 @@ fn generate_vm_report_spec(out_dir: &Path, commpage_ro_base: u64) {
         "the same program must stay the check on both sides"
     );
 
+    // ---- degradation_rule/no_console.console_absence_observation ----
+    //
+    // The values a program receives are the *same* in a console-less run and in a
+    // run whose bytes reached a destination (`verdict_split`), so the question
+    // "was the degradation in force" needs a second observation. The record names
+    // three of them and puts the configuration switch off-limits as evidence. The
+    // checks below keep all of that in place; the numbers the run side compares
+    // against are emitted further down.
+    let absence = no_console
+        .get("console_absence_observation")
+        .expect("no_console.console_absence_observation");
+    let absence_requirement = spec_text(absence, &["requirement"]);
+    assert!(
+        absence_requirement.contains("separately")
+            && absence_requirement.contains("must be reported as FAIL"),
+        "the console-less run must be observed separately, and a run with a destination must be a FAIL"
+    );
+    let absence_observations = absence
+        .get("observations")
+        .and_then(Json::as_arr)
+        .expect("console_absence_observation.observations");
+    assert_eq!(
+        absence_observations.len(),
+        3,
+        "the three observations of the console-absence check"
+    );
+    let point = |i: usize| -> String { spec_text(&absence_observations[i], &["point"]) };
+    assert_eq!(point(0), "the attributes of the descriptors");
+    assert_eq!(point(1), "the destination side of the same program");
+    assert_eq!(point(2), "the run that must not be possible");
+    // The descriptor-flags query is the first observation, and it is the *call*
+    // 92 with the flag word as its answer.
+    let descriptor_query = spec_text(&absence_observations[0], &["how"]);
+    assert!(
+        descriptor_query.contains("(92)")
+            && descriptor_query.contains("error value 9")
+            && descriptor_query.contains("carry flag clear"),
+        "the descriptor-flags query of call 92 must stay the observation of the descriptors"
+    );
+    // The call number and the error value the observation names, read out of the
+    // record and cross-checked against the error table.
+    let console_call = parenthesised_number(&descriptor_query)
+        .unwrap_or_else(|| panic!("the descriptor-flags query names no call number"));
+    assert_eq!(console_call, 92, "the descriptor-flags query is call 92");
+    let ebadf = spec_u64(errno_table, &["values", "EBADF"]);
+    assert_eq!(ebadf, 9, "a descriptor that is not open answers EBADF 9");
+    assert!(
+        spec_text(&absence_observations[0], &["reads"]).contains("decides nothing by itself"),
+        "an open descriptor must decide nothing by itself: a sink that discards keeps both open"
+    );
+    // The destination side is the same program run twice, and the bytes that
+    // arrive are the program's own report, not a message of the system.
+    let destination_side = spec_text(&absence_observations[1], &["how"]);
+    assert!(
+        destination_side.contains("run twice") && destination_side.contains("same bytes"),
+        "the destination side must be the same program and the same bytes, run twice"
+    );
+    assert!(
+        spec_text(&absence_observations[1], &["why_it_is_not_a_system_side_log"])
+            .contains("not a message the system writes about itself"),
+        "the destination observation must stay the program's own report"
+    );
+    let absence_table = absence
+        .get("table")
+        .and_then(Json::as_arr)
+        .expect("console_absence_observation.table");
+    assert_eq!(
+        absence_table.len(),
+        5,
+        "the five rows of the console-absence table"
+    );
+    assert_eq!(
+        spec_text(&absence_table[0], &["destination observation"]),
+        "the bytes arrive"
+    );
+    assert!(
+        spec_text(&absence_table[0], &["verdict"]).starts_with("reference run"),
+        "the first row is the reference run that shows the destination can be seen"
+    );
+    assert_eq!(
+        spec_text(&absence_table[1], &["destination observation"]),
+        "no bytes arrive anywhere"
+    );
+    assert!(
+        spec_text(&absence_table[1], &["verdict"]).starts_with("PASS"),
+        "the discard row is a PASS"
+    );
+    assert!(
+        spec_text(&absence_table[2], &["verdict"]).starts_with("FAIL")
+            && spec_text(&absence_table[2], &["verdict"]).contains("only the destination observation separates"),
+        "a run whose bytes reached a destination is a FAIL, and only the destination observation separates it from the reference row"
+    );
+    assert!(
+        spec_text(&absence_table[3], &["write answer"]).contains("error value 9")
+            && spec_text(&absence_table[3], &["verdict"]).starts_with("PASS"),
+        "a descriptor that was never opened is the first permitted branch and a PASS"
+    );
+    assert!(
+        spec_text(&absence_table[4], &["write answer"]).contains("78")
+            && spec_text(&absence_table[4], &["verdict"]).starts_with("FAIL"),
+        "an answer of 78 is a FAIL of the report path"
+    );
+    assert!(
+        spec_text(absence, &["verdict_split"]).contains("two kinds of evidence for two questions"),
+        "the two questions of the table must stay separate"
+    );
+    assert!(
+        spec_text(
+            absence,
+            &["the_configuration_switch_is_not_the_observation"]
+        )
+        .contains("is not an observation"),
+        "a switch or a build option must never be the observation that the console is absent"
+    );
+    let unobservable = spec_text(absence, &["when_the_observation_cannot_be_made"]);
+    assert!(
+        unobservable.contains("FAIL") && unobservable.contains("not a pass and not a skip"),
+        "an unobservable destination side must be a FAIL, never a pass or a skip"
+    );
+    assert!(
+        spec_text(absence, &["premise_rule"]).contains("premise is confirmed by an observation that is not the call under test"),
+        "the two premises of this check follow premise_independence"
+    );
+    assert!(
+        spec_text(absence, &["same_program_in_every_row"]).contains("one program is the check in every row"),
+        "one program must be the check in every row of the table"
+    );
+    let absence_must_not = absence
+        .get("must_not")
+        .and_then(Json::as_arr)
+        .expect("console_absence_observation.must_not");
+    assert_eq!(absence_must_not.len(), 5, "the five exclusions of the absence check");
+    for needle in [
+        "nothing observed whether a destination existed",
+        "switch, a build option",
+        "message the system writes about the run",
+        "bytes reached a destination",
+        "unobservable destination side",
+    ] {
+        assert!(
+            absence_must_not
+                .iter()
+                .any(|v| v.as_str().map(|s| s.contains(needle)).unwrap_or(false)),
+            "console_absence_observation.must_not must still exclude {needle:?}"
+        );
+    }
+
+    // ---- memory_error_discrimination: the order, and the premises ----
+    //
+    // `order_observability`: each of the four boundaries must be decidable by two
+    // runs that differ in one argument or in one permission, the swapped answer
+    // of the first one is the value 10, and the order may not be read from a trace
+    // the system writes about itself.
+    let order = discrimination
+        .get("order_observability")
+        .expect("memory_error_discrimination.order_observability");
+    let order_rule = spec_text(order, &["requirement"]);
+    assert!(
+        order_rule.contains("observable on its own")
+            && order_rule.contains("reports as FAIL")
+            && order_rule.contains("may rest on the stated order alone"),
+        "an order that is stated but not observable must stay a defect"
+    );
+    let boundaries = order
+        .get("boundaries")
+        .and_then(Json::as_arr)
+        .expect("order_observability.boundaries");
+    assert_eq!(boundaries.len(), 4, "the four boundaries of the order");
+    for row in boundaries {
+        // Each boundary states the same five parts; a row that lost one could not
+        // be carried out by a pair of runs.
+        for key in [
+            "boundary",
+            "stimulus",
+            "conforming_answer",
+            "swapped_answer",
+            "verdict_rule",
+        ] {
+            let text = spec_text(row, &[key]);
+            assert!(!text.is_empty(), "a boundary lost its {key}");
+        }
+    }
+    // Boundary (1) < (2): a refused name with an unreadable cell answers the
+    // invalid-destination value, and an implementation that read the cell first
+    // would answer 10. The two numbers are the pair the check compares.
+    let name_boundary = spec_text(&boundaries[0], &["boundary"]);
+    assert!(
+        name_boundary.contains("the target name is decided before the address cell is read"),
+        "the first boundary must still be step (1) before step (2)"
+    );
+    let name_stimulus = spec_text(&boundaries[0], &["stimulus"]);
+    assert!(
+        name_stimulus.contains("must be refused") && name_stimulus.contains("unreadable"),
+        "the first boundary must be decided by a refused name and an unreadable cell"
+    );
+    let name_conforming = spec_text(&boundaries[0], &["conforming_answer"]);
+    let name_conforming_value = hex_prefix(&name_conforming)
+        .unwrap_or_else(|| panic!("the first boundary names no conforming value"));
+    assert_eq!(
+        name_conforming_value, st_bad_target,
+        "the conforming answer of the first boundary must be the invalid-destination value"
+    );
+    let name_swapped = spec_text(&boundaries[0], &["swapped_answer"]);
+    let name_swapped_status = first_number(&name_swapped)
+        .unwrap_or_else(|| panic!("the first boundary names no swapped status"));
+    assert_eq!(
+        name_swapped_status, st_cell_unreadable,
+        "a system that read the cell before judging the name would answer the memory error"
+    );
+    assert!(
+        spec_text(&boundaries[0], &["verdict_rule"]).contains("fails it"),
+        "the first boundary must state which answer fails"
+    );
+    // Boundary (2) < (3): two equal memory errors.
+    let cell_boundary = spec_text(&boundaries[1], &["boundary"]);
+    assert!(
+        cell_boundary.contains("the cell is read before the rest of the request is judged"),
+        "the second boundary must still be step (2) before step (3)"
+    );
+    assert!(
+        spec_text(&boundaries[1], &["conforming_answer"]).contains("10 for both runs"),
+        "an unreadable cell must answer the memory error for both requests"
+    );
+    // Boundary (3) < (4): a judged-unacceptable request places nothing, and a
+    // query of the address space is what shows it.
+    let judge_boundary = spec_text(&boundaries[2], &["boundary"]);
+    assert!(
+        judge_boundary.contains("a request that is judged unacceptable places nothing"),
+        "the third boundary must still be step (3) before step (4)"
+    );
+    assert!(
+        spec_text(&boundaries[2], &["verdict_rule"]).contains("A placement left behind fails it"),
+        "a placement left behind must fail the third boundary whatever the status was"
+    );
+    // Boundary (4) < (5): the cell is written only after the range exists.
+    let write_boundary = spec_text(&boundaries[3], &["boundary"]);
+    assert!(
+        write_boundary.contains("the address cell is written only after the range exists"),
+        "the fourth boundary must still be step (4) before step (5)"
+    );
+    assert!(
+        spec_text(&boundaries[3], &["verdict_rule"]).contains("an unchanged cell passes this boundary"),
+        "an unchanged cell must pass the fourth boundary"
+    );
+    assert!(
+        spec_text(&boundaries[3], &["limit"]).contains("partly observed"),
+        "the limit of the fourth boundary must stay stated"
+    );
+    assert!(
+        spec_text(order, &["one_boundary_per_pair"]).contains("two runs of the same request that differ in one argument or in one permission"),
+        "each boundary must stay decided by two runs that differ in one argument or one permission"
+    );
+    assert!(
+        spec_text(order, &["structure_is_not_judged"]).contains("satisfies this record"),
+        "the structure of an implementation must stay unjudged"
+    );
+    let channel = spec_text(order, &["observation_channel"]);
+    assert!(
+        channel.contains("queries of its own address space")
+            && channel.contains("not through a trace the system writes about itself"),
+        "the order must stay observable through answers and address-space queries"
+    );
+    let order_must_not = order
+        .get("must_not")
+        .and_then(Json::as_arr)
+        .expect("order_observability.must_not");
+    assert_eq!(order_must_not.len(), 3, "the three exclusions of the order");
+    for needle in [
+        "must be refused with 10 while the cell is unreadable",
+        "must not require a trace",
+        "must not treat a step that no run can observe as satisfied",
+    ] {
+        assert!(
+            order_must_not
+                .iter()
+                .any(|v| v.as_str().map(|s| s.contains(needle)).unwrap_or(false)),
+            "order_observability.must_not must still exclude {needle:?}"
+        );
+    }
+
+    // `premise_independence`: a premise is established by an observation that is
+    // not the call under test, a broken premise is a FAIL naming it, and a check
+    // may not place a premise where its failure would be a crash.
+    let premise = discrimination
+        .get("premise_independence")
+        .expect("memory_error_discrimination.premise_independence");
+    assert!(
+        spec_text(premise, &["rule"]).contains("established by an observation and not by the answer of the call"),
+        "a premise must be established by an observation, never by the answer of the call under test"
+    );
+    let observations = premise
+        .get("independent_observations")
+        .and_then(Json::as_arr)
+        .expect("premise_independence.independent_observations");
+    assert_eq!(observations.len(), 5, "the five premises the record names");
+    let premise_of = |i: usize| -> String { spec_text(&observations[i], &["premise"]) };
+    let confirmed_of = |i: usize| -> String { spec_text(&observations[i], &["confirmed_by"]) };
+    assert!(
+        premise_of(0).contains("not mapped, or is mapped without read access"),
+        "the first premise is the unreadable cell"
+    );
+    assert!(
+        confirmed_of(0).contains("query of the caller's own address space")
+            && confirmed_of(0).contains("not from the return value"),
+        "the unreadable cell must be confirmed by a query, not by the return value"
+    );
+    assert!(
+        premise_of(1).contains("readable and has no write access"),
+        "the second premise is the read-only cell"
+    );
+    assert!(
+        confirmed_of(1).contains("protection field"),
+        "the read-only cell must be confirmed on the protection of the mapping"
+    );
+    assert!(
+        premise_of(2).contains("free, or is occupied"),
+        "the third premise is the state of a fixed base"
+    );
+    assert!(
+        premise_of(3).contains("second fixed user page")
+            && confirmed_of(3).contains("needs no set-up step of its own"),
+        "the fourth premise is the published fixed page, and it needs no set-up"
+    );
+    assert!(
+        premise_of(4).contains("denotes the calling task"),
+        "the fifth premise is the target name"
+    );
+    let premise_failure = premise
+        .get("premise_failure")
+        .expect("premise_independence.premise_failure");
+    let failure_verdict = spec_text(premise_failure, &["verdict"]);
+    assert!(
+        failure_verdict.contains("FAIL") && failure_verdict.contains("naming the premise"),
+        "a premise that does not hold must be a FAIL that names it"
+    );
+    assert!(
+        spec_text(premise_failure, &["not_a_behaviour_verdict"]).contains("never as a pass, a skip"),
+        "a broken premise must never be counted as a pass or a skip"
+    );
+    assert!(
+        spec_text(premise_failure, &["must_not_continue"]).contains("must not go on"),
+        "a check must not continue with a premise it could not confirm"
+    );
+    let end_system = spec_text(premise_failure, &["must_not_end_the_system"]);
+    assert!(
+        end_system.contains("hang or a reset") && end_system.contains("FAIL of the check"),
+        "a premise may not be placed where its failure would be a hang or a reset"
+    );
+    assert!(
+        spec_text(premise, &["applies_to"]).contains("every check described by this record"),
+        "the rule must still apply to the probe table as well"
+    );
+    let premise_must_not = premise
+        .get("must_not")
+        .and_then(Json::as_arr)
+        .expect("premise_independence.must_not");
+    assert_eq!(premise_must_not.len(), 5, "the five exclusions of premise_independence");
+    for needle in [
+        "success value of the call that sets a premise",
+        "unconfirmed premise as a pass",
+        "unhandled fault, a hang or a reset",
+        "re-use an observation made before a later call",
+        "confirm a premise with a call whose own behaviour the same run judges",
+    ] {
+        assert!(
+            premise_must_not
+                .iter()
+                .any(|v| v.as_str().map(|s| s.contains(needle)).unwrap_or(false)),
+            "premise_independence.must_not must still exclude {needle:?}"
+        );
+    }
+
     // ---- acceptance_criteria: the two criteria the two records added ----
     let criteria = record_named(&report, "acceptance_criteria", "report_and_exit");
     let criteria_list = criteria
@@ -2449,12 +2870,500 @@ fn generate_vm_report_spec(out_dir: &Path, commpage_ro_base: u64) {
         spec_u64(&conversion[2], &["errno"])
     ));
 
+    // ---- the guard around address 0, the fault of an unmapped access and the
+    //      shared region (`12_page_zero_and_shared_region.jsonl`) ----
+    //
+    // Three records of one file that a program can stop on. Everything the checks
+    // compare against is emitted below from the records themselves, and the rules
+    // that can be compared mechanically are asserted here: the guard is reserved
+    // and never mapped, a request that names it does not succeed, an access that
+    // does not translate is a translation fault and never a permission fault, the
+    // shared region's two bounds are the artifact's own and are page multiples,
+    // and the classification table keeps the eight rows that decide a stop.
+    let page_zero_contract =
+        record_named(&page_zero, "page_zero_contract", "address_zero_inaccessible");
+    let required = page_zero_contract
+        .get("what_the_interface_requires")
+        .expect("page_zero_contract.what_the_interface_requires");
+    assert!(
+        spec_text(required, &["reading"]).contains("no program obtains valid data there"),
+        "address 0 must stay an address of no object a program can name"
+    );
+    assert!(
+        spec_text(required, &["minimum"])
+            .contains("the page that contains address 0 is never readable, writable or executable"),
+        "the page that contains address 0 must stay inaccessible independently of any image"
+    );
+    assert!(
+        spec_text(required, &["handing_out"]).contains("never returns an address inside the range")
+            && spec_text(required, &["handing_out"]).contains("does not succeed"),
+        "the guard must stay out of every allocation and a request that names it must not succeed"
+    );
+    assert!(
+        spec_text(required, &["no_silent_value"]).contains("a page of zeros shared among programs")
+            && spec_text(required, &["no_silent_value"]).contains("The only outcome a read inside the guard has is a fault"),
+        "a read inside the guard must never answer with bytes, and never with a shared zero page"
+    );
+    let duties = page_zero_contract
+        .get("what_an_implementation_must_provide")
+        .and_then(Json::as_arr)
+        .expect("page_zero_contract.what_an_implementation_must_provide");
+    assert_eq!(duties.len(), 6, "the six duties of the guard");
+    let duty_names: Vec<String> = duties.iter().map(|d| spec_text(d, &["duty"])).collect();
+    assert_eq!(
+        duty_names,
+        vec![
+            "reserve, do not map",
+            "keep it out of every allocation",
+            "restate the guard of a loaded image",
+            "report the fault",
+            "keep the event a fault",
+            "no removal of the guard",
+        ],
+        "the six duties of the guard, in the order the record states them"
+    );
+    // "reserve, do not map": no valid leaf descriptor covers the page, and the
+    // range is accounted for in the system's own bookkeeping.
+    assert!(
+        spec_text(&duties[0], &["detail"]).contains("no valid leaf descriptor covers the page")
+            && spec_text(&duties[0], &["detail"]).contains("it must not translate"),
+        "the guard must be reserved and must not translate"
+    );
+    // "report the fault": the address, the kind and the width.
+    let report_duty = spec_text(&duties[3], &["detail"]);
+    assert!(
+        report_duty.contains("the fault address 0")
+            && report_duty.contains("read, write or instruction fetch")
+            && report_duty.contains("The width of the access is carried as well"),
+        "a reported fault must carry the address, the kind and the width"
+    );
+    // "keep the event a fault": never the answer of a call.
+    let keep_duty = spec_text(&duties[4], &["detail"]);
+    assert!(
+        keep_duty.contains("never the answer of a call") && keep_duty.contains("no error value is set"),
+        "the event must stay a fault and never a call's error value"
+    );
+    // A request that names the guard: the record's default status is the value the
+    // family answers for a request that cannot be placed.
+    let maps_there = page_zero_contract
+        .get("a_program_that_maps_there")
+        .expect("page_zero_contract.a_program_that_maps_there");
+    let maps_there_status = spec_text(maps_there, &["status"]);
+    let guard_status = first_number(&maps_there_status)
+        .unwrap_or_else(|| panic!("the guard's refusal names no status"));
+    assert_eq!(
+        guard_status, st_fixed_occupied,
+        "a request that names the guard must answer the status the family answers for a request that cannot be placed"
+    );
+    assert!(
+        maps_there_status.contains("must not depend on the value beyond"),
+        "a check of the guard's refusal may not depend on the exact status"
+    );
+
+    // The page of address 0 is a leaf of the table geometry the record names. The
+    // guard is emitted as the largest L3 leaf of the two granules, so it contains
+    // the page of address 0 under either reading and is the safe side of a size
+    // the record does not fix.
+    let mut leaves: Vec<u64> = Vec::new();
+    for g in mmu.iter().filter(|r| record_kind(r) == "tt_geometry") {
+        let leaf = spec_value(g, &["levels", "L3", "region_bytes"]);
+        assert!(
+            leaf.is_power_of_two() && leaf >= 0x1000,
+            "an L3 leaf of a granule must be a power of two of at least 4 KiB"
+        );
+        leaves.push(leaf);
+    }
+    leaves.sort_unstable();
+    assert_eq!(leaves.len(), 2, "the two granules the record states");
+    let guard_end = *leaves.last().expect("a leaf of some granule");
+
+    // ---- fault_classification/unmapped_user_access ----
+    let fault = record_named(&page_zero, "fault_classification", "unmapped_user_access");
+    let class = fault
+        .get("exception_class")
+        .expect("fault_classification.exception_class");
+    let data_access = spec_text(class, &["data_access"]);
+    let instruction_fetch = spec_text(class, &["instruction_fetch"]);
+    let data_ec = parenthesised_number(&data_access)
+        .unwrap_or_else(|| panic!("the data abort's class names no EC value"));
+    let fetch_ec = parenthesised_number(&instruction_fetch)
+        .unwrap_or_else(|| panic!("the instruction abort's class names no EC value"));
+    assert_eq!(
+        (data_ec, fetch_ec),
+        (36, 32),
+        "a data abort and an instruction abort from a lower exception level"
+    );
+    let not_these = class
+        .get("not_these")
+        .and_then(Json::as_arr)
+        .expect("exception_class.not_these");
+    assert_eq!(
+        not_these.len(),
+        5,
+        "the five classes this fault must not be confused with"
+    );
+    assert!(
+        not_these
+            .iter()
+            .any(|v| v.as_str().map(|s| s.contains("undefined instruction")).unwrap_or(false)),
+        "an undefined instruction must stay excluded, so a fetch at 0 is an invalid address"
+    );
+    let fault_kind = fault.get("fault_kind").expect("fault_classification.fault_kind");
+    assert!(
+        spec_text(fault_kind, &["must_be_translation"]).contains("translation fault")
+            && spec_text(fault_kind, &["must_be_translation"]).contains("permission fault"),
+        "an address that does not translate must stay a translation fault"
+    );
+    assert!(
+        spec_text(fault_kind, &["fault_address"]).contains("which is 0 for this case"),
+        "the fault address of the guard case must stay 0"
+    );
+    assert!(
+        spec_text(fault_kind, &["level"]).contains("does not fix it"),
+        "the fault level must stay unconstrained"
+    );
+    let visible = fault.get("program_visible").expect("fault_classification.program_visible");
+    assert!(
+        spec_text(visible, &["the_access_is_reported"]).contains("together with the width"),
+        "the reported access must carry the width"
+    );
+    assert!(
+        spec_text(visible, &["instruction_fetch_at_zero"]).contains("not as an undefined instruction"),
+        "a fetch at address 0 must stay an invalid address"
+    );
+    assert!(
+        spec_text(visible, &["degradation"]).contains("after recording the fault address and the kind"),
+        "a system without a signal facility must still record the address and the kind"
+    );
+    let fault_must_not = fault
+        .get("must_not")
+        .and_then(Json::as_arr)
+        .expect("fault_classification.must_not");
+    assert_eq!(fault_must_not.len(), 7, "the seven exclusions of the fault");
+    for needle in [
+        "with zero bytes",
+        "permission failure for an address that does not translate",
+        "as the error value of a call",
+        "resume at the instruction after the access",
+        "report an address other than the one the program accessed",
+        "leave the address space changed after the fault",
+    ] {
+        assert!(
+            fault_must_not
+                .iter()
+                .any(|v| v.as_str().map(|s| s.contains(needle)).unwrap_or(false)),
+            "fault_classification.must_not must still exclude {needle:?}"
+        );
+    }
+
+    // ---- shared_region_contract/base_and_unmapped_access ----
+    let shared = record_named(
+        &page_zero,
+        "shared_region_contract",
+        "base_and_unmapped_access",
+    );
+    let bounds = shared.get("bounds").expect("shared_region_contract.bounds");
+    let shared_base = hex_prefix(&spec_text(bounds, &["base"]))
+        .unwrap_or_else(|| panic!("the shared region's base is not a hexadecimal value"));
+    let shared_end = hex_prefix(&spec_text(bounds, &["end"]))
+        .unwrap_or_else(|| panic!("the shared region's end is not a hexadecimal value"));
+    assert!(shared_base < shared_end, "the shared region must not be empty");
+    // The two bounds are the artifact's own, and both are page multiples of the
+    // granule the record names (the 16 KiB L3 leaf).
+    let artifact_record = artifact
+        .iter()
+        .find(|r| r.get("shared_region_base").is_some())
+        .expect("00_artifact_metadata.jsonl: no record with shared_region_base");
+    assert_eq!(
+        spec_value(artifact_record, &["shared_region_base"]),
+        shared_base,
+        "the shared region's base must be the artifact's"
+    );
+    assert_eq!(
+        spec_value(artifact_record, &["shared_region_end"]),
+        shared_end,
+        "the shared region's end must be the artifact's"
+    );
+    let granule = *leaves.last().expect("a leaf of some granule");
+    assert!(
+        spec_text(bounds, &["alignment"]).contains("multiples of the 16 KB granule page"),
+        "both bounds must stay page multiples of the granule"
+    );
+    for (name, value) in [("base", shared_base), ("end", shared_end)] {
+        assert_eq!(
+            value % granule,
+            0,
+            "the shared region's {name} must be a multiple of the granule page"
+        );
+    }
+    let not_a_constant = shared
+        .get("the_base_is_not_a_constant_of_the_interface")
+        .expect("shared_region_contract.the_base_is_not_a_constant_of_the_interface");
+    assert!(
+        spec_text(not_a_constant, &["rule"]).contains("obtains the base from the bootstrap query")
+            && spec_text(not_a_constant, &["rule"]).contains("contradicts this record"),
+        "a program must obtain the base by the query"
+    );
+    let what_is_fixed = spec_text(not_a_constant, &["what_is_fixed"]);
+    assert!(
+        what_is_fixed.contains("22") && what_is_fixed.contains("12"),
+        "the query's two failure values must stay stated"
+    );
+    assert!(
+        spec_text(not_a_constant, &["what_is_not_fixed"])
+            .contains("an implementation that reports another base"),
+        "the base itself must stay the implementation's choice"
+    );
+    let placeholder = shared
+        .get("state_before_the_query")
+        .expect("shared_region_contract.state_before_the_query");
+    assert!(
+        spec_text(placeholder, &["what_the_placeholder_is"]).contains("it translates nothing"),
+        "the placeholder before the query must translate nothing"
+    );
+    let uncommitted = shared
+        .get("an_access_while_the_region_is_not_committed")
+        .expect("shared_region_contract.an_access_while_the_region_is_not_committed");
+    assert!(
+        spec_text(uncommitted, &["rule"]).contains("translation fault"),
+        "an access inside an uncommitted region must be a translation fault"
+    );
+    let not_answer = uncommitted
+        .get("must_not_answer")
+        .and_then(Json::as_arr)
+        .expect("an_access_while_the_region_is_not_committed.must_not_answer");
+    assert_eq!(
+        not_answer.len(),
+        4,
+        "the four answers an uncommitted range may not give"
+    );
+    for needle in [
+        "zero bytes",
+        "stale bytes",
+        "a value produced by the system",
+        "the content of a different image",
+    ] {
+        assert!(
+            not_answer
+                .iter()
+                .any(|v| v.as_str().map(|s| s.contains(needle)).unwrap_or(false)),
+            "an uncommitted range must still not answer {needle:?}"
+        );
+    }
+    assert!(
+        spec_text(shared, &["presence_must_be_answerable"]).contains("reports no mapping while the region is not committed"),
+        "a query of the address space must report no mapping while the region is not committed"
+    );
+    let shared_must_not = shared
+        .get("must_not")
+        .and_then(Json::as_arr)
+        .expect("shared_region_contract.must_not");
+    assert_eq!(shared_must_not.len(), 5, "the five exclusions of the region");
+    for needle in [
+        "zero-filled pages or with a lazily created mapping",
+        "must not commit the region on the first access",
+        "must not report the range as present",
+        "must not report a base that differs",
+        "must not answer the query with 78",
+    ] {
+        assert!(
+            shared_must_not
+                .iter()
+                .any(|v| v.as_str().map(|s| s.contains(needle)).unwrap_or(false)),
+            "shared_region_contract.must_not must still exclude {needle:?}"
+        );
+    }
+    let shared_degradation = shared
+        .get("degradation")
+        .expect("shared_region_contract.degradation");
+    let degradation_rule = spec_text(shared_degradation, &["rule"]);
+    assert!(
+        degradation_rule.contains("answers 22 to the query")
+            && degradation_rule.contains("maps nothing at any base it could report"),
+        "a system without a shared region must answer 22 and map nothing"
+    );
+    let degradation_must_not = shared_degradation
+        .get("what_it_must_not_do")
+        .and_then(Json::as_arr)
+        .expect("degradation.what_it_must_not_do");
+    assert_eq!(
+        degradation_must_not.len(),
+        3,
+        "the three answers a region-less system may not give"
+    );
+    for needle in [
+        "answer success and report a base at which nothing is mapped",
+        "map zero-filled pages over the range",
+        "inside the guard of address 0",
+    ] {
+        assert!(
+            degradation_must_not
+                .iter()
+                .any(|v| v.as_str().map(|s| s.contains(needle)).unwrap_or(false)),
+            "a region-less system must still not {needle:?}"
+        );
+    }
+    // The query is the call the bootstrap record names, and its two failure values
+    // are the error table's own.
+    let bootstrap = spec_records("dyld_runtime_abi.jsonl")
+        .into_iter()
+        .find(|r| record_kind(r) == "shared_region_bootstrap")
+        .expect("dyld_runtime_abi.jsonl: no shared_region_bootstrap record");
+    let query_call = spec_text(&bootstrap, &["syscall"]);
+    let query_number = first_number(&query_call)
+        .unwrap_or_else(|| panic!("shared_region_bootstrap.syscall names no call number"));
+    let query_returns = spec_text(&bootstrap, &["returns", "success"]);
+    assert!(
+        query_returns.contains("returns 0")
+            && query_returns.contains("writes the shared region base virtual address"),
+        "a successful query must answer 0 and write the base to the caller's cell"
+    );
+    let errno_of = |name: &str| -> u64 { spec_u64(errno_table, &["values", name]) };
+    let not_configured = errno_of("EINVAL");
+    let region_empty = errno_of("ENOMEM");
+    let bad_address = errno_of("EFAULT");
+    assert_eq!(
+        (not_configured, region_empty, bad_address),
+        (22, 12, 14),
+        "the three error values of the query"
+    );
+    assert!(
+        what_is_fixed.contains(&format!("{not_configured}"))
+            && what_is_fixed.contains(&format!("{region_empty}")),
+        "the two failure values of the record must be the error table's own"
+    );
+    let special_argument = spec_value(&bootstrap, &["special_argument", "value"]);
+    let null_argument = spec_value(&bootstrap, &["null_argument", "value"]);
+    assert_eq!(null_argument, 0, "the null argument of the query is 0");
+
+    // ---- stop_point_classification/address_zero_read ----
+    let stop = record_named(&page_zero, "stop_point_classification", "address_zero_read");
+    let to_collect = stop
+        .get("observations_to_collect")
+        .and_then(Json::as_arr)
+        .expect("address_zero_read.observations_to_collect");
+    assert_eq!(to_collect.len(), 6, "the six observations of a stop");
+    let stop_table = stop
+        .get("table")
+        .and_then(Json::as_arr)
+        .expect("address_zero_read.table");
+    assert_eq!(stop_table.len(), 8, "the eight rows of the stop table");
+    assert_eq!(
+        spec_text(&stop_table[0], &["observations"]),
+        "fault address 0, translation fault, a read, no call in progress"
+    );
+    assert!(
+        spec_text(&stop_table[0], &["verdict"]).starts_with("conforming stop"),
+        "a translation fault at address 0 for a read is the conforming case"
+    );
+    assert!(
+        spec_text(&stop_table[1], &["verdict"]).contains("deviation")
+            && spec_text(&stop_table[1], &["observations"]).contains("permission fault"),
+        "a permission fault at address 0 must stay a deviation of 'reserve, do not map'"
+    );
+    assert!(
+        spec_text(&stop_table[2], &["verdict"]).contains("violation"),
+        "a read that answered bytes must stay a violation"
+    );
+    assert!(
+        spec_text(&stop_table[3], &["verdict"]).contains("violation"),
+        "a call that answered the fault must stay a violation"
+    );
+    assert!(
+        spec_text(&stop_table[4], &["verdict"]).starts_with("FAIL"),
+        "a stop with no record of the address and the kind must stay a FAIL"
+    );
+    let hang_row = spec_text(&stop_table[5], &["verdict"]);
+    assert!(
+        hang_row.starts_with("FAIL") && hang_row.contains("a hang is not an observation"),
+        "a fault that resumes repeatedly must stay a FAIL"
+    );
+    assert!(
+        spec_text(&stop_table[6], &["verdict"]).contains("instruction fetch")
+            || spec_text(&stop_table[6], &["observations"]).contains("instruction fetch at address 0"),
+        "a fetch at address 0 must stay one of the rows"
+    );
+    assert!(
+        spec_text(&stop_table[7], &["observations"]).contains("inside the shared region"),
+        "a stop inside an uncommitted shared region must stay one of the rows"
+    );
+    assert!(
+        spec_text(stop, &["the_two_stops_are_told_apart_by_the_address"])
+            .contains(&format!("{shared_base:#x}")),
+        "the two stops must stay told apart by the address, and the region's base is the one the bounds state"
+    );
+    assert!(
+        spec_text(stop, &["a_stop_is_not_a_premise"]).contains("no row may be concluded from the fact that an earlier run stopped"),
+        "a stop must never be the premise of a later check"
+    );
+    assert!(
+        spec_text(stop, &["what_a_report_before_the_stop_shows"])
+            .contains("a check must not read it as a console-less success"),
+        "a stop without a report must never be read as a console-less success"
+    );
+
+
+    // ---- the numbers the two new record families are checked with ----
+    //
+    // `guard`: the range containing address 0 and the status a request that names
+    // it answers; `shared`: the region's two bounds, the query's call number and
+    // its three error values; `fault`: the two exception classes of an abort from
+    // a lower exception level; `stop`/`console`: the row counts of the two tables,
+    // so a check that lost a row stops the build.
+    out.push_str(
+        "/// `12_page_zero_and_shared_region.jsonl`, `page_zero_contract`: the range\n/// that contains address 0, and the status a request that maps there answers.\n///\n/// `BASE` and `END` are the guard this kernel reserves: address 0 is the base\n/// and `END` is the largest L3 leaf of the two table geometries the MMU record\n/// states, so the range contains the page of address 0 under either reading.\n/// The record fixes neither a size nor a status (`a_program_that_maps_there`),\n/// so both are this implementation's choice on the safe side.\npub mod guard {\n",
+    );
+    out.push_str(&format!(
+        "    pub const BASE: u64 = 0x0;\n    pub const END: u64 = {guard_end:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `a_program_that_maps_there.status`: the family's \"cannot be placed\".\n    pub const REFUSED_STATUS: u32 = {guard_status};\n"
+    ));
+    out.push_str(&format!(
+        "    /// The L3 leaf of each granule of the MMU record; `END` is a multiple of both.\n    pub const LEAVES: [u64; 2] = [{:#x}, {:#x}];\n}}\n\n",
+        leaves[0], leaves[1]
+    ));
+    out.push_str(
+        "// The guard is below the lowest address a user program can be given, so the\n// page of address 0 is never part of the user window the allocator searches and\n// is never handed out (the kernel asserts the relation where it uses it).\n\n",
+    );
+    out.push_str(
+        "/// `12_page_zero_and_shared_region.jsonl`, `fault_classification/unmapped_user_access`:\n/// the two exception classes of an abort taken from a lower exception level.\npub mod fault {\n",
+    );
+    out.push_str(&format!(
+        "    /// `exception_class.data_access`: ESR_EL1 EC of a data abort from EL0.\n    pub const DATA_ABORT_EC: u32 = {data_ec};\n    /// `exception_class.instruction_fetch`: ESR_EL1 EC of an instruction abort from EL0.\n    pub const INSTRUCTION_ABORT_EC: u32 = {fetch_ec};\n}}\n\n"
+    ));
+    out.push_str(
+        "/// `12_page_zero_and_shared_region.jsonl`, `shared_region_contract` and\n/// `dyld_runtime_abi.jsonl`, `shared_region_bootstrap`: the region of the\n/// target artifact, the call that reports its base, and the answers that are not\n/// a base.\npub mod shared {\n",
+    );
+    out.push_str(&format!(
+        "    /// `bounds.base` = `00_artifact_metadata.jsonl`, `shared_region_base`.\n    pub const BASE: u64 = {shared_base:#x};\n    /// `bounds.end` = `00_artifact_metadata.jsonl`, `shared_region_end`.\n    pub const END: u64 = {shared_end:#x};\n    /// The granule page both bounds are multiples of (`bounds.alignment`).\n    pub const PAGE: u64 = {granule:#x};\n    /// `shared_region_bootstrap.syscall`: the bootstrap query.\n    pub const QUERY: u64 = {query_number};\n    /// A successful answer: 0, with the base written to the caller's cell.\n    pub const SUCCESS: i32 = 0;\n    /// `returns.EINVAL`: no region is configured — the degradation of the record.\n    pub const NOT_CONFIGURED: i32 = {not_configured};\n    /// `returns.ENOMEM`: the region exists but is empty or its set-up is incomplete.\n    pub const EMPTY: i32 = {region_empty};\n    /// `returns.EFAULT`: the caller's cell is not a valid user address.\n    pub const BAD_ADDRESS: i32 = {bad_address};\n    /// `special_argument.value`: forbids further `map_with_linking` use.\n    pub const SPECIAL_ARGUMENT: u64 = {special_argument:#x};\n    /// `null_argument.value`: drops the region reference.\n    pub const NULL_ARGUMENT: u64 = {null_argument};\n}}\n\n"
+    ));
+    out.push_str(
+        "/// `12_page_zero_and_shared_region.jsonl`, `stop_point_classification/address_zero_read`:\n/// the address the guard case is classified by and the rows of the table.\npub mod stop {\n",
+    );
+    out.push_str(
+        "    /// The fault address of the guard case (`fault_kind.fault_address`).\n    pub const ADDRESS: u64 = 0x0;\n",
+    );
+    out.push_str(&format!(
+        "    /// The rows of the classification table.\n    pub const ROWS: usize = {};\n}}\n\n",
+        stop_table.len()
+    ));
+    out.push_str(
+        "/// `30_report_and_exit.jsonl`, `degradation_rule/no_console.console_absence_observation`:\n/// the descriptor-flags query and the answers it gives.\n///\n/// The record names the call (92) and the two answers (`-1` with the error value\n/// 9 for a descriptor that is not open, the flag word with the carry flag clear\n/// for one that is open) but not the command word of the query; the command is\n/// the public interface's descriptor-flags query, `F_GETFD`.\npub mod console {\n",
+    );
+    out.push_str(&format!(
+        "    /// `observations[0].how`: the descriptor-flags query of the descriptor call.\n    pub const DESCRIPTOR_CALL: u64 = {console_call};\n    /// The public descriptor-flags query command (`F_GETFD`).\n    pub const F_GETFD: i32 = 1;\n    /// The flag word of a descriptor that is open and carries no flag.\n    pub const OPEN_FLAGS: u64 = 0;\n    /// The error value of a descriptor that is not open.\n    pub const EBADF: i32 = {ebadf};\n    /// The error value an entry that is not implemented answers (`must_not`).\n    pub const NOT_IMPLEMENTED: i32 = {not_implemented};\n}}\n\n"
+    ));
+
     let path = out_dir.join("vm_report_spec.rs");
     fs::write(&path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
     for file in [
         "mach_ipc_vm.jsonl",
         "30_report_and_exit.jsonl",
         "bsd_syscalls_extended.jsonl",
+        "12_page_zero_and_shared_region.jsonl",
+        "00_artifact_metadata.jsonl",
+        "arm64_mmu_exceptions.jsonl",
     ] {
         println!("cargo:rerun-if-changed={}", specs_dir().join(file).display());
     }
@@ -3672,6 +4581,11 @@ fn str_x(rt: u32, rn: u32, off: u16) -> u32 {
 }
 fn ldr_w(rt: u32, rn: u32, off: u16) -> u32 {
     0xb940_0000 | (((off / 4) as u32) << 10) | (rn << 5) | rt
+}
+/// `blr rn`: the branch the instruction-fetch probe at address 0 takes through a
+/// register that was never set.
+fn blr_reg(rn: u32) -> u32 {
+    0xd63f_0000 | (rn << 5)
 }
 fn str_w(rt: u32, rn: u32, off: u16) -> u32 {
     0xb900_0000 | (((off / 4) as u32) << 10) | (rn << 5) | rt
@@ -5383,6 +6297,138 @@ fn verify_report_probe(page: &[u8]) {
                 assert_ne!(a, b, "two verdicts share a code: {a:#04x}");
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the page-zero probe — the EL0 program a read of address 0 is judged with
+// ---------------------------------------------------------------------------
+//
+// `page_zero_contract/address_zero_inaccessible` says what a read of address 0 must
+// produce ("the only outcome a read inside the guard has is a fault", with "the
+// fault address 0 and … the kind of the access: read, write or instruction fetch"),
+// and `fault_classification/unmapped_user_access` fixes the class of the abort and
+// the fact that a fetch at 0 is "classified as an invalid address and not as an
+// undefined instruction".
+//
+// The page below has two entry points, each of which accesses address 0 through a
+// register that was never set:
+//
+// ```asm
+// 0x000  movz x0, #0 ; ldr w1, [x0]        -> DABORT_EL0 at FAR 0, direction read
+// 0x100  movz x0, #0 ; blr x0              -> IABORT_EL0 at FAR 0, direction fetch
+// ```
+//
+// Each block ends with a code it would pass to `exit` **if the access had
+// completed**. The run side requires the context to end at the fault instead, so a
+// system that answered the read with bytes, resumed after the access, or turned the
+// event into a call's error value cannot produce the code the block would have
+// passed.
+
+/// Entry point that reads address 0.
+const PAGE_ZERO_ENTRY_READ: u16 = 0x000;
+/// Entry point that fetches an instruction at address 0 through a pointer that was
+/// never set.
+const PAGE_ZERO_ENTRY_FETCH: u16 = 0x100;
+
+/// The code each block passes to `exit` when the fault did **not** end it.
+///
+/// The run side requires the recorded end to be the fault status, so a code of this
+/// value is the observation that the access completed — which is exactly what the
+/// record forbids.
+const PAGE_ZERO_CODE_COMPLETED_READ: u8 = 0x5a;
+const PAGE_ZERO_CODE_COMPLETED_FETCH: u8 = 0x5b;
+
+/// Build the page.
+fn page_zero_probe_page() -> Vec<u8> {
+    const X0: u32 = 0;
+    const X1: u32 = 1;
+    const X16: u32 = 16;
+    let mut page = vec![0u8; 4096];
+
+    let mut a = Asm::new(PAGE_ZERO_ENTRY_READ as u64);
+    a.emit(movz_x(X0, 0)) // the pointer that was never set
+        .emit(ldr_w(X1, X0, 0)) // the read of address 0
+        .emit(movz_x(X0, PAGE_ZERO_CODE_COMPLETED_READ as u16))
+        .emit(movz_x(X16, 1)) // exit
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let read = a.finish();
+    assert!(read.len() * 4 <= 0x100, "the read block overruns its slot");
+    put(&mut page, PAGE_ZERO_ENTRY_READ as usize, &words_bytes(&read));
+
+    let mut b = Asm::new(PAGE_ZERO_ENTRY_FETCH as u64);
+    b.emit(movz_x(X0, 0)) // a call through a pointer that holds 0
+        .emit(blr_reg(X0))
+        .emit(movz_x(X0, PAGE_ZERO_CODE_COMPLETED_FETCH as u16))
+        .emit(movz_x(X16, 1))
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let fetch = b.finish();
+    assert!(fetch.len() * 4 <= 0x100, "the fetch block overruns its slot");
+    put(&mut page, PAGE_ZERO_ENTRY_FETCH as usize, &words_bytes(&fetch));
+
+    page
+}
+
+/// Build-time check of the page: the two accesses are where the run side expects
+/// them, each is taken through a register that was set to zero, and each block has
+/// one way out.
+fn verify_page_zero_probe(page: &[u8]) {
+    assert_eq!(page.len(), 4096, "the page-zero probe must be one page");
+    let words: Vec<u32> = page
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    // The read: `movz x0, #0` immediately before `ldr w1, [x0]`.
+    let read_at = PAGE_ZERO_ENTRY_READ as usize / 4;
+    assert_eq!(
+        words[read_at + 1],
+        ldr_w(1, 0, 0),
+        "the read block must load through x0"
+    );
+    assert_eq!(
+        words[read_at],
+        movz_x(0, 0),
+        "the read block must set its pointer to 0 first, so the fault address is 0"
+    );
+    // The fetch: `movz x0, #0` immediately before `blr x0`.
+    let fetch_at = PAGE_ZERO_ENTRY_FETCH as usize / 4;
+    assert_eq!(
+        words[fetch_at + 1],
+        blr_reg(0),
+        "the fetch block must branch through x0"
+    );
+    assert_eq!(
+        words[fetch_at],
+        movz_x(0, 0),
+        "the fetch block must set its pointer to 0 first, so the fault address is 0"
+    );
+    // Exactly two `svc #0x80` words: the exit of each block, and nothing else.
+    let svcs = words.iter().filter(|w| **w == svc(0x80)).count();
+    assert_eq!(svcs, 2, "one exit per block");
+    // Both codes are in 0..=255 and differ, so the run side cannot confuse them.
+    assert_ne!(
+        PAGE_ZERO_CODE_COMPLETED_READ, PAGE_ZERO_CODE_COMPLETED_FETCH,
+        "the two blocks must not share the code that means the access completed"
+    );
+    for block in [PAGE_ZERO_ENTRY_READ, PAGE_ZERO_ENTRY_FETCH] {
+        let from = block as usize / 4;
+        let to = (block as usize + 0x100) / 4;
+        let end = words[from..to]
+            .iter()
+            .position(|w| *w == brk(0))
+            .unwrap_or_else(|| panic!("block {block:#x} has no brk"));
+        assert_eq!(
+            words[from + end - 2],
+            movz_x(16, 1),
+            "block {block:#x} does not exit"
+        );
+        assert_eq!(
+            words[from + end - 1],
+            svc(0x80),
+            "block {block:#x} does not trap"
+        );
     }
 }
 
@@ -7429,6 +8475,14 @@ fn main() {
         traps.vectors.len()
     );
 
+    // ---- M1: the execution spine (threads, faults, messages) ----
+    //
+    // Every number of `40..43` is re-derived and cross-checked before it is
+    // emitted, and the labels of the regression gate are checked against the
+    // sources, so a record that disagrees with the implementation stops the build.
+    generate_m1_spec(&out_dir);
+    generate_m1_programs(&out_dir);
+
     // ---- Milestone 3A: universal containers (main executable + dylinker) ----
     let main_thin = build_main_executable();
     let dyl_thin = build_dylinker(&commpage);
@@ -7526,8 +8580,45 @@ fn main() {
         "/// The number of bytes the program reports.\npub const MESSAGE_LEN: u64 = {};\n",
         REPORT_PROBE_MESSAGE.len()
     ));
+    // The bytes themselves, so the destination-side observation can compare what the
+    // sink accepted with what the program reported, and not only count it.
+    probe_spec.push_str("/// The bytes the program reports (the write path turns the newline into CRLF).\npub const MESSAGE: &[u8] = b\"");
+    for b in REPORT_PROBE_MESSAGE {
+        match *b {
+            b'\\' => probe_spec.push_str("\\\\"),
+            b'"' => probe_spec.push_str("\\\""),
+            0x20..=0x7e => probe_spec.push(*b as char),
+            other => probe_spec.push_str(&format!("\\x{other:02x}")),
+        }
+    }
+    probe_spec.push_str("\";\n");
     let spec_path = out_dir.join("report_probe_spec.rs");
     fs::write(&spec_path, &probe_spec)
+        .unwrap_or_else(|e| panic!("write {}: {e}", spec_path.display()));
+
+    // ---- the page-zero probe: the page a read of address 0 is judged with ----
+    let zero_page = page_zero_probe_page();
+    verify_page_zero_probe(&zero_page);
+    let path = out_dir.join("page_zero_probe.bin");
+    fs::write(&path, &zero_page).expect("write page_zero_probe.bin");
+    println!("cargo:page_zero_probe={}", path.display());
+    let mut zero_spec = String::new();
+    zero_spec.push_str("// Generated by build.rs from the page-zero probe page.\n");
+    zero_spec.push_str("// Edit build.rs, never this file.\n\n");
+    for (name, entry) in [
+        ("ENTRY_READ", PAGE_ZERO_ENTRY_READ),
+        ("ENTRY_FETCH", PAGE_ZERO_ENTRY_FETCH),
+    ] {
+        zero_spec.push_str(&format!("pub const {name}: u64 = {entry:#x};\n"));
+    }
+    for (name, code) in [
+        ("CODE_COMPLETED_READ", PAGE_ZERO_CODE_COMPLETED_READ),
+        ("CODE_COMPLETED_FETCH", PAGE_ZERO_CODE_COMPLETED_FETCH),
+    ] {
+        zero_spec.push_str(&format!("pub const {name}: i32 = {code:#04x};\n"));
+    }
+    let spec_path = out_dir.join("page_zero_probe_spec.rs");
+    fs::write(&spec_path, &zero_spec)
         .unwrap_or_else(|e| panic!("write {}: {e}", spec_path.display()));
 
     // ---- platform syscall entry: the page rule 1 runs from EL0 ----
@@ -8449,3 +9540,2749 @@ fn verify_ko(bytes: &[u8], label: &str) {
     assert_ne!(first, 0, "{label}: .init.text first word");
 }
 
+
+// ---------------------------------------------------------------------------
+// Milestone M1: threads, exception delivery and port messaging
+// ---------------------------------------------------------------------------
+//
+// `specs/40_threads_and_scheduling.jsonl`, `41_exception_delivery.jsonl`,
+// `42_port_messaging.jsonl` and `43_m1_acceptance.jsonl` state the numbers the
+// execution spine of M1 is built from: the message layouts, the dispositions, the
+// options, the statuses, the three rights, the two identifiers of the bootstrap
+// service, the two control requests, the raise message, the two signal numbers and
+// the constants the acceptance vectors use.
+//
+// Everything below is emitted into `m1_spec.rs` **and** checked here, so a value
+// that disagrees with the record - or a record that has become inconsistent with
+// itself - stops the build instead of changing a behaviour quietly:
+//
+//   * every layout is re-added from its offsets and sizes: the parts are contiguous
+//     from offset 0 and their total is the `msgh_size` the record states;
+//   * every `msgh_bits` value is recomputed from the field positions and the
+//     disposition values, as `(complex << 31) | remote | (local << 8)`;
+//   * every descriptor word is recomputed as `type << 24 | disposition << 16`;
+//   * every reply identifier is checked to be the identifier of its request plus
+//     100, which is the rule every reply of these two records follows;
+//   * the name encoding `(index << 8) | generation` is checked against the
+//     bootstrap name `0x00000101`;
+//   * every status word of the termination rule is recomputed from the encoding of
+//     the wait status and the two signal numbers;
+//   * the trap numbers of the calls M1 adds are checked to be the negations of their
+//     table indices;
+//   * every label of `regression_gate/existing_selftests` is checked to be printed
+//     by some source file, so a dropped group stops the build rather than the
+//     gate.
+
+/// One entry of a message layout.
+#[derive(Clone)]
+struct M1Field {
+    field: String,
+    offset: u32,
+    size: u32,
+    /// The value the record states, when it states one this generator can read.
+    value: Option<u64>,
+}
+
+/// The `layout` array of a record, in file order.
+fn m1_layout(rec: &Json) -> Vec<M1Field> {
+    let mut out = Vec::new();
+    let arr = rec
+        .get("layout")
+        .and_then(Json::as_arr)
+        .unwrap_or_else(|| panic!("record has no layout array"));
+    for f in arr {
+        let offset = f.get("offset").and_then(Json::as_u64).expect("offset") as u32;
+        let size = f.get("size").and_then(Json::as_u64).expect("size") as u32;
+        let field = f
+            .get("field")
+            .and_then(Json::as_str)
+            .expect("field")
+            .to_string();
+        // A layout value is either a hex literal or a plain decimal; a sentence
+        // (the record uses one for a pad run and for the mask example) states no
+        // single number, and reading one out of it would invent a value.
+        let value = f.get("value").and_then(|v| match v {
+            Json::Str(s) => hex_prefix(s)
+                .or_else(|| s.parse::<u64>().ok())
+                .or_else(|| m1_leading_number(s)),
+            other => other.as_u64(),
+        });
+        out.push(M1Field {
+            field,
+            offset,
+            size,
+            value,
+        });
+    }
+    out
+}
+
+/// Re-add a layout: contiguous from 0, and the total it states.
+fn m1_layout_total(label: &str, layout: &[M1Field], stated: u64) -> u32 {
+    let mut at = 0u32;
+    for f in layout {
+        assert_eq!(
+            f.offset, at,
+            "{label}: field `{}` starts at {}, the layout is at {at}",
+            f.field, f.offset
+        );
+        at += f.size;
+    }
+    assert_eq!(
+        at as u64, stated,
+        "{label}: the layout adds up to {at}, the record states msgh_size {stated}"
+    );
+    at
+}
+
+/// A number a record states at the start of a sentence (`"1 (EXC_BAD_ACCESS). See ..."`).
+///
+/// Only a *leading* number counts: a sentence like "three 32-bit words of 0" has no
+/// value of its own, and reading the 32 out of it would invent one.
+fn m1_leading_number(text: &str) -> Option<u64> {
+    let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+/// A number a record states either as a JSON number or inside a sentence.
+fn m1_number(v: &Json) -> Option<u64> {
+    match v {
+        Json::Num(_) => v.as_u64(),
+        Json::Str(s) => hex_prefix(s).or_else(|| first_number(s)),
+        _ => None,
+    }
+}
+
+/// The `msgh_bits` word of a message, from the field positions of
+/// `mach_ipc_vm.jsonl/bitfield/msgh_bits` and the disposition values of
+/// `msg_type_name`.
+fn m1_bits(complex: bool, remote: u32, local: u32) -> u32 {
+    let mut bits = remote & 0x1f;
+    bits |= (local & 0x1f) << 8;
+    if complex {
+        bits |= 0x8000_0000;
+    }
+    bits
+}
+
+/// A descriptor word: `type` in bits 24..31 and the disposition in bits 16..23.
+fn m1_descriptor_word(ty: u32, disposition: u32) -> u32 {
+    (ty << 24) | (disposition << 16)
+}
+
+/// Emit one `pub const` line.
+fn m1_const(out: &mut String, name: &str, ty: &str, value: u64) {
+    out.push_str(&format!("pub const {name}: {ty} = {value:#x};\n"));
+}
+
+/// Emit a layout as a table the kernel can compare a built message with.
+fn m1_emit_layout(out: &mut String, name: &str, layout: &[M1Field]) {
+    out.push_str(&format!(
+        "pub const {name}: &[(&str, u32, u32, u32)] = &[\n"
+    ));
+    for f in layout {
+        out.push_str(&format!(
+            "    (\"{}\", {}, {}, {}),\n",
+            f.field,
+            f.offset,
+            f.size,
+            f.value.unwrap_or(u32::MAX as u64)
+        ));
+    }
+    out.push_str("];\n");
+}
+
+/// Read the four M1 records, check them against each other and emit `m1_spec.rs`.
+fn generate_m1_spec(out_dir: &Path) {
+    let f40 = spec_records("40_threads_and_scheduling.jsonl");
+    let f41 = spec_records("41_exception_delivery.jsonl");
+    let f42 = spec_records("42_port_messaging.jsonl");
+    let f43 = spec_records("43_m1_acceptance.jsonl");
+
+    // ---- 42: the header ----
+    let hdr = record_named(&f42, "struct", "mach_msg_header_t");
+    let header_size = hdr.get("size").and_then(Json::as_u64).expect("header size");
+    let mut header_offsets = Vec::new();
+    for f in hdr
+        .get("fields")
+        .and_then(Json::as_arr)
+        .expect("header fields")
+    {
+        header_offsets.push((
+            f.get("field").and_then(Json::as_str).expect("name").to_string(),
+            f.get("offset").and_then(Json::as_u64).expect("offset") as u32,
+            f.get("size").and_then(Json::as_u64).expect("size") as u32,
+        ));
+    }
+    let mut at = 0u32;
+    for (name, offset, size) in &header_offsets {
+        assert_eq!(*offset, at, "header field `{name}` is not contiguous");
+        at += *size;
+    }
+    assert_eq!(
+        at as u64, header_size,
+        "the six header fields add up to {at}, the record says {header_size}"
+    );
+
+    // ---- 42: the dispositions, the options and the statuses ----
+    let kinds = record_named(&f42, "constant", "msg_type_name");
+    let kind_value = |name: &str| -> u64 {
+        kinds
+            .dig(&["values", name])
+            .and_then(Json::as_u64)
+            .unwrap_or_else(|| panic!("msg_type_name has no value {name}"))
+    };
+    let (move_receive, move_send, move_send_once, copy_send, make_send, make_send_once, copy_receive) = (
+        kind_value("MOVE_RECEIVE"),
+        kind_value("MOVE_SEND"),
+        kind_value("MOVE_SEND_ONCE"),
+        kind_value("COPY_SEND"),
+        kind_value("MAKE_SEND"),
+        kind_value("MAKE_SEND_ONCE"),
+        kind_value("COPY_RECEIVE"),
+    );
+    // The packing rule of the record: remote in bits 0..4, local in bits 8..12.
+    let packing = kinds
+        .get("packing")
+        .and_then(Json::as_str)
+        .expect("packing");
+    assert!(
+        packing.contains("0x00001513"),
+        "msg_type_name.packing no longer gives 0x00001513 for COPY_SEND + MAKE_SEND_ONCE"
+    );
+    assert_eq!(
+        m1_bits(false, copy_send as u32, make_send_once as u32),
+        0x0000_1513,
+        "the packing example of msg_type_name does not recompute"
+    );
+
+    let options = record_named(&f42, "constant", "msg_option");
+    let option = |name: &str| -> u64 {
+        options
+            .dig(&["values", name])
+            .and_then(Json::as_u64)
+            .unwrap_or_else(|| panic!("msg_option has no value {name}"))
+    };
+    let statuses = record_named(&f42, "constant", "message_return");
+    let status = |name: &str| -> u64 {
+        let v = statuses
+            .dig(&["values", name])
+            .unwrap_or_else(|| panic!("message_return has no value {name}"));
+        match v {
+            Json::Str(s) => hex_prefix(s).unwrap_or_else(|| panic!("status {name} is not hex")),
+            other => other.as_u64().unwrap_or_else(|| panic!("status {name}")),
+        }
+    };
+
+    // ---- 42: the rights, the two special names and the name encoding ----
+    let rights = record_named(&f42, "port_right_contract", "minimum_set");
+    let right_value = |name: &str| -> u64 {
+        rights
+            .get("rights")
+            .and_then(Json::as_arr)
+            .expect("rights")
+            .iter()
+            .find(|r| r.get("right").and_then(Json::as_str) == Some(name))
+            .and_then(|r| r.get("value"))
+            .and_then(Json::as_u64)
+            .unwrap_or_else(|| panic!("right {name} has no value"))
+    };
+    let null_name = rights
+        .dig(&["special_names", "MACH_PORT_NULL", "value"])
+        .map(|v| match v {
+            Json::Str(s) => hex_prefix(s).unwrap_or_else(|| first_number(s).unwrap_or(0)),
+            other => other.as_u64().unwrap_or(0),
+        })
+        .expect("MACH_PORT_NULL");
+    let dead_name = rights
+        .dig(&["special_names", "MACH_PORT_DEAD", "value"])
+        .map(|v| match v {
+            Json::Str(s) => hex_prefix(s).unwrap_or_else(|| first_number(s).unwrap_or(0)),
+            other => other.as_u64().unwrap_or(0),
+        })
+        .expect("MACH_PORT_DEAD");
+    assert_eq!(null_name, 0, "MACH_PORT_NULL is not 0");
+    assert_eq!(dead_name, 0xffff_ffff, "MACH_PORT_DEAD is not 0xffffffff");
+
+    let encoding = record_named(&f42, "right_lifecycle", "insert_move_destroy");
+    let enc_text = encoding
+        .dig(&["name_encoding", "rule"])
+        .and_then(Json::as_str)
+        .expect("name encoding rule");
+    assert!(
+        enc_text.contains("(index << 8) | generation"),
+        "right_lifecycle.name_encoding.rule no longer states (index << 8) | generation"
+    );
+
+    // ---- 42: the bootstrap service ----
+    let boot = record_named(&f42, "bootstrap_port_contract", "task_start");
+    let bootstrap_name = boot
+        .dig(&["name_at_creation", "value"])
+        .and_then(Json::as_hex)
+        .expect("bootstrap name") as u64;
+    let bootstrap_derivation = boot
+        .dig(&["name_at_creation", "derivation"])
+        .and_then(Json::as_str)
+        .expect("bootstrap derivation");
+    assert!(
+        bootstrap_derivation.contains("(index 1 << 8) | generation 1"),
+        "the bootstrap name's derivation changed"
+    );
+    assert_eq!(
+        bootstrap_name,
+        (1u64 << 8) | 1,
+        "the bootstrap name is not (index 1 << 8) | generation 1"
+    );
+    let lookup_id = boot
+        .dig(&["lookup_request", "identifier"])
+        .and_then(Json::as_hex)
+        .expect("lookup identifier") as u64;
+    let lookup_size = boot
+        .dig(&["lookup_request", "msgh_size"])
+        .and_then(Json::as_u64)
+        .expect("lookup size");
+    let lookup_bits = boot
+        .dig(&["lookup_request", "msgh_bits"])
+        .and_then(Json::as_hex)
+        .expect("lookup bits") as u64;
+    assert_eq!(
+        lookup_bits,
+        m1_bits(false, copy_send as u32, make_send_once as u32) as u64,
+        "the lookup request's msgh_bits does not recompute"
+    );
+    assert_eq!(lookup_size, 32, "the lookup request is not 32 bytes");
+    let lookup_reply_id = boot
+        .dig(&["lookup_reply", "identifier"])
+        .and_then(Json::as_hex)
+        .expect("lookup reply identifier") as u64;
+    assert_eq!(
+        lookup_reply_id,
+        lookup_id + 100,
+        "the lookup reply is not the request plus 100"
+    );
+    let lookup_reply_size = boot
+        .dig(&["lookup_reply", "msgh_size"])
+        .and_then(Json::as_u64)
+        .expect("lookup reply size");
+    let lookup_reply_bits = boot
+        .dig(&["lookup_reply", "msgh_bits"])
+        .and_then(Json::as_hex)
+        .expect("lookup reply bits") as u64;
+    assert_eq!(
+        lookup_reply_bits,
+        m1_bits(false, 0, move_send as u32) as u64,
+        "the lookup reply's msgh_bits does not recompute"
+    );
+    assert_eq!(lookup_reply_size, 40, "the lookup reply is not 40 bytes");
+    let echo_id = boot
+        .dig(&["echo_service", "identifier_of_a_request"])
+        .and_then(Json::as_str)
+        .expect("echo identifier")
+        .split_whitespace()
+        .find(|t| t.starts_with("0x"))
+        .and_then(hex_prefix)
+        .expect("echo identifier value");
+    let echo_reply_id = boot
+        .dig(&["echo_service", "reply", "identifier"])
+        .and_then(Json::as_str)
+        .expect("echo reply identifier")
+        .split_whitespace()
+        .find(|t| t.starts_with("0x"))
+        .and_then(hex_prefix)
+        .expect("echo reply identifier value");
+    assert_eq!(
+        echo_reply_id,
+        echo_id + 100,
+        "the echo reply is not the request plus 100"
+    );
+    assert_eq!(
+        echo_id, 0x4210,
+        "the echo request identifier is no longer 0x4210"
+    );
+    let echo_size = boot
+        .dig(&["echo_service", "request", "msgh_size"])
+        .and_then(Json::as_u64)
+        .expect("echo size");
+    let echo_bits = boot
+        .dig(&["echo_service", "request", "msgh_bits"])
+        .and_then(Json::as_hex)
+        .expect("echo bits") as u64;
+    assert_eq!(
+        echo_bits,
+        m1_bits(false, copy_send as u32, make_send_once as u32) as u64,
+        "the echo request's msgh_bits does not recompute"
+    );
+    let echo_reply_size = boot
+        .dig(&["echo_service", "reply", "msgh_size"])
+        .and_then(Json::as_u64)
+        .expect("echo reply size");
+    let echo_reply_bits = boot
+        .dig(&["echo_service", "reply", "msgh_bits"])
+        .and_then(Json::as_hex)
+        .expect("echo reply bits") as u64;
+    assert_eq!(echo_reply_bits, 0, "the echo reply carries a right");
+    // The key of the service: "the echo service ... key 1" of the lookup body.
+    let echo_key = boot
+        .dig(&["lookup_request", "body"])
+        .and_then(Json::as_arr)
+        .and_then(|a| a.first())
+        .and_then(|f| f.get("value"))
+        .and_then(Json::as_str)
+        .and_then(first_number)
+        .expect("the echo service key");
+    assert_eq!(echo_key, 1, "the echo service key is no longer 1");
+
+    // ---- 42: the sizes and the queue length ----
+    let transfer = record_named(&f42, "message_transfer", "inline_only");
+    let sizes = transfer.get("sizes").expect("sizes");
+    let header_sized = sizes.get("header").and_then(Json::as_u64).expect("header");
+    let largest = sizes
+        .get("largest_message_m1")
+        .and_then(Json::as_u64)
+        .expect("largest message");
+    let largest_body = sizes
+        .get("largest_body_m1")
+        .and_then(Json::as_u64)
+        .expect("largest body");
+    assert_eq!(
+        header_sized, header_size,
+        "message_transfer.sizes.header and the header struct disagree"
+    );
+    assert_eq!(
+        largest, header_sized + largest_body,
+        "the largest message is not the header plus the largest body"
+    );
+    assert_eq!(largest, 512, "the largest message M1 carries is no longer 512");
+    let queue_text = transfer
+        .dig(&["send", "queue", "length"])
+        .and_then(Json::as_str)
+        .expect("queue length");
+    let queue_length = first_number(queue_text).expect("queue length number");
+    assert_eq!(queue_length, 5, "the queue length of M1 is no longer 5");
+
+    // ---- 41: the two control requests and the reply ----
+    let ctl = record_named(&f41, "control_message", "exception_port_requests");
+    let set_id = ctl
+        .dig(&["set_request", "identifier"])
+        .and_then(Json::as_hex)
+        .expect("set identifier") as u64;
+    let set_size = ctl
+        .dig(&["set_request", "msgh_size"])
+        .and_then(Json::as_u64)
+        .expect("set size");
+    let set_bits = ctl
+        .dig(&["set_request", "msgh_bits"])
+        .and_then(Json::as_hex)
+        .expect("set bits") as u64;
+    let set_layout = m1_layout(ctl.get("set_request").expect("set_request"));
+    m1_layout_total("set_request", &set_layout, set_size);
+    // The bytes the EL0 programs write are the record's layout, field by field.
+    m1_check_shape("set request", &set_layout, SET_REQUEST_SHAPE);
+    assert_eq!(
+        set_bits,
+        m1_bits(true, copy_send as u32, make_send_once as u32) as u64,
+        "the set request's msgh_bits does not recompute"
+    );
+    // The descriptor word: MAKE_SEND (20) gives 0x00140000 and MOVE_SEND (17)
+    // gives 0x00110000, as the record's own sentence says.
+    let set_desc = set_layout
+        .iter()
+        .find(|f| f.field == "descriptor[0].word")
+        .expect("descriptor word");
+    assert_eq!(
+        set_desc.value,
+        Some(m1_descriptor_word(0, make_send as u32) as u64),
+        "the set request's descriptor word is not MAKE_SEND"
+    );
+    assert_eq!(set_desc.value, Some(0x0014_0000), "descriptor word value");
+    assert_eq!(
+        m1_descriptor_word(0, move_send as u32),
+        0x0011_0000,
+        "the MOVE_SEND descriptor word"
+    );
+    let clear_id = ctl
+        .dig(&["clear_request", "identifier"])
+        .and_then(Json::as_hex)
+        .expect("clear identifier") as u64;
+    let clear_size = ctl
+        .dig(&["clear_request", "msgh_size"])
+        .and_then(Json::as_u64)
+        .expect("clear size");
+    let clear_bits = ctl
+        .dig(&["clear_request", "msgh_bits"])
+        .and_then(Json::as_hex)
+        .expect("clear bits") as u64;
+    let clear_layout = m1_layout(ctl.get("clear_request").expect("clear_request"));
+    m1_layout_total("clear_request", &clear_layout, clear_size);
+    m1_check_shape("clear request", &clear_layout, CLEAR_REQUEST_SHAPE);
+    assert_eq!(
+        clear_bits,
+        m1_bits(false, copy_send as u32, make_send_once as u32) as u64,
+        "the clear request's msgh_bits does not recompute"
+    );
+    assert!(
+        clear_bits & 0x8000_0000 == 0,
+        "the clear request carries no descriptor, so its complex bit is clear"
+    );
+    let reply_bits = ctl
+        .dig(&["own_reply", "msgh_bits"])
+        .and_then(Json::as_hex)
+        .expect("reply bits") as u64;
+    let reply_size = ctl
+        .dig(&["own_reply", "msgh_size"])
+        .and_then(Json::as_u64)
+        .expect("reply size");
+    let reply_layout = m1_layout(ctl.get("own_reply").expect("own_reply"));
+    m1_layout_total("own_reply", &reply_layout, reply_size);
+    assert_eq!(reply_bits, 0, "the control reply transfers no right");
+    assert_eq!(set_size, 56, "the set request is no longer 56 bytes");
+    assert_eq!(clear_size, 40, "the clear request is no longer 40 bytes");
+    assert_eq!(reply_size, 32, "the control reply is no longer 32 bytes");
+    let reply_ids = ctl
+        .dig(&["own_reply", "identifier"])
+        .and_then(Json::as_str)
+        .expect("reply identifiers");
+    assert!(
+        reply_ids.contains("0x00004365") && reply_ids.contains("0x00004366"),
+        "the reply identifiers changed"
+    );
+    assert_eq!(set_id, 0x4301, "the set request identifier changed");
+    assert_eq!(clear_id, 0x4302, "the clear request identifier changed");
+    assert_eq!(set_id + 100, 0x4365, "the set reply identifier");
+    assert_eq!(clear_id + 100, 0x4366, "the clear reply identifier");
+
+    // ---- 41: the raise message ----
+    let raise = record_named(&f41, "exception_message", "raise_message");
+    let raise_id = raise
+        .get("identifier")
+        .and_then(m1_number)
+        .expect("raise identifier");
+    let raise_size = raise
+        .get("msgh_size")
+        .and_then(Json::as_u64)
+        .expect("raise size");
+    let raise_bits = raise
+        .get("msgh_bits")
+        .and_then(Json::as_hex)
+        .expect("raise bits") as u64;
+    let raise_layout = m1_layout(raise);
+    m1_layout_total("raise_message", &raise_layout, raise_size);
+    assert_eq!(
+        raise_bits,
+        m1_bits(true, 0, move_send_once as u32) as u64,
+        "the raise message's msgh_bits does not recompute"
+    );
+    assert_eq!(raise_bits, 0x8000_1200, "the raise message's msgh_bits");
+    assert_eq!(raise_id, 2405, "the raise message identifier changed");
+    let raise_reply = raise
+        .get("reply_identifier")
+        .and_then(m1_number)
+        .expect("raise reply identifier");
+    assert_eq!(raise_reply, raise_id + 100, "the raise reply identifier");
+    let raise_desc = raise_layout
+        .iter()
+        .find(|f| f.field == "descriptor[0].word")
+        .expect("raise descriptor");
+    assert_eq!(
+        raise_desc.value,
+        Some(m1_descriptor_word(0, copy_send as u32) as u64),
+        "the identity descriptors are not COPY_SEND"
+    );
+    assert_eq!(raise_desc.value, Some(0x0013_0000), "descriptor word value");
+    let type_field = raise_layout
+        .iter()
+        .find(|f| f.field == "exception_type")
+        .expect("exception_type");
+    assert_eq!(type_field.value, Some(1), "the exception type of M1 is 1");
+    let count_field = raise_layout
+        .iter()
+        .find(|f| f.field == "code_count")
+        .expect("code_count");
+    assert_eq!(count_field.value, Some(3), "the raise message has three codes");
+    let desc_count = raise_layout
+        .iter()
+        .find(|f| f.field == "msgh_descriptor_count")
+        .expect("descriptor count");
+    assert_eq!(desc_count.value, Some(2), "the raise message has two descriptors");
+    // The code words are 8 bytes each and 8-byte aligned.
+    for name in ["code[0]", "code[1]", "code[2]"] {
+        let f = raise_layout
+            .iter()
+            .find(|f| f.field == name)
+            .unwrap_or_else(|| panic!("{name} is missing"));
+        assert_eq!(f.size, 8, "{name} is not 64 bits");
+        assert_eq!(f.offset % 8, 0, "{name} is not 8-byte aligned");
+    }
+    assert_eq!(raise_size, 88, "the raise message is no longer 88 bytes");
+
+    // ---- 41: the fault kinds, the signals and the status words ----
+    let kinds_map = record_named(&f41, "fault_kind_map", "abort_to_exception");
+    let translation = kinds_map
+        .dig(&["fault_kind", "translation_fault", "code0"])
+        .and_then(Json::as_u64)
+        .expect("translation fault code");
+    let permission = kinds_map
+        .dig(&["fault_kind", "permission_fault", "code0"])
+        .and_then(Json::as_u64)
+        .expect("permission fault code");
+    let translation_pattern = kinds_map
+        .dig(&["fault_kind", "translation_fault", "pattern"])
+        .and_then(Json::as_str)
+        .expect("translation pattern");
+    let permission_pattern = kinds_map
+        .dig(&["fault_kind", "permission_fault", "pattern"])
+        .and_then(Json::as_str)
+        .expect("permission pattern");
+    assert_eq!(translation_pattern, "0b0001xx", "the translation pattern");
+    assert_eq!(permission_pattern, "0b0011xx", "the permission pattern");
+    let termination = record_named(&f41, "termination_rule", "unhandled_fault");
+    let signal_of = |kind: &str| -> u64 {
+        let word = termination
+            .dig(&["status_word", "values"])
+            .and_then(Json::as_arr)
+            .expect("status word values")
+            .iter()
+            .find(|v| v.get("kind").and_then(Json::as_str) == Some(kind))
+            .and_then(|v| v.get("word"))
+            .and_then(Json::as_str)
+            .expect("status word");
+        let bits = hex_prefix(word).expect("status word value");
+        // "the low seven bits hold the signal number of the kind of the fault"
+        (bits & 0x7f) as u64
+    };
+    let segv = signal_of("the invalid-address kind");
+    let bus = signal_of("the protection kind");
+    assert_eq!(segv, 11, "SIGSEGV is no longer 11");
+    assert_eq!(bus, 10, "SIGBUS is no longer 10");
+    assert_eq!(
+        translation, 1,
+        "the invalid-address kind is no longer KERN_INVALID_ADDRESS"
+    );
+    assert_eq!(
+        permission, 2,
+        "the protection kind is no longer KERN_PROTECTION_FAILURE"
+    );
+
+    // ---- 41: the shape values of a registration ----
+    let registration = record_named(&f41, "exception_port_contract", "registration");
+    let behaviour = registration
+        .dig(&["set_request", "arguments"])
+        .and_then(Json::as_arr)
+        .expect("set request arguments")
+        .iter()
+        .find(|a| a.get("field").and_then(Json::as_str) == Some("behavior"))
+        .and_then(|a| a.get("rule"))
+        .and_then(Json::as_str)
+        .expect("behaviour rule");
+    assert!(
+        behaviour.starts_with("1 (EXCEPTION_DEFAULT)"),
+        "the behaviour M1 accepts is no longer EXCEPTION_DEFAULT"
+    );
+    let flavour = registration
+        .dig(&["set_request", "arguments"])
+        .and_then(Json::as_arr)
+        .expect("set request arguments")
+        .iter()
+        .find(|a| a.get("field").and_then(Json::as_str) == Some("new_flavor"))
+        .and_then(|a| a.get("rule"))
+        .and_then(Json::as_str)
+        .expect("flavour rule");
+    assert!(
+        flavour.starts_with("0, the no-state flavour"),
+        "the flavour M1 accepts is no longer 0"
+    );
+    let mask_bit = registration
+        .dig(&["set_request", "arguments"])
+        .and_then(Json::as_arr)
+        .expect("set request arguments")
+        .iter()
+        .find(|a| a.get("field").and_then(Json::as_str) == Some("exception_mask"))
+        .and_then(|a| a.get("rule"))
+        .and_then(Json::as_str)
+        .expect("mask rule");
+    assert!(
+        mask_bit.contains("Bit 1 (EXC_BAD_ACCESS) is the one M1 requires"),
+        "the exception type M1 requires changed"
+    );
+
+    // ---- 40: the two calls and the per-thread value ----
+    let create = record_named(&f40, "syscall_contract", "thread_create");
+    let create_number = create
+        .get("number")
+        .and_then(Json::as_u64)
+        .expect("thread_create number");
+    assert_eq!(create_number, 360, "thread_create is no longer 360");
+    let create_args = create
+        .get("arguments")
+        .and_then(Json::as_arr)
+        .expect("create arguments");
+    assert_eq!(create_args.len(), 5, "thread_create takes five arguments");
+    for (i, arg) in create_args.iter().enumerate() {
+        assert_eq!(
+            arg.get("index").and_then(Json::as_u64),
+            Some(i as u64),
+            "thread_create argument {i} is out of order"
+        );
+    }
+    let terminate = record_named(&f40, "syscall_contract", "thread_terminate");
+    let terminate_number = terminate
+        .get("number")
+        .and_then(Json::as_u64)
+        .expect("thread_terminate number");
+    assert_eq!(terminate_number, 361, "thread_terminate is no longer 361");
+    let value = record_named(&f40, "per_thread_value", "tpidrro_el0");
+    let initial = value
+        .get("initial")
+        .and_then(Json::as_str)
+        .and_then(first_number)
+        .expect("per-thread initial value");
+    assert_eq!(initial, 0, "the initial per-thread value is no longer 0");
+    let scheduling = record_named(&f40, "scheduling_contract", "switch_points_and_order");
+    let points = scheduling
+        .dig(&["switch_points", "points"])
+        .and_then(Json::as_arr)
+        .expect("switch points");
+    assert_eq!(
+        points.len(),
+        5,
+        "the closed list of switch points no longer holds five entries"
+    );
+    let resolution = scheduling
+        .dig(&["tick", "timeouts"])
+        .and_then(Json::as_str)
+        .expect("timeout rule");
+    assert!(
+        resolution.contains("resolution of 1 millisecond"),
+        "the resolution of a timeout changed"
+    );
+
+    // ---- 43: the constants the acceptance vectors use ----
+    let v1 = record_named(&f43, "test_vector", "two_threads_per_thread_value");
+    let v1_constants = v1
+        .get("constants_used")
+        .and_then(Json::as_arr)
+        .expect("v1 constants")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let v1_values = hex_tokens(
+        v1_constants
+            .split("per-thread values:")
+            .nth(1)
+            .expect("per-thread values of V1"),
+    );
+    // The two values are the first two hex tokens of that clause: the vector names
+    // further constants after it (the two send statuses and the deallocation call),
+    // and a check that counted every token of the joined text would fail on a
+    // record that added one without changing either value.
+    assert!(
+        v1_values.len() >= 2,
+        "V1 no longer states two per-thread values"
+    );
+    let (value_a, value_b) = (v1_values[0], v1_values[1]);
+    assert_eq!(value_a, 0xa1, "the first per-thread value of V1 changed");
+    assert_eq!(value_b, 0xb2, "the second per-thread value of V1 changed");
+    // The registers the vector plants and the values it expects them to keep.
+    let v1_rows = v1.get("rows").and_then(Json::as_arr).expect("v1 rows");
+    let kept = v1_rows
+        .iter()
+        .find(|r| r.get("id").and_then(Json::as_str) == Some("V1-7"))
+        .and_then(|r| r.get("row"))
+        .and_then(Json::as_str)
+        .expect("row V1-7");
+    let kept_values = hex_tokens(kept);
+    assert_eq!(
+        kept_values.len(),
+        6,
+        "row V1-7 no longer names six register values"
+    );
+    let setup = v1.get("setup").and_then(Json::as_arr).expect("v1 setup");
+    let planted = setup
+        .iter()
+        .find(|s| s.get("step").and_then(Json::as_str) == Some("S6"))
+        .and_then(|s| s.get("call"))
+        .and_then(Json::as_str)
+        .expect("step S6");
+    let planted_values = hex_tokens(planted);
+    assert_eq!(
+        planted_values, kept_values,
+        "the values V1 plants in S6 are not the ones row V1-7 expects"
+    );
+    // The trap numbers V1 uses, as the negation of the table index.
+    for (index, negated) in [(16u64, 0xffff_ffff_ffff_fff0u64), (26, 0xffff_ffff_ffff_ffe6), (28, 0xffff_ffff_ffff_ffe4), (31, 0xffff_ffff_ffff_ffe1)] {
+        assert_eq!(
+            (!index).wrapping_add(1),
+            negated,
+            "trap index {index} does not negate to {negated:#x}"
+        );
+    }
+    let v3 = record_named(&f43, "test_vector", "exception_delivered_and_retried");
+    let v3_constants = v3
+        .get("constants_used")
+        .and_then(Json::as_arr)
+        .expect("v3 constants")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let insn = v3_constants
+        .split("the faulting instruction: the word ")
+        .nth(1)
+        .and_then(|t| hex_tokens(t).first().copied())
+        .expect("the faulting instruction of V3");
+    assert_eq!(
+        insn, 0xf940_0149,
+        "the faulting instruction of V3 changed"
+    );
+    // `0xF9400149` is `ldr x9, [x10]`: the word the vector calls a load of 64 bits
+    // into x9 through x10. The encoding is checked so that a transcript row about
+    // "the instruction word" is about this instruction.
+    assert_eq!(
+        insn & 0xffc0_0000,
+        0xf940_0000,
+        "the faulting instruction is no longer an LDR (immediate, 64-bit)"
+    );
+    assert_eq!((insn >> 5) & 0x1f, 10, "the base register of the load is not x10");
+    assert_eq!(insn & 0x1f, 9, "the destination of the load is not x9");
+    let v3_row = |id: &str| -> Vec<u64> {
+        v3.get("rows")
+            .and_then(Json::as_arr)
+            .expect("v3 rows")
+            .iter()
+            .find(|r| r.get("id").and_then(Json::as_str) == Some(id))
+            .and_then(|r| r.get("row"))
+            .and_then(Json::as_str)
+            .map(hex_tokens)
+            .unwrap_or_default()
+    };
+    let pattern = v3_row("V3-8");
+    assert!(
+        pattern.contains(&0x5a5a_5a5a_5a5a_5a5a),
+        "row V3-8 no longer names 0x5A5A5A5A5A5A5A5A"
+    );
+    // The handler's answer: 32 bytes, MOVE_SEND_ONCE in the remote field, the
+    // identifier 2505 and a status of 0 at offset 24.
+    let answer = v3_constants
+        .split("the answer: ")
+        .nth(1)
+        .expect("the answer of V3");
+    let answer_bits = hex_tokens(answer).first().copied().expect("answer bits");
+    assert_eq!(
+        answer_bits,
+        m1_bits(false, move_send_once as u32, 0) as u64,
+        "the answer's msgh_bits does not recompute"
+    );
+    assert!(
+        answer.contains("2505"),
+        "the answer's identifier is no longer 2505"
+    );
+
+    // ---- the rows this revision added, and the counts a transcript carries ----
+    //
+    // `43_m1_acceptance.jsonl/revision_note/row_additions_and_document_alignment`:
+    // "the rows this revision adds continue the sequence of the vector they belong
+    // to (V1-9 to V1-11 and V3-10)". The harness prints a row identifier and a
+    // reader follows it into the record, so a record that renamed or dropped one of
+    // them, or a harness that printed an identifier the record does not state, is a
+    // divergence the build refuses.
+    let mut record_rows: Vec<String> = Vec::new();
+    for vector in [
+        "two_threads_per_thread_value",
+        "bootstrap_round_trip",
+        "exception_delivered_and_retried",
+        "fault_without_handler_ends_task",
+        "fault_after_clear_ends_task",
+        "thread_scope_before_task_scope",
+    ] {
+        let v = record_named(&f43, "test_vector", vector);
+        for row in v.get("rows").and_then(Json::as_arr).expect("rows") {
+            let id = row.get("id").and_then(Json::as_str).expect("row id");
+            record_rows.push(id.to_string());
+        }
+    }
+    for required in [
+        "V1-1", "V1-2", "V1-3", "V1-4", "V1-5", "V1-6", "V1-7", "V1-8", "V1-9", "V1-10", "V1-11",
+        "V2-1", "V2-7", "V3-1", "V3-9", "V3-10", "V4-1", "V4-4", "V5-1", "V5-3", "V6-1", "V6-4",
+    ] {
+        assert!(
+            record_rows.iter().any(|r| r == required),
+            "the record no longer states row {required}, which the harness reports"
+        );
+    }
+    // The rows this build reports of its own accord must not borrow an identifier the
+    // record states: `existing_identifiers.a_build_that_already_uses_these_identifiers`
+    // requires the build to rename its own row instead.
+    for own in ["V1-2b", "V1-12", "V2-7b", "V3-3b", "V3-4b", "V4-5"] {
+        assert!(
+            !record_rows.iter().any(|r| r == own),
+            "the build reports its own row {own}, which the record now states: the build has to rename it"
+        );
+    }
+
+    // The two rules a run has to follow when a premise does not hold.
+    let reading = record_named(&f43, "spec_metadata", "m1_acceptance");
+    let failed_premise = reading
+        .dig(&["reading_rule", "rows_of_a_failed_premise"])
+        .and_then(Json::as_str)
+        .expect("reading_rule.rows_of_a_failed_premise");
+    assert!(
+        failed_premise.contains("not carried out"),
+        "reading_rule.rows_of_a_failed_premise no longer requires the dependent rows to be reported as not carried out"
+    );
+    let no_verdict = reading
+        .dig(&["reading_rule", "no_verdict_outcome"])
+        .and_then(Json::as_str)
+        .expect("reading_rule.no_verdict_outcome");
+    assert!(
+        no_verdict.contains("a run that produces no verdict"),
+        "reading_rule.no_verdict_outcome no longer names the run that produces no verdict"
+    );
+
+    // The table of regressions: its own row count, and the counts of its groups,
+    // which are the numbers this round's procedure must reproduce.
+    let injection = record_named(&f43, "regression_cases", "m1_fault_injection");
+    let injection_rows = injection
+        .get("rows")
+        .and_then(Json::as_u64)
+        .expect("regression_cases.rows");
+    let groups = injection
+        .get("groups")
+        .and_then(Json::as_arr)
+        .expect("regression_cases.groups");
+    let group_rows: Vec<u64> = groups
+        .iter()
+        .map(|g| g.get("rows").and_then(Json::as_u64).expect("group rows"))
+        .collect();
+    assert_eq!(
+        group_rows.iter().sum::<u64>(),
+        injection_rows,
+        "the groups of regression_cases/m1_fault_injection do not add up to its own row count"
+    );
+    assert_eq!(
+        injection_rows, 28,
+        "regression_cases/m1_fault_injection no longer states 28 rows"
+    );
+    // The procedure's own table must carry one row per injection the record states and one
+    // per vector this revision appended. A table that lags behind the record leaves a
+    // vector with no injection able to show the row is live; a table that runs ahead lists
+    // an injection nobody can perform. Both are caught here rather than by a reader.
+    let appended = ["M1-1g", "M1-1h", "M1-1i", "M1-3i"];
+    let expected_rows = injection_rows + appended.len() as u64;
+    let procedure = std::fs::read_to_string("VERIFY_WALL_C.md")
+        .expect("VERIFY_WALL_C.md sits next to build.rs");
+    let table: Vec<&str> = procedure
+        .lines()
+        .filter(|line| line.starts_with("| M1-"))
+        .collect();
+    assert_eq!(
+        table.len() as u64,
+        expected_rows,
+        "the injection table of VERIFY_WALL_C.md has {} rows; the record states {injection_rows} \
+         and the {} appended rows need one each ({expected_rows} in all)",
+        table.len(),
+        appended.len()
+    );
+    for id in appended {
+        assert!(
+            table.iter().any(|line| line.starts_with(&format!("| {id} |"))),
+            "the injection table of VERIFY_WALL_C.md has no row {id}"
+        );
+    }
+    let stated = procedure
+        .split("this table")
+        .nth(1)
+        .and_then(|rest| rest.split("**").next())
+        .expect("VERIFY_WALL_C.md states the row count of its injection table");
+    assert!(
+        stated.contains(&format!("has {expected_rows} rows")),
+        "VERIFY_WALL_C.md does not state that its injection table has {expected_rows} rows: \
+         {stated:?}"
+    );
+    println!("cargo:rerun-if-changed=VERIFY_WALL_C.md");
+    let counts = injection
+        .dig(&["transcript_row_fields", "rule"])
+        .and_then(Json::as_str)
+        .expect("transcript_row_fields.rule");
+    assert!(
+        counts.contains("88") && counts.contains("19"),
+        "the transcript row field count of the raise message changed"
+    );
+    let raise_record = record_named(&f41, "exception_message", "raise_message");
+    let raise_fields = raise_record
+        .get("layout_field_count")
+        .and_then(Json::as_u64)
+        .expect("raise_message.layout_field_count");
+    assert_eq!(
+        raise_fields,
+        raise_record
+            .get("layout")
+            .and_then(Json::as_arr)
+            .expect("raise layout")
+            .len() as u64,
+        "raise_message.layout_field_count is not the number of entries of its layout"
+    );
+    assert!(
+        raise_record.dig(&["identity_at_receipt", "when_the_judgement_is_made"])
+            .and_then(Json::as_str)
+            .map(|s| s.contains("within the same delivery"))
+            .unwrap_or(false),
+        "exception_message/raise_message no longer fixes the moment of the identity judgement"
+    );
+
+    // The initial value of a created thread, as the record observes it.
+    let per_thread = record_named(&f40, "per_thread_value", "tpidrro_el0");
+    let observing = per_thread
+        .get("observing_the_initial_value")
+        .expect("per_thread_value.observing_the_initial_value");
+    let observing_vector = observing
+        .get("vector")
+        .and_then(Json::as_str)
+        .expect("observing_the_initial_value.vector");
+    assert!(
+        observing_vector.contains("step C0") && observing_vector.contains("row V1-9"),
+        "the observation of the initial value no longer names step C0 and row V1-9"
+    );
+
+    // The two states of a name whose port died, and the call that separates them.
+    let dead_contract = record_named(&f42, "dead_name_contract", "dead_and_absent");
+    let separators = dead_contract
+        .dig(&["the_observation_that_separates_them", "call"])
+        .and_then(Json::as_str)
+        .expect("the observation that separates a dead name from an absent one");
+    assert!(
+        separators.contains("trap 18"),
+        "the observation that separates a dead name from an absent one is no longer the deallocation call"
+    );
+    // `MACH_PORT_RIGHT_DEAD_NAME` is 4: the right a dead name holds.
+    let vm_records = spec_records("mach_ipc_vm.jsonl");
+    let port_right = record_named(&vm_records, "port_right", "mach_port_right_t");
+    let dead_name_right = port_right
+        .dig(&["values", "MACH_PORT_RIGHT_DEAD_NAME"])
+        .and_then(Json::as_u64)
+        .expect("MACH_PORT_RIGHT_DEAD_NAME");
+    assert_eq!(
+        dead_name_right, 4,
+        "MACH_PORT_RIGHT_DEAD_NAME is no longer 4"
+    );
+
+    // Where a check may place its own pages.
+    let f12 = spec_records("12_page_zero_and_shared_region.jsonl");
+    let shared_contract = record_named(&f12, "shared_region_contract", "base_and_unmapped_access");
+    let placement = shared_contract
+        .dig(&["where_a_check_places_its_own_pages", "rule"])
+        .and_then(Json::as_str)
+        .expect("where_a_check_places_its_own_pages.rule");
+    assert!(
+        placement.contains("outside the range it is testing"),
+        "the rule about where a check places its own pages changed"
+    );
+
+    // ---- 43: the labels the regression gate reads ----
+    let gate = record_named(&f43, "regression_gate", "existing_selftests");
+    let labels = gate
+        .get("labels")
+        .and_then(Json::as_arr)
+        .expect("gate labels")
+        .iter()
+        .filter_map(Json::as_str)
+        .map(|s| s.to_string())
+        .collect::<Vec<String>>();
+    assert!(!labels.is_empty(), "the regression gate names no label");
+    let src = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
+    let mut sources = String::new();
+    collect_rust_sources(&src, &mut sources);
+    for label in &labels {
+        assert!(
+            sources.contains(label.as_str()),
+            "no source file prints the gate label `{label}`: a group that does not run cannot fail, and the gate treats a missing line as a failure of the build"
+        );
+    }
+
+    // ---- emit ----
+    let mut out = String::new();
+    out.push_str("// Generated by build.rs from specs/40..43. Edit build.rs, not this file.\n");
+    out.push_str("// Every value below was re-derived and cross-checked at build time.\n\n");
+
+    m1_const(&mut out, "HEADER_SIZE", "u32", header_size);
+    m1_const(&mut out, "MACH_MSG_HEADER_SIZE", "u32", header_size);
+    m1_const(&mut out, "MAX_MESSAGE", "u32", largest);
+    m1_const(&mut out, "QUEUE_LENGTH", "u32", queue_length);
+    for (name, offset, _) in &header_offsets {
+        let const_name = match name.as_str() {
+            "msgh_bits" => "OFF_BITS",
+            "msgh_size" => "OFF_SIZE",
+            "msgh_remote_port" => "OFF_REMOTE",
+            "msgh_local_port" => "OFF_LOCAL",
+            "msgh_voucher_port" => "OFF_VOUCHER",
+            "msgh_id" => "OFF_ID",
+            other => panic!("unexpected header field {other}"),
+        };
+        m1_const(&mut out, const_name, "u32", *offset as u64);
+    }
+    m1_const(&mut out, "MOVE_RECEIVE", "u32", move_receive);
+    m1_const(&mut out, "MOVE_SEND", "u32", move_send);
+    m1_const(&mut out, "MOVE_SEND_ONCE", "u32", move_send_once);
+    m1_const(&mut out, "COPY_SEND", "u32", copy_send);
+    m1_const(&mut out, "MAKE_SEND", "u32", make_send);
+    m1_const(&mut out, "MAKE_SEND_ONCE", "u32", make_send_once);
+    m1_const(&mut out, "COPY_RECEIVE", "u32", copy_receive);
+    for name in [
+        "MACH_MSG_OPTION_NONE",
+        "MACH_SEND_MSG",
+        "MACH_RCV_MSG",
+        "MACH_RCV_LARGE",
+        "MACH_SEND_TIMEOUT",
+        "MACH_SEND_INTERRUPT",
+        "MACH_RCV_TIMEOUT",
+        "MACH_RCV_INTERRUPT",
+    ] {
+        m1_const(&mut out, name, "u32", option(name));
+    }
+    for name in [
+        "MACH_MSG_SUCCESS",
+        "MACH_SEND_INVALID_DATA",
+        "MACH_SEND_INVALID_DEST",
+        "MACH_SEND_TIMED_OUT",
+        "MACH_SEND_INTERRUPTED",
+        "MACH_SEND_MSG_TOO_SMALL",
+        "MACH_SEND_INVALID_RIGHT",
+        "MACH_SEND_NO_BUFFER",
+        "MACH_SEND_TOO_LARGE",
+        "MACH_RCV_INVALID_NAME",
+        "MACH_RCV_TIMED_OUT",
+        "MACH_RCV_TOO_LARGE",
+        "MACH_RCV_INTERRUPTED",
+    ] {
+        m1_const(&mut out, name, "u32", status(name));
+    }
+    // `kern_return_t` values, from `mach_ipc_vm.jsonl/constant/kern_return_t`.
+    let vm = spec_records("mach_ipc_vm.jsonl");
+    let kern = record_named(&vm, "constant", "kern_return_t");
+    let kern_value = |name: &str| -> u64 {
+        kern.dig(&["values", name])
+            .map(|v| match v {
+                Json::Str(s) => hex_prefix(s).unwrap_or_else(|| first_number(s).unwrap_or(0)),
+                other => other.as_u64().unwrap_or(0),
+            })
+            .unwrap_or_else(|| panic!("kern_return_t has no value {name}"))
+    };
+    for name in [
+        "SUCCESS",
+        "INVALID_ADDRESS",
+        "PROTECTION_FAILURE",
+        "NO_SPACE",
+        "INVALID_ARGUMENT",
+        "FAILURE",
+    ] {
+        m1_const(&mut out, &format!("KERN_{name}"), "u32", kern_value(name));
+    }
+    m1_const(&mut out, "RIGHT_SEND", "u32", right_value("MACH_PORT_RIGHT_SEND"));
+    m1_const(
+        &mut out,
+        "RIGHT_RECEIVE",
+        "u32",
+        right_value("MACH_PORT_RIGHT_RECEIVE"),
+    );
+    m1_const(
+        &mut out,
+        "RIGHT_SEND_ONCE",
+        "u32",
+        right_value("MACH_PORT_RIGHT_SEND_ONCE"),
+    );
+    m1_const(
+        &mut out,
+        "RIGHT_DEAD_NAME",
+        "u32",
+        dead_name_right,
+    );
+    m1_const(&mut out, "MACH_PORT_NULL", "u32", null_name);
+    m1_const(&mut out, "MACH_PORT_DEAD", "u32", dead_name);
+    // The two counts the record states and a transcript line repeats: the entries of
+    // the raise message's layout and the rows of the table of regressions.
+    m1_const(&mut out, "RAISE_FIELDS", "usize", raise_fields);
+    m1_const(&mut out, "FAULT_INJECTION_ROWS", "u32", injection_rows);
+    m1_const(&mut out, "NAME_GENERATION_SHIFT", "u32", 8);
+    m1_const(&mut out, "BOOTSTRAP_INDEX", "u32", 1);
+    m1_const(&mut out, "BOOTSTRAP_GENERATION", "u32", 1);
+    m1_const(&mut out, "BOOTSTRAP_NAME", "u32", bootstrap_name);
+    m1_const(&mut out, "LOOKUP_ID", "u32", lookup_id);
+    m1_const(&mut out, "LOOKUP_REPLY_ID", "u32", lookup_reply_id);
+    m1_const(&mut out, "LOOKUP_REQUEST_SIZE", "u32", lookup_size);
+    m1_const(&mut out, "LOOKUP_REPLY_SIZE", "u32", lookup_reply_size);
+    m1_const(&mut out, "LOOKUP_REPLY_BITS", "u32", lookup_reply_bits);
+    m1_const(&mut out, "ECHO_ID", "u32", echo_id);
+    m1_const(&mut out, "ECHO_REPLY_ID", "u32", echo_reply_id);
+    m1_const(&mut out, "ECHO_REQUEST_SIZE", "u32", echo_size);
+    m1_const(&mut out, "ECHO_REPLY_SIZE", "u32", echo_reply_size);
+    m1_const(&mut out, "ECHO_KEY", "u64", echo_key);
+    m1_const(&mut out, "EXC_SET_ID", "u32", set_id);
+    m1_const(&mut out, "EXC_CLEAR_ID", "u32", clear_id);
+    m1_const(&mut out, "EXC_SET_REPLY_ID", "u32", set_id + 100);
+    m1_const(&mut out, "EXC_CLEAR_REPLY_ID", "u32", clear_id + 100);
+    m1_const(&mut out, "SET_REQUEST_SIZE", "u32", set_size);
+    m1_const(&mut out, "CLEAR_REQUEST_SIZE", "u32", clear_size);
+    m1_const(&mut out, "CONTROL_REPLY_SIZE", "u32", reply_size);
+    m1_const(&mut out, "RAISE_ID", "u32", raise_id);
+    m1_const(&mut out, "RAISE_REPLY_ID", "u32", raise_reply);
+    m1_const(&mut out, "RAISE_SIZE", "u32", raise_size);
+    m1_const(&mut out, "RAISE_BITS", "u32", raise_bits);
+    m1_const(
+        &mut out,
+        "DESCRIPTOR_MAKE_SEND",
+        "u32",
+        m1_descriptor_word(0, make_send as u32) as u64,
+    );
+    m1_const(
+        &mut out,
+        "DESCRIPTOR_MOVE_SEND",
+        "u32",
+        m1_descriptor_word(0, move_send as u32) as u64,
+    );
+    m1_const(
+        &mut out,
+        "DESCRIPTOR_COPY_SEND",
+        "u32",
+        m1_descriptor_word(0, copy_send as u32) as u64,
+    );
+    m1_const(&mut out, "EXC_BAD_ACCESS", "u32", translation_type_of(&kinds_map));
+    m1_const(&mut out, "EXCEPTION_DEFAULT", "u32", 1);
+    m1_const(&mut out, "FLAVOR_NONE", "u32", 0);
+    m1_const(&mut out, "SIGSEGV", "u32", segv);
+    m1_const(&mut out, "SIGBUS", "u32", bus);
+    m1_const(&mut out, "THREAD_CREATE_NUMBER", "u32", create_number);
+    m1_const(&mut out, "THREAD_TERMINATE_NUMBER", "u32", terminate_number);
+    m1_const(&mut out, "PER_THREAD_INITIAL", "u64", initial);
+    m1_emit_layout(&mut out, "SET_REQUEST_LAYOUT", &set_layout);
+    m1_emit_layout(&mut out, "CLEAR_REQUEST_LAYOUT", &clear_layout);
+    m1_emit_layout(&mut out, "CONTROL_REPLY_LAYOUT", &reply_layout);
+    m1_emit_layout(&mut out, "RAISE_LAYOUT", &raise_layout);
+    // The constants of the acceptance vectors, so that the generated EL0 programs
+    // and the harness read the same numbers and not two copies of them.
+    m1_const(&mut out, "V1_VALUE_A", "u64", value_a);
+    m1_const(&mut out, "V1_VALUE_B", "u64", value_b);
+    for (i, v) in kept_values.iter().enumerate() {
+        m1_const(&mut out, &format!("V1_REG_{}", i), "u64", *v);
+    }
+    m1_const(&mut out, "V3_FAULTING_INSN", "u32", insn);
+    m1_const(&mut out, "V3_PATTERN", "u64", 0x5a5a_5a5a_5a5a_5a5a);
+    out.push_str("/// The labels of `regression_gate/existing_selftests`.\n");
+    out.push_str("pub const GATE_LABELS: &[&str] = &[\n");
+    for label in &labels {
+        out.push_str(&format!("    {label:?},\n"));
+    }
+    out.push_str("];\n");
+
+    let path = out_dir.join("m1_spec.rs");
+    fs::write(&path, out).expect("write m1_spec.rs");
+    println!("cargo:m1_spec={}", path.display());
+    println!(
+        "cargo:m1_spec_values=header {}, largest message {}, queue {}, set request {}, raise {}, {} gate label(s)",
+        header_size, largest, queue_length, set_size, raise_size, labels.len()
+    );
+}
+
+/// The exception type of the two abort classes: `exception_class[0].exception_type`.
+fn translation_type_of(kinds: &Json) -> u64 {
+    kinds
+        .get("exception_class")
+        .and_then(Json::as_arr)
+        .expect("exception_class")
+        .iter()
+        .map(|c| c.get("exception_type").and_then(Json::as_u64).unwrap_or(999))
+        .fold(None::<u64>, |acc, v| match acc {
+            None => Some(v),
+            Some(a) => {
+                assert_eq!(a, v, "the two abort classes name different exception types");
+                Some(a)
+            }
+        })
+        .expect("an exception class")
+}
+
+/// Every `.rs` file under `dir`, concatenated (for the gate-label check).
+fn collect_rust_sources(dir: &Path, out: &mut String) {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust_sources(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            if let Ok(text) = fs::read_to_string(&path) {
+                out.push_str(&text);
+                out.push('\n');
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M1: the EL0 programs the four acceptance vectors run
+// ---------------------------------------------------------------------------
+//
+// `43_m1_acceptance.jsonl` states each vector as a sequence of calls with the
+// registers and the values they carry. The programs below are those sequences, as
+// machine code the build emits, and the kernel-side harness in `exec/m1_run.rs`
+// checks the observations they leave behind.
+//
+// Layout of one run (the harness maps it, the program only uses offsets):
+//
+// ```text
+// offset      page        contents
+// 0x0000      code        the program; entry points at fixed offsets
+// 0x1000      data        the message buffer, the cells and the observations
+// 0x2000      stack       the first thread's stack (top at 0x2ff0)
+// 0x3000      stack       a created thread's stack (top at 0x3ff0)
+// ```
+//
+// `ADR` is PC-relative and takes a 4-byte-scaled immediate, so every address the
+// programs compute is an offset from their own base and no program depends on
+// where the harness mapped it.
+
+/// The offset of the data page.
+const M1_DATA: u64 = 0x1000;
+/// The top of the first thread's stack (16-byte aligned, inside page 2).
+const M1_STACK0_TOP: u64 = 0x2ff0;
+/// The top of the stack a created thread runs on (inside page 3).
+const M1_STACK1_TOP: u64 = 0x3ff0;
+/// Pages one run maps.
+const M1_PAGES: u64 = 4;
+
+// The data page, as offsets from its base.
+const D_MSG: u64 = 0x000; // 512 bytes of message buffer
+const D_XCELL: u64 = 0x200; // the address cell of the VM calls
+const D_TS: u64 = 0x208; // the task port name
+const D_PNAME: u64 = 0x210; // the receive port a created thread sends to
+const D_CHILD: u64 = 0x218; // the cell a create call writes the thread port name to
+const D_ID0: u64 = 0x220; // the identifier of the first thread
+const D_E_TASK: u64 = 0x228; // the task-scope exception port
+const D_E_THREAD: u64 = 0x230; // the thread-scope exception port
+const D_RP: u64 = 0x238; // the reply port name
+const D_RESULT: u64 = 0x240; // the cell the faulting thread writes
+const D_SNAME: u64 = 0x248; // the service port name a lookup reply delivered
+const D_WAIT: u64 = 0x250; // the port the wait of the fault vectors receives on
+const D_X: u64 = 0x258; // the address the map call returned
+/// A second message buffer, inside the 512 bytes the first one occupies: the two
+/// holds of the identity names send messages of their own after the raise message
+/// was read out, and the raise message must stay where the answer needs it.
+const D_MSG2: u64 = 0x180;
+// Observations start here and are 8 bytes each.
+const O_BASE: u64 = 0x400;
+
+/// The registers the fault vector's pattern check uses, each for one purpose:
+/// the address the map call returned, the pattern, and the value read back.
+const FAULT_ADDR_REG: u32 = 11;
+const FAULT_PATTERN_REG: u32 = 10;
+const FAULT_READBACK_REG: u32 = 12;
+
+/// The vector that must run with **no** exception port registered, so its program
+/// sends no set request (`43_m1_acceptance.jsonl/test_vector/
+/// fault_without_handler_ends_task`).
+const FAULT_MODE_WITHOUT_REGISTRATION: u64 = 4;
+
+/// One observation slot: a name and its offset from the data page base.
+#[derive(Clone)]
+struct Slot(&'static str, u64);
+
+/// A program under construction: the emitter plus the observations it writes.
+struct Prog {
+    a: Asm,
+    slots: Vec<Slot>,
+}
+
+impl Prog {
+    fn new() -> Self {
+        Self {
+            a: Asm::new(0),
+            slots: Vec::new(),
+        }
+    }
+
+    /// The offset of a slot, registering it the first time it is named.
+    fn slot(&mut self, name: &'static str) -> u64 {
+        if let Some(s) = self.slots.iter().find(|s| s.0 == name) {
+            return s.1;
+        }
+        let off = O_BASE + (self.slots.len() as u64) * 8;
+        self.slots.push(Slot(name, off));
+        off
+    }
+
+    /// Store `rt` (64 bits) into the slot `name`.
+    fn obs(&mut self, name: &'static str, rt: u32) -> &mut Self {
+        let off = self.slot(name);
+        self.a.emit(str_x(rt, 25, off as u16));
+        self
+    }
+
+    /// `ldr x{rt}, [x25, #off]`
+    ///
+    /// The encoder divides the offset by 8, so an offset that is not a multiple of 8
+    /// would silently name another cell: the build refuses one here instead of
+    /// emitting a program that reads the wrong field.
+    fn ld(&mut self, rt: u32, off: u64) -> &mut Self {
+        assert_eq!(
+            off % 8,
+            0,
+            "a 64-bit load at {off:#x} is not 8-byte aligned: the encoder scales the offset by 8"
+        );
+        self.a.emit(ldr_x(rt, 25, off as u16));
+        self
+    }
+
+    /// `str x{rt}, [x25, #off]`
+    fn st(&mut self, rt: u32, off: u64) -> &mut Self {
+        assert_eq!(
+            off % 8,
+            0,
+            "a 64-bit store at {off:#x} is not 8-byte aligned: the encoder scales the offset by 8"
+        );
+        self.a.emit(str_x(rt, 25, off as u16));
+        self
+    }
+
+    /// `str w{rt}, [x25, #off]`
+    fn stw(&mut self, rt: u32, off: u64) -> &mut Self {
+        assert_eq!(
+            off % 4,
+            0,
+            "a 32-bit store at {off:#x} is not 4-byte aligned: the encoder scales the offset by 4"
+        );
+        self.a.emit(str_w(rt, 25, off as u16));
+        self
+    }
+
+    /// A 32-bit constant into `rt`, through the temporary `x9`.
+    fn stw_imm(&mut self, off: u64, value: u64) -> &mut Self {
+        self.a.mov_imm(9, value);
+        self.a.emit(str_w(9, 25, off as u16));
+        self
+    }
+
+    /// A 64-bit constant into the cell at `off`.
+    fn st_imm(&mut self, off: u64, value: u64) -> &mut Self {
+        self.a.mov_imm(9, value);
+        self.a.emit(str_x(9, 25, off as u16));
+        self
+    }
+
+    /// `x{rd} = base + offset` (the address of something in the mapping).
+    fn adr(&mut self, rd: u32, offset: u64) -> &mut Self {
+        self.a.adr(rd, offset);
+        self
+    }
+
+    /// A 64-bit constant into `rd`.
+    fn imm(&mut self, rd: u32, value: u64) -> &mut Self {
+        self.a.mov_imm(rd, value);
+        self
+    }
+
+    /// `mov rd, rm`
+    fn mov(&mut self, rd: u32, rm: u32) -> &mut Self {
+        self.a.emit(mov_x(rd, rm));
+        self
+    }
+
+    /// `svc #0x80`, the immediate every program of this project uses.
+    fn svc(&mut self) -> &mut Self {
+        self.a.emit(svc(0x80));
+        self
+    }
+
+    /// Set `x16` to the negated table index of a Mach trap.
+    fn trap(&mut self, index: u64) -> &mut Self {
+        self.imm(16, (!index).wrapping_add(1));
+        self
+    }
+
+    /// The platform entry (`x16` low 32 bits = `0x80000000`).
+    fn platform(&mut self) -> &mut Self {
+        self.imm(16, 0x8000_0000);
+        self
+    }
+
+    /// A BSD call number in `x16`.
+    fn bsd(&mut self, number: u64) -> &mut Self {
+        self.imm(16, number);
+        self
+    }
+
+    fn label(&mut self, name: &'static str) -> &mut Self {
+        self.a.label(name);
+        self
+    }
+
+    fn b(&mut self, name: &'static str) -> &mut Self {
+        self.a.b(name);
+        self
+    }
+
+    fn beq(&mut self, name: &'static str) -> &mut Self {
+        self.a.bcond(COND_EQ, name);
+        self
+    }
+
+    fn bne(&mut self, name: &'static str) -> &mut Self {
+        self.a.bcond(COND_NE, name);
+        self
+    }
+
+    /// `cmp x{rn}, #imm`
+    fn cmp(&mut self, rn: u32, imm: u16) -> &mut Self {
+        self.a.emit(cmp_x_imm(rn, imm));
+        self
+    }
+
+    /// Write every constant field of a message shape; the fields the shape leaves
+    /// to run time are written by the caller, and this method checks that they are
+    /// at a different offset from every constant it writes.
+    fn shape(&mut self, shape: Shape) -> &mut Self {
+        for (offset, size, value) in shape {
+            if let Some(v) = value {
+                assert!(*size == 4, "only 32-bit fields are written from a shape");
+                self.stw_imm(*offset, *v);
+            }
+        }
+        self
+    }
+
+    /// Pad the program up to `offset` bytes.
+    fn align_to(&mut self, offset: u64) -> &mut Self {
+        while (self.a.words.len() as u64) * 4 < offset {
+            self.a.emit(0xd503_201f); // nop
+        }
+        assert_eq!(
+            (self.a.words.len() as u64) * 4,
+            offset,
+            "the program already passes the entry offset {offset:#x}"
+        );
+        self
+    }
+
+    /// End the program: a spin that a correct run never reaches.
+    fn park(&mut self) -> Vec<u32> {
+        let words = std::mem::replace(&mut self.a, Asm::new(0)).finish();
+        let mut out = words;
+        // `b .` - park on the spot.
+        out.push(0x1400_0000);
+        out
+    }
+
+    fn page(&mut self) -> Vec<u8> {
+        let words = self.park();
+        let mut page = vec![0u8; 0x1000];
+        for (i, w) in words.iter().enumerate() {
+            let at = i * 4;
+            assert!(at + 4 <= page.len(), "the program overflows one page");
+            page[at..at + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        page
+    }
+}
+
+/// Emit the three programs and the constants the harness reads.
+fn generate_m1_programs(out_dir: &Path) {
+    let (threads, threads_slots, t1_entry) = m1_thread_program();
+    let (bootstrap, bootstrap_slots) = m1_bootstrap_program();
+    let (fault, fault_slots, child_entry) = m1_fault_program();
+
+    for (file, page) in [
+        ("m1_threads.bin", &threads),
+        ("m1_bootstrap.bin", &bootstrap),
+        ("m1_fault.bin", &fault),
+    ] {
+        assert_eq!(page.len(), 0x1000, "{file} is not one page");
+        let path = out_dir.join(file);
+        fs::write(&path, page).expect("write M1 program");
+        println!("cargo:m1_program={}", path.display());
+    }
+
+    // The target of the create call is the child entry of each program: the word
+    // there must be an instruction and not padding.
+    assert_ne!(
+        page_word(&threads, t1_entry as usize),
+        0,
+        "the second thread's entry of m1_threads.bin is empty"
+    );
+    assert_ne!(
+        page_word(&fault, child_entry as usize),
+        0,
+        "the faulting entry of m1_fault.bin is empty"
+    );
+    // The faulting instruction is the word `43_m1_acceptance.jsonl` names, and it
+    // is the third word of the entry the create call jumps to: the entry stores
+    // one observation and moves `x0` into `x10` before it loads.
+    let entry_words: Vec<u32> = (0..8)
+        .map(|i| page_word(&fault, child_entry as usize + i * 4))
+        .collect();
+    let moved = entry_words
+        .iter()
+        .position(|w| *w == 0xaa00_03ea)
+        .expect("the faulting entry does not move x0 into x10");
+    // The load must be the instruction right after the move, not merely somewhere
+    // in the entry: the address it reads through has to be the one the create call
+    // passed in `x0`, or the message's `code[1]` would name another address.
+    assert_eq!(
+        entry_words[moved + 1],
+        0xf940_0149,
+        "the faulting entry does not load through x10 with `ldr x9, [x10]` right after it moved x0 into x10"
+    );
+    let faulting_at = child_entry as usize + (moved + 1) * 4;
+    // The word occurs once in the page, so the instruction word of a raise message
+    // can only be this load and no other instruction.
+    assert_eq!(
+        fault
+            .chunks_exact(4)
+            .filter(|w| page_word(w, 0) == 0xf940_0149)
+            .count(),
+        1,
+        "`ldr x9, [x10]` appears more than once in m1_fault.bin"
+    );
+
+    // ---- the premises the vectors rest on, read out of the emitted pages ----
+    //
+    // Each check below is a property of the *emitted* program that a vector depends
+    // on. They are decided here, at build time, so that a program which stopped
+    // arranging its own premise stops the build instead of reporting a FAIL of a
+    // system that is correct (or, worse, a row that passes for the wrong reason).
+
+    let slot_of = |slots: &[Slot], name: &str| -> u64 {
+        slots
+            .iter()
+            .find(|s| s.0 == name)
+            .map(|s| s.1)
+            .unwrap_or_else(|| panic!("the program writes no observation named `{name}`"))
+    };
+
+    // (1) The pattern of the fault vector is written at the address the map call
+    // returned and read back from the same address.
+    //
+    // `43_m1_acceptance.jsonl/test_vector/exception_delivered_and_retried`, step S3:
+    // "store the pattern 0x1111111122222222 at X and read it back". A store whose
+    // address register holds the pattern, or a read-back from another address, would
+    // make the premise of the fault something other than what the record states.
+    let store = str_x(FAULT_PATTERN_REG, FAULT_ADDR_REG, 0);
+    let read_back = ldr_x(FAULT_READBACK_REG, FAULT_ADDR_REG, 0);
+    let store_at = find_word(&fault, store, 0).expect(
+        "m1_fault.bin does not write the pattern through the register that holds X",
+    );
+    assert_eq!(
+        find_word(&fault, read_back, 0),
+        Some(store_at + 4),
+        "m1_fault.bin does not read the pattern back from the address it was written to: the load must follow the store and name the same base register"
+    );
+    // The two observations the harness compares: the address the store named and the
+    // value the load answered.
+    let pattern_addr_slot = slot_of(&fault_slots, "PATTERN_ADDR");
+    let pattern_read_slot = slot_of(&fault_slots, "PATTERN_READ");
+    assert!(
+        matches!(find_word(&fault, str_x(FAULT_ADDR_REG, 25, pattern_addr_slot as u16), store_at), Some(a) if a > store_at),
+        "m1_fault.bin does not observe the address the pattern was written to"
+    );
+    assert!(
+        matches!(find_word(&fault, str_x(FAULT_READBACK_REG, 25, pattern_read_slot as u16), store_at), Some(a) if a > store_at),
+        "m1_fault.bin does not observe the value the read-back answered"
+    );
+    // The two defects this replaces: the pattern used as its own address, and the
+    // address cell overwritten with the value that was read back.
+    assert_eq!(
+        find_word(&fault, str_x(FAULT_PATTERN_REG, FAULT_PATTERN_REG, 0), 0),
+        None,
+        "m1_fault.bin stores the pattern at the pattern's own value as an address"
+    );
+    assert_eq!(
+        find_word(&fault, str_x(FAULT_READBACK_REG, 25, D_XCELL as u16), 0),
+        None,
+        "m1_fault.bin overwrites the address cell with the value it read back instead of leaving X there"
+    );
+    // The address the store uses is the one the map call wrote.
+    assert!(
+        matches!(
+            find_word(&fault, ldr_x(FAULT_ADDR_REG, 25, D_X as u16), 0),
+            Some(a) if a < store_at
+        ),
+        "m1_fault.bin stores the pattern at an address other than the one the map call returned"
+    );
+
+    // (2) The vector that must register nothing sends no set request.
+    //
+    // `43_m1_acceptance.jsonl/test_vector/fault_without_handler_ends_task`, premise
+    // "no exception port is registered at either scope": a program that sent a set
+    // request would register one, and the fault would then be handled.
+    let cmp_mode = cmp_x_imm(21, FAULT_MODE_WITHOUT_REGISTRATION as u16);
+    let is_adr_x0 = |w: u32| w & 0x9f00_001f == 0x1000_0000;
+    // The guard is the one comparison of the mode whose next word is a `b.eq` landing
+    // on the `adr x0` of the create call: the same comparison occurs again in the
+    // wait dispatch, and a check that took the first match would be reading the wrong
+    // one once the guard was removed.
+    let mut guard: Option<(usize, usize, u32, usize)> = None;
+    let mut from = 0usize;
+    while let Some(hit) = find_word(&fault, cmp_mode, from) {
+        let branch_at = hit + 4;
+        if branch_at + 4 <= fault.len() {
+            let branch = page_word(&fault, branch_at);
+            // `0101010 0 imm19 0 cond`: the opcode bits are 31:24 and bit 4.
+            let is_bcond = branch & 0xff00_0010 == 0x5400_0000;
+            if is_bcond && branch & 0x1f == COND_EQ {
+                let target = bcond_target(branch_at, branch);
+                if target + 4 <= fault.len() && is_adr_x0(page_word(&fault, target)) {
+                    guard = Some((hit, branch_at, branch, target));
+                    break;
+                }
+            }
+        }
+        from = hit + 4;
+    }
+    let (_cmp_at, branch_at, branch, target) = guard.expect(
+        "m1_fault.bin does not compare the mode before the set request and skip to the create call: the vector with no handler would register an exception port",
+    );
+    assert_eq!(
+        branch,
+        bcond_word(COND_EQ, branch_at, target),
+        "the branch of the no-handler vector does not encode the distance to its target"
+    );
+    let set_sent_slot = slot_of(&fault_slots, "SET_SENT");
+    let set_end = find_word(&fault, str_x(9, 25, set_sent_slot as u16), 0)
+        .expect("m1_fault.bin does not record that it sent the set request");
+    assert!(
+        target > set_end,
+        "the branch of the no-handler vector does not skip the set request block"
+    );
+
+    // (3) The created thread observes its own initial value **before** it installs
+    // one.
+    //
+    // `40_threads_and_scheduling.jsonl/per_thread_value/tpidrro_el0`, field
+    // `observing_the_initial_value`, and row V1-9 of the vector: a system that kept
+    // one value for the task answers a created thread that installs first in exactly
+    // the same way as a per-thread one, so the read that decides it is the first one.
+    let read_op = movz_x(3, 3);
+    let install_op = movz_x(3, 2);
+    let read_at = find_word(&threads, read_op, T1_ENTRY as usize).expect(
+        "the second thread of m1_threads.bin never reads the per-thread value",
+    );
+    let install_at = find_word(&threads, install_op, T1_ENTRY as usize).expect(
+        "the second thread of m1_threads.bin never installs a per-thread value",
+    );
+    let c0_slot = slot_of(&threads_slots, "C0_READ");
+    let c0_at = find_word(&threads, str_x(0, 25, c0_slot as u16), T1_ENTRY as usize).expect(
+        "the second thread of m1_threads.bin does not observe its first read",
+    );
+    assert!(
+        c0_at < install_at,
+        "the first read of the second thread is not taken before it installs a value: row V1-9 would then decide nothing about inheritance"
+    );
+    assert!(
+        read_at < install_at,
+        "the first read of the second thread is not the read operation of the platform entry"
+    );
+
+    // (4) The two sends that decide row V3-10 come after the raise message was read
+    // and before the answer.
+    let h0a_slot = slot_of(&fault_slots, "H0A_STATUS");
+    let h0b_slot = slot_of(&fault_slots, "H0B_STATUS");
+    let h0a_at = find_word(&fault, str_x(0, 25, h0a_slot as u16), 0)
+        .expect("m1_fault.bin does not observe the first hold of the identity names");
+    let h0b_at = find_word(&fault, str_x(0, 25, h0b_slot as u16), 0)
+        .expect("m1_fault.bin does not observe the second hold of the identity names");
+    let answer_slot = slot_of(&fault_slots, "ANSWER_STATUS");
+    let answer_at = find_word(&fault, str_x(0, 25, answer_slot as u16), 0)
+        .expect("m1_fault.bin does not observe the answer of the handler");
+    assert!(
+        h0a_at < h0b_at && h0b_at < answer_at,
+        "the two holds of the identity names are not taken between the raise message and the answer"
+    );
+
+    let mut out = String::new();
+    out.push_str("// Generated by build.rs: the entry points and the observations of the M1 programs.\n");
+    out.push_str("// Edit build.rs, never this file.\n\n");
+    out.push_str(&format!("pub const DATA_PAGE: u64 = {M1_DATA:#x};\n"));
+    out.push_str(&format!("pub const PAGES: u64 = {M1_PAGES:#x};\n"));
+    out.push_str(&format!("pub const STACK0_TOP: u64 = {M1_STACK0_TOP:#x};\n"));
+    out.push_str(&format!("pub const STACK1_TOP: u64 = {M1_STACK1_TOP:#x};\n"));
+    out.push_str(&format!("pub const MSG: u64 = {D_MSG:#x};\n"));
+    out.push_str(&format!("pub const RESULT: u64 = {D_RESULT:#x};\n"));
+    out.push_str(&format!("pub const SECOND_ENTRY: u64 = {t1_entry:#x};\n"));
+    out.push_str(&format!("pub const FAULT_ENTRY: u64 = {child_entry:#x};\n"));
+    // The offset of the words the raise message reports, so that the harness can
+    // compare the record's instruction word with the byte the EL0 program
+    // actually holds (`43_m1_acceptance.jsonl/test_vector/faulting_instruction`).
+    out.push_str(&format!("pub const FAULT_INSN: u64 = {faulting_at:#x};\n"));
+    // The vector whose program registers nothing (see `FAULT_MODE_WITHOUT_REGISTRATION`).
+    out.push_str(&format!(
+        "pub const NO_REGISTRATION_MODE: u64 = {FAULT_MODE_WITHOUT_REGISTRATION:#x};\n"
+    ));
+    for (list, prefix) in [
+        (&threads_slots, "THREAD"),
+        (&bootstrap_slots, "BOOT"),
+        (&fault_slots, "FAULT"),
+    ] {
+        for Slot(name, off) in list.iter() {
+            out.push_str(&format!("/// {prefix}: {name}\npub const {prefix}_{name}: u64 = {off:#x};\n"));
+        }
+    }
+    let path = out_dir.join("m1_prog.rs");
+    fs::write(&path, out).expect("write m1_prog.rs");
+    println!("cargo:m1_prog={}", path.display());
+}
+
+/// Read one word of a generated program page.
+fn page_word(page: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
+}
+
+/// The byte offset of the first occurrence of the instruction word `w` at or after
+/// `from`, in a page of instructions.
+fn find_word(page: &[u8], w: u32, from: usize) -> Option<usize> {
+    let mut at = from & !3;
+    while at + 4 <= page.len() {
+        if page_word(page, at) == w {
+            return Some(at);
+        }
+        at += 4;
+    }
+    None
+}
+
+/// The word the emitter produces for `b.cond` from the byte offset `from` to `to`.
+///
+/// The encoding is the architecture's: `0101 0100 imm19 0 cond`, with `imm19` the
+/// distance in 4-byte units.
+fn bcond_word(cond: u32, from: usize, to: usize) -> u32 {
+    let delta = to as i64 - from as i64;
+    assert!(
+        delta >= -(1 << 20) && delta < (1 << 20),
+        "b.cond out of range"
+    );
+    0x5400_0000 | ((((delta >> 2) as u32) & 0x7ffff) << 5) | cond
+}
+
+/// The byte offset a conditional branch word points at, given where it stands.
+fn bcond_target(at: usize, word: u32) -> usize {
+    let imm19 = (word >> 5) & 0x7ffff;
+    let delta = if imm19 & 0x40000 != 0 {
+        (imm19 as i64) - 0x8_0000
+    } else {
+        imm19 as i64
+    } * 4;
+    (at as i64 + delta) as usize
+}
+
+/// `two_threads_per_thread_value`: the first thread installs `0xA1`, creates a
+/// second thread that installs `0xB2`, plants six callee-saved registers, and
+/// receives the message that thread sends.
+///
+/// The steps are the vector's:
+///
+/// | step | call | what it leaves in the observation page |
+/// |---|---|---|
+/// | S1 / S2 | platform entry, install `0xA1`, then read | the value read (V1-1) |
+/// | S3 | call 372 | the identifier of the first thread (V1-5) |
+/// | S4 | trap 16, a receive port | the name the created thread sends to |
+/// | S5 | call 360 with the child entry, that name and a stack | the thread port name |
+/// | S6 | six register values | - |
+/// | S7 | trap 31, receive with a timeout | status, the six registers, the value read again (V1-6), and the delivered header and body |
+/// | last | trap 31, send to the ended thread's port | `MACH_SEND_INVALID_DEST` (V1-8) |
+///
+/// and the second thread does C1..C5 of the same vector.
+fn m1_thread_program() -> (Vec<u8>, Vec<Slot>, u64) {
+    let mut p = Prog::new();
+    p.adr(25, M1_DATA);
+
+    // The premises: a platform read is served and the task port has a name.
+    p.label("t0");
+    p.platform();
+    p.imm(3, 3);
+    p.svc();
+    p.obs("PREMISE_READ", 0);
+    p.trap(28);
+    p.svc();
+    p.obs("TS", 0);
+    p.st(0, D_TS);
+
+    // S1: install 0xA1.
+    p.imm(0, 0x0000_0000_0000_00a1);
+    p.imm(3, 2);
+    p.platform();
+    p.svc();
+    p.obs("S1_X0", 0);
+
+    // S2: read it back.
+    p.imm(3, 3);
+    p.platform();
+    p.svc();
+    p.obs("S2_READ", 0);
+
+    // S3: the identifier of this thread.
+    p.bsd(372);
+    p.svc();
+    p.obs("ID0", 0);
+    p.st(0, D_ID0);
+
+    // S4: a receive port of this task, trap 16 with the receive right.
+    p.ld(0, D_TS);
+    p.imm(1, 1);
+    p.adr(2, M1_DATA + D_PNAME);
+    p.trap(16);
+    p.svc();
+    p.obs("ALLOC_STATUS", 0);
+    p.ld(9, D_PNAME);
+    p.obs("PNAME", 9);
+
+    // S5: create the second thread.
+    p.adr(0, T1_ENTRY);
+    p.ld(1, D_PNAME);
+    p.adr(2, M1_STACK1_TOP);
+    p.adr(3, M1_DATA + D_CHILD);
+    p.imm(4, 0);
+    p.bsd(360);
+    p.svc();
+    p.obs("CREATE_STATUS", 0);
+    p.ld(9, D_CHILD);
+    p.obs("CHILD_PORT", 9);
+
+    // S6: six values that a switch with the wrong frame size or the wrong slot
+    // would destroy (row V1-7).
+    p.imm(19, 0xc000_0000_0000_0019);
+    p.imm(20, 0xc000_0000_0000_0020);
+    p.imm(21, 0x0000_0000_0000_0021);
+    p.imm(22, 0x0000_0000_0000_0022);
+    p.imm(23, 0x0000_0000_0000_0023);
+    p.imm(24, 0x0000_0000_0000_0024);
+
+    // S7: block on the receive; the second thread runs and sends.
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102); // MACH_RCV_MSG | MACH_RCV_TIMEOUT
+    p.imm(2, 0);
+    p.imm(3, 64);
+    p.ld(4, D_PNAME);
+    p.imm(5, 1000);
+    p.trap(31);
+    p.svc();
+    p.obs("RCV_STATUS", 0);
+
+    // The six values survived the switch (V1-7).
+    for (i, r) in [19u32, 20, 21, 22, 23, 24].iter().enumerate() {
+        p.obs(&["REG19", "REG20", "REG21", "REG22", "REG23", "REG24"][i], *r);
+    }
+
+    // V1-6: the value this thread installed is still its own after the switch.
+    p.imm(3, 3);
+    p.platform();
+    p.svc();
+    p.obs("READ_AFTER", 0);
+
+    // The delivered header and body (V1-3, V1-4, V1-5).
+    p.a.emit(ldr_w(9, 25, (D_MSG + 0) as u16));
+    p.obs("MSG_BITS", 9);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 4) as u16));
+    p.obs("MSG_SIZE", 9);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 8) as u16));
+    p.obs("MSG_REMOTE", 9);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 12) as u16));
+    p.obs("MSG_LOCAL", 9);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 20) as u16));
+    p.obs("MSG_ID", 9);
+    p.ld(9, D_MSG + 24);
+    p.obs("BODY0", 9);
+    p.ld(9, D_MSG + 32);
+    p.obs("BODY1", 9);
+
+    // S7b: a second receive on the same port with its own timeout. Nothing sends on
+    // it any more, so the call can only end in its timeout, and the premise
+    // "the second thread ended" of this vector rests on that answer: while this call
+    // waited, the only thread that could run was the second one, whose last
+    // instruction is the end call of step C5.
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102); // MACH_RCV_MSG | MACH_RCV_TIMEOUT
+    p.imm(2, 0);
+    p.imm(3, 64);
+    p.ld(4, D_PNAME);
+    p.imm(5, 1000);
+    p.trap(31);
+    p.svc();
+    p.obs("RCV2_STATUS", 0);
+
+    // S8 (V1-8): a send to the ended thread's port fails with
+    // MACH_SEND_INVALID_DEST. The message is the 24-byte inline message the record
+    // names: COPY_SEND in the remote field, no local right, no body.
+    p.stw_imm(D_MSG + 0, 0x0000_0013); // COPY_SEND (19) in the remote field
+    p.stw_imm(D_MSG + 4, 24);
+    p.ld(9, D_CHILD);
+    p.stw(9, D_MSG + 8);
+    p.stw_imm(D_MSG + 12, 0);
+    p.stw_imm(D_MSG + 16, 0);
+    p.stw_imm(D_MSG + 20, 0x0000_4212);
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 1); // MACH_SEND_MSG
+    p.imm(2, 24);
+    p.trap(31);
+    p.svc();
+    p.obs("SEND_CHILD_STATUS", 0);
+
+    // S9 (V1-10): the deallocation call of the dead name answers 0. The name is
+    // still a name of this task's space, because the end of a thread leaves the name
+    // it was given in place (`dead_name_contract/dead_and_absent`).
+    p.ld(0, D_TS);
+    p.ld(1, D_CHILD);
+    p.trap(18); // mach_port_deallocate
+    p.svc();
+    p.obs("DEALLOC_CHILD_STATUS", 0);
+
+    // S10 (V1-11): the same send and the same deallocation again. The send answers
+    // the same status, because a name that names nothing answers like a dead one,
+    // and the deallocation now answers a non-zero status: there is no reference left
+    // to drop. The two states are separated by the pair and not by the send.
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 1);
+    p.imm(2, 24);
+    p.trap(31);
+    p.svc();
+    p.obs("SEND2_STATUS", 0);
+    p.ld(0, D_TS);
+    p.ld(1, D_CHILD);
+    p.trap(18);
+    p.svc();
+    p.obs("DEALLOC2_STATUS", 0);
+
+    // End of the first thread: the task ends with an ordinary end.
+    p.obs("T0_DONE", 0);
+    p.imm(0, 0);
+    p.bsd(1); // exit
+    p.svc();
+    p.label("t0_end");
+    p.a.b("t0_end");
+
+    // ---- the second thread ----
+    p.align_to(T1_ENTRY);
+    p.adr(25, M1_DATA);
+
+    // C0: the first read of the created thread, before it installs anything
+    // (`40_threads_and_scheduling.jsonl/per_thread_value/tpidrro_el0`, field
+    // `observing_the_initial_value`; row V1-9). A thread that inherited the
+    // creator's 0xA1 would answer here, and the two rows that install first could
+    // not tell the two systems apart.
+    p.imm(3, 3); // the read operation of the platform entry
+    p.platform();
+    p.svc();
+    p.obs("C0_READ", 0);
+
+    // C1: install 0xB2 (its own value, not the creator's).
+    p.imm(0, 0x0000_0000_0000_00b2);
+    p.imm(3, 2);
+    p.platform();
+    p.svc();
+    p.obs("C1_X0", 0);
+
+    // C2: read it back.
+    p.imm(3, 3);
+    p.platform();
+    p.svc();
+    p.obs("C2_READ", 0);
+
+    // C3: build the 40-byte message.
+    p.stw_imm(D_MSG + 0, 0x0000_0014); // MAKE_SEND in the remote field
+    p.stw_imm(D_MSG + 4, 40);
+    p.a.emit(ldr_w(9, 25, D_PNAME as u16));
+    p.stw(9, D_MSG + 8);
+    p.stw_imm(D_MSG + 12, 0);
+    p.stw_imm(D_MSG + 16, 0);
+    p.stw_imm(D_MSG + 20, 0x0000_4211);
+    p.imm(9, 0x0000_0000_0000_00b2);
+    p.st(9, D_MSG + 24);
+    p.bsd(372);
+    p.svc();
+    p.st(0, D_MSG + 32);
+
+    // C4: send it.
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 1);
+    p.imm(2, 40);
+    p.trap(31);
+    p.svc();
+    p.obs("C4_STATUS", 0);
+
+    // C5: end this thread.
+    p.imm(0, 0);
+    p.imm(1, 0);
+    p.imm(2, 0);
+    p.imm(3, 0);
+    p.bsd(361);
+    p.svc();
+    p.label("t1_end");
+    p.a.b("t1_end");
+
+    let slots = p.slots.clone();
+    (p.page(), slots, T1_ENTRY)
+}
+
+/// One field of a message an EL0 program builds: the offset, the width, and the
+/// value the program stores there. `None` is a name or a result the program writes
+/// from a register at run time.
+type Shape = &'static [(u64, u32, Option<u64>)];
+
+/// The 56-byte set request of `41_exception_delivery.jsonl/control_message`.
+///
+/// Every constant of the record is here once, and both the emitted program and the
+/// build-time check read this table, so a program that stored a value at the wrong
+/// offset - or a record whose layout moved - stops the build.
+const SET_REQUEST_SHAPE: Shape = &[
+    (0, 4, Some(0x8000_1513)), // msgh_bits
+    (4, 4, Some(56)),          // msgh_size
+    (8, 4, None),              // msgh_remote_port: the task port
+    (12, 4, None),             // msgh_local_port: the reply port
+    (16, 4, Some(0)),          // msgh_voucher_port
+    (20, 4, Some(0x4301)),     // msgh_id
+    (24, 4, Some(1)),          // msgh_descriptor_count
+    (28, 4, None),             // descriptor[0].name: the port that is installed
+    (32, 4, Some(0x0014_0000)), // descriptor[0].word: MAKE_SEND, port descriptor
+    (36, 4, Some(0)),          // descriptor[0].pad_end
+    (40, 4, Some(0x0000_0002)), // exception_mask: EXC_BAD_ACCESS
+    (44, 4, Some(1)),          // behavior: EXCEPTION_DEFAULT
+    (48, 4, Some(0)),          // new_flavor: the no-state flavour
+    (52, 4, Some(0)),          // pad
+];
+
+/// The 40-byte clear request of the same record.
+const CLEAR_REQUEST_SHAPE: Shape = &[
+    (0, 4, Some(0x0000_1513)),
+    (4, 4, Some(40)),
+    (8, 4, None),
+    (12, 4, None),
+    (16, 4, Some(0)),
+    (20, 4, Some(0x4302)),
+    (24, 4, Some(0x0000_0002)),
+    (28, 4, Some(0)),
+    (32, 4, Some(0)),
+    (36, 4, Some(0)),
+];
+
+/// Check one shape against the layout of the record it comes from.
+///
+/// Two properties are checked, and each of them catches a different mistake:
+///
+/// * the shape is contiguous from 0 and covers exactly the bytes the record's
+///   layout covers, so a field the program forgets or moves stops the build (a
+///   record whose own layout is not contiguous was already refused above);
+/// * every value the record states is the value the shape writes at that offset, so
+///   a program that writes the right *number* at the wrong place stops the build
+///   too. A field the record states and the shape leaves to run time is accepted
+///   only for the four name fields, which hold names of the caller's space.
+fn m1_check_shape(label: &str, layout: &[M1Field], shape: Shape) {
+    let mut at = 0u64;
+    for (offset, size, _) in shape {
+        assert_eq!(
+            *offset, at,
+            "{label}: the shape jumps from {at} to {offset}"
+        );
+        at += *size as u64;
+    }
+    let total: u64 = layout.iter().map(|f| f.size as u64).sum();
+    assert_eq!(
+        at, total,
+        "{label}: the shape covers {at} byte(s), the record {total}"
+    );
+    for field in layout {
+        let stated = match field.value {
+            Some(v) => v,
+            None => continue,
+        };
+        match shape
+            .iter()
+            .find(|(offset, _, _)| *offset == field.offset as u64)
+        {
+            Some((_, size, Some(written))) => {
+                assert!(
+                    *size as u32 == field.size || field.size % *size == 0,
+                    "{label}: the shape writes {} byte(s) into the {}-byte field `{}`",
+                    size,
+                    field.size,
+                    field.field
+                );
+                assert_eq!(
+                    *written, stated,
+                    "{label}: the shape writes {written:#x} into `{}`, the record states {stated:#x}",
+                    field.field
+                );
+            }
+            _ => {
+                assert!(
+                    is_runtime_field(&field.field),
+                    "{label}: the record states {stated:#x} for `{}` and the shape writes nothing",
+                    field.field
+                );
+            }
+        }
+    }
+}
+
+/// True for the fields a program writes from a register rather than a constant.
+fn is_runtime_field(field: &str) -> bool {
+    matches!(
+        field,
+        "msgh_remote_port" | "msgh_local_port" | "descriptor[0].name" | "descriptor[1].name"
+    )
+}
+
+/// The entry of the second thread of `m1_threads.bin`.
+const T1_ENTRY: u64 = 0x300;
+/// The entry of the faulting thread of `m1_fault.bin`. It sits past the body of
+/// the first thread, which is the longest of the three programs.
+const FAULT_ENTRY: u64 = 0x800;
+
+/// `bootstrap_round_trip`: the lookup of the echo service through the bootstrap
+/// name a task holds from creation, and one round trip through the service.
+///
+/// | step | call | expectation |
+/// |---|---|---|
+/// | S1 | trap 26 | the reply port |
+/// | S2..S4 | the lookup request, sent and answered | the reply carries the status and the service name |
+/// | S6..S8 | the echo request, sent and answered | the same 16 bytes back |
+/// | S10 | a receive with a timeout of 0 | `MACH_RCV_TIMED_OUT`: the reply right was spent |
+fn m1_bootstrap_program() -> (Vec<u8>, Vec<Slot>) {
+    let mut p = Prog::new();
+    p.adr(25, M1_DATA);
+    p.label("boot");
+
+    // S1: the reply port.
+    p.trap(26);
+    p.svc();
+    p.obs("RP", 0);
+    p.st(0, D_RP);
+
+    // S2: the 32-byte lookup request.
+    p.stw_imm(D_MSG + 0, 0x0000_1513);
+    p.stw_imm(D_MSG + 4, 32);
+    p.stw_imm(D_MSG + 8, 0x0000_0101); // the bootstrap name
+    p.a.emit(ldr_w(9, 25, D_RP as u16));
+    p.stw(9, D_MSG + 12);
+    p.stw_imm(D_MSG + 16, 0);
+    p.stw_imm(D_MSG + 20, 0x0000_4201);
+    // The body: the key of the echo service (8 bytes at offset 24).
+    p.st_imm(D_MSG + 24, 1);
+
+    // S3: send it.
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 1);
+    p.imm(2, 32);
+    p.trap(31);
+    p.svc();
+    p.obs("S3_STATUS", 0);
+
+    // S4: receive the answer.
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102);
+    p.imm(2, 0);
+    p.imm(3, 64);
+    p.ld(4, D_RP);
+    p.imm(5, 1000);
+    p.trap(31);
+    p.svc();
+    p.obs("S4_STATUS", 0);
+
+    // S5: what the answer carried.
+    for (name, off) in [
+        ("LOOKUP_ID", 20u64),
+        ("LOOKUP_SIZE", 4),
+        ("LOOKUP_REMOTE", 8),
+        ("LOOKUP_LOCAL", 12),
+        ("LOOKUP_BITS", 0),
+    ] {
+        p.a.emit(ldr_w(9, 25, (D_MSG + off) as u16));
+        p.obs(name, 9);
+    }
+    p.ld(9, D_MSG + 24);
+    p.obs("LOOKUP_STATUS", 9);
+    p.ld(9, D_MSG + 32);
+    p.obs("LOOKUP_KEY", 9);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 12) as u16));
+    p.st(9, D_SNAME); // the name of the echo service
+
+    // S6: the 40-byte echo request.
+    p.stw_imm(D_MSG + 0, 0x0000_1513);
+    p.stw_imm(D_MSG + 4, 40);
+    p.a.emit(ldr_w(9, 25, D_SNAME as u16));
+    p.stw(9, D_MSG + 8);
+    p.a.emit(ldr_w(9, 25, D_RP as u16));
+    p.stw(9, D_MSG + 12);
+    p.stw_imm(D_MSG + 16, 0);
+    p.stw_imm(D_MSG + 20, 0x0000_4210);
+    p.st_imm(D_MSG + 24, 0xdead_beef_cafe_babe);
+    p.st_imm(D_MSG + 32, 0x0000_0000_0000_00a1);
+
+    // S7: send it.
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 1);
+    p.imm(2, 40);
+    p.trap(31);
+    p.svc();
+    p.obs("S7_STATUS", 0);
+
+    // S8: receive the answer.
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102);
+    p.imm(2, 0);
+    p.imm(3, 64);
+    p.ld(4, D_RP);
+    p.imm(5, 1000);
+    p.trap(31);
+    p.svc();
+    p.obs("S8_STATUS", 0);
+
+    // S9: what the echo answer carried.
+    for (name, off) in [
+        ("ECHO_ID", 20u64),
+        ("ECHO_SIZE", 4),
+        ("ECHO_REMOTE", 8),
+        ("ECHO_LOCAL", 12),
+        ("ECHO_BITS", 0),
+    ] {
+        p.a.emit(ldr_w(9, 25, (D_MSG + off) as u16));
+        p.obs(name, 9);
+    }
+    p.ld(9, D_MSG + 24);
+    p.obs("ECHO_W24", 9);
+    p.ld(9, D_MSG + 32);
+    p.obs("ECHO_W32", 9);
+
+    // S10: a receive with a timeout of 0. The reply right was spent by the single
+    // answer, so no second one exists (V2-7).
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102);
+    p.imm(2, 0);
+    p.imm(3, 64);
+    p.ld(4, D_RP);
+    p.imm(5, 0);
+    p.trap(31);
+    p.svc();
+    p.obs("S10_STATUS", 0);
+
+    p.imm(0, 0);
+    p.bsd(1);
+    p.svc();
+    p.label("boot_end");
+    p.a.b("boot_end");
+
+    let slots = p.slots.clone();
+    (p.page(), slots)
+}
+
+/// The three vectors that end in a fault, as one program with the vector in the
+/// first argument:
+///
+/// | mode | vector | what the program does |
+/// |---|---|---|
+/// | 3 | `exception_delivered_and_retried` | registers the task scope, creates the faulting thread, receives the raise message, maps the page, answers success |
+/// | 4 | `fault_without_handler_ends_task` | registers nothing and waits on a port no thread sends to |
+/// | 5 | `fault_after_clear_ends_task` | registers, clears, then waits on the same port |
+/// | 6 | `thread_scope_before_task_scope` | registers both scopes and waits on the thread scope only |
+///
+/// `x0` holds the mode at the entry, which is the `argc` the harness passes.
+fn m1_fault_program() -> (Vec<u8>, Vec<Slot>, u64) {
+    let mut p = Prog::new();
+    p.adr(25, M1_DATA);
+    p.label("main");
+    p.mov(21, 0); // the mode
+    p.obs("MODE", 21);
+
+    // The sentinel the vectors check (V4-4, V5-3): no thread may write it.
+    p.st_imm(D_RESULT, 0xffff_ffff_ffff_ffff);
+
+    // "This vector sent no set request" is an observation of its own, and it starts
+    // at 0 so that the vector whose premise is "no exception port is registered"
+    // cannot read a value an earlier mode wrote.
+    p.imm(9, 0);
+    p.obs("SET_SENT", 9);
+
+    // S1: the task port.
+    p.trap(28);
+    p.svc();
+    p.obs("TS", 0);
+    p.st(0, D_TS);
+
+    // S2: map 16 KiB anywhere.
+    p.ld(0, D_TS);
+    p.adr(1, M1_DATA + D_XCELL);
+    p.imm(2, 0x4000);
+    p.imm(3, 0);
+    p.imm(4, 1); // VM_FLAGS_ANYWHERE
+    p.imm(5, 3); // read and write
+    p.trap(15);
+    p.svc();
+    p.obs("MAP_STATUS", 0);
+    p.ld(9, D_XCELL);
+    p.obs("X", 9);
+    p.st(9, D_X);
+
+    // S3: the pattern, written at X and read back **from X** (the premise of the
+    // fault). The address lives in a register of its own (`x{FAULT_ADDR_REG}`) and
+    // the pattern in another, so neither the store nor the load can name something
+    // other than the range the map call returned; the observation
+    // `PATTERN_ADDR` is that register, and the harness compares it with X before it
+    // reads the address's own observation.
+    p.ld(FAULT_ADDR_REG, D_X);
+    p.imm(FAULT_PATTERN_REG, 0x1111_1111_2222_2222);
+    p.a.emit(str_x(FAULT_PATTERN_REG, FAULT_ADDR_REG, 0));
+    p.a.emit(ldr_x(FAULT_READBACK_REG, FAULT_ADDR_REG, 0));
+    p.obs("PATTERN_ADDR", FAULT_ADDR_REG);
+    p.obs("PATTERN_READ", FAULT_READBACK_REG);
+
+    // S4: deallocate the range, so that nothing of it translates.
+    p.ld(0, D_TS);
+    p.ld(1, D_X);
+    p.imm(2, 0x4000);
+    p.trap(12);
+    p.svc();
+    p.obs("DEALLOC_STATUS", 0);
+
+    // S5: the exception port. Every vector allocates one; the vector with no
+    // handler simply never registers it and waits on it instead.
+    p.ld(0, D_TS);
+    p.imm(1, 1);
+    p.adr(2, M1_DATA + D_E_TASK);
+    p.trap(16);
+    p.svc();
+    p.obs("E_TASK_STATUS", 0);
+    p.ld(9, D_E_TASK);
+    p.obs("E_TASK", 9);
+    // The thread scope needs a port of its own and the task scope of the other
+    // vector is the same object, so each mode allocates what it registers.
+    p.cmp(21, 6);
+    p.bne("replyport");
+    p.ld(0, D_TS);
+    p.imm(1, 1);
+    p.adr(2, M1_DATA + D_E_THREAD);
+    p.trap(16);
+    p.svc();
+    p.obs("E_THREAD_STATUS", 0);
+    p.ld(9, D_E_THREAD);
+    p.obs("E_THREAD", 9);
+
+    // S6: the reply port of the registrations.
+    p.label("replyport");
+    p.trap(26);
+    p.svc();
+    p.st(0, D_RP);
+
+    // S7: the set request, to the task port with the receive port in the
+    // descriptor (41_exception_delivery.jsonl/control_message). The constants come
+    // from `SET_REQUEST_SHAPE`, which the build checked against the record's own
+    // layout; the three names are written from the registers that hold them.
+    //
+    // One vector registers **nothing**: `fault_without_handler_ends_task` needs a
+    // fault that no scope takes, so its program must not send a set request at all
+    // (a registration, even one that a later call removed, would make the vector
+    // decide a state it does not describe). The branch below is that rule, and the
+    // build reads it out of the emitted page.
+    p.label("registrations");
+    p.cmp(21, FAULT_MODE_WITHOUT_REGISTRATION as u16);
+    p.beq("create");
+    p.shape(SET_REQUEST_SHAPE);
+    p.ld(9, D_TS);
+    p.stw(9, D_MSG + 8);
+    p.ld(9, D_RP);
+    p.stw(9, D_MSG + 12);
+    p.ld(9, D_E_TASK);
+    p.stw(9, D_MSG + 28);
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 1);
+    p.imm(2, 56);
+    p.trap(31);
+    p.svc();
+    p.obs("SET_SEND", 0);
+    // and its answer
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102);
+    p.imm(2, 0);
+    p.imm(3, 64);
+    p.ld(4, D_RP);
+    p.imm(5, 1000);
+    p.trap(31);
+    p.svc();
+    p.obs("SET_RCV", 0);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 20) as u16));
+    p.obs("SET_REPLY_ID", 9);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 24) as u16));
+    p.obs("SET_STATUS", 9);
+    p.imm(9, 1);
+    p.obs("SET_SENT", 9);
+
+    // The clear request, for the vector that removes the registration again.
+    p.cmp(21, 5);
+    p.bne("create");
+    p.shape(CLEAR_REQUEST_SHAPE);
+    p.ld(9, D_TS);
+    p.stw(9, D_MSG + 8);
+    p.ld(9, D_RP);
+    p.stw(9, D_MSG + 12);
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 1);
+    p.imm(2, 40);
+    p.trap(31);
+    p.svc();
+    p.obs("CLEAR_SEND", 0);
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102);
+    p.imm(2, 0);
+    p.imm(3, 64);
+    p.ld(4, D_RP);
+    p.imm(5, 1000);
+    p.trap(31);
+    p.svc();
+    p.obs("CLEAR_RCV", 0);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 20) as u16));
+    p.obs("CLEAR_REPLY_ID", 9);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 24) as u16));
+    p.obs("CLEAR_STATUS", 9);
+
+    // Create the faulting thread with the address as its argument.
+    p.label("create");
+    p.adr(0, FAULT_ENTRY);
+    p.ld(1, D_X);
+    p.adr(2, M1_STACK1_TOP);
+    p.adr(3, M1_DATA + D_CHILD);
+    p.imm(4, 0);
+    p.bsd(360);
+    p.svc();
+    p.obs("CREATE_STATUS", 0);
+    p.ld(9, D_CHILD);
+    p.obs("CHILD_PORT", 9);
+
+    // The thread scope is registered after the thread exists, because its port is
+    // what the request is sent to (vector 6, steps S3..S5).
+    p.cmp(21, 6);
+    p.bne("wait");
+    p.shape(SET_REQUEST_SHAPE);
+    p.ld(9, D_CHILD);
+    p.stw(9, D_MSG + 8);
+    p.ld(9, D_RP);
+    p.stw(9, D_MSG + 12);
+    p.ld(9, D_E_THREAD);
+    p.stw(9, D_MSG + 28);
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 1);
+    p.imm(2, 56);
+    p.trap(31);
+    p.svc();
+    p.obs("TSET_SEND", 0);
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102);
+    p.imm(2, 0);
+    p.imm(3, 64);
+    p.ld(4, D_RP);
+    p.imm(5, 1000);
+    p.trap(31);
+    p.svc();
+    p.obs("TSET_RCV", 0);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 24) as u16));
+    p.obs("TSET_STATUS", 9);
+
+    // The wait. Each vector names the port it waits on and how long.
+    p.label("wait");
+    p.cmp(21, 4);
+    p.beq("wait_plain");
+    p.cmp(21, 6);
+    p.beq("wait_thread");
+    // modes 3 and 5: the exception port, one second.
+    p.ld(4, D_E_TASK);
+    p.imm(5, 1000);
+    p.b("wait_go");
+    p.label("wait_thread");
+    p.ld(4, D_E_THREAD);
+    p.imm(5, 1000);
+    p.b("wait_go");
+    // mode 4: a receive port nobody sends to, five seconds (step S5 of that
+    // vector). It is the exception port of this mode, which nothing registered.
+    p.label("wait_plain");
+    p.ld(4, D_E_TASK);
+    p.imm(5, 5000);
+    p.label("wait_go");
+    // x4 already holds the port and x5 the timeout of this vector's step.
+    p.st(4, D_WAIT);
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102);
+    p.imm(2, 0);
+    p.imm(3, 128);
+    p.trap(31);
+    p.svc();
+    p.obs("RCV_STATUS", 0);
+
+    // The raise message, read out of the buffer before the answer overwrites it
+    // (rows V3-2 to V3-7 and V6-1 to V6-3 are about these words).
+    for (name, off) in [
+        ("RAISE_BITS", 0u64),
+        ("RAISE_SIZE", 4),
+        ("RAISE_REMOTE", 8),
+        ("RAISE_LOCAL", 12),
+        ("RAISE_ID", 20),
+        ("RAISE_DESC_COUNT", 24),
+        ("RAISE_DESC0", 28),
+        ("RAISE_DESC1", 40),
+        ("RAISE_TYPE", 52),
+        ("RAISE_CODE_COUNT", 56),
+    ] {
+        p.a.emit(ldr_w(9, 25, (D_MSG + off) as u16));
+        p.obs(name, 9);
+    }
+    for (name, off) in [
+        ("RAISE_CODE0", 64u64),
+        ("RAISE_CODE1", 72),
+        ("RAISE_CODE2", 80),
+    ] {
+        p.ld(9, D_MSG + off);
+        p.obs(name, 9);
+    }
+
+    // Nothing else runs in the vectors whose task ends on the fault.
+    p.cmp(21, 3);
+    p.beq("identity");
+    p.cmp(21, 6);
+    p.beq("thread_second");
+    p.b("done");
+    p.label("thread_second");
+    // The thread scope took the fault: the task scope must have received nothing
+    // (V6-2). A receive with a timeout of 0 decides it.
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102);
+    p.imm(2, 0);
+    p.imm(3, 128);
+    p.ld(4, D_E_TASK);
+    p.imm(5, 0);
+    p.trap(31);
+    p.svc();
+    p.obs("TASK_RCV_STATUS", 0);
+    p.b("handle");
+
+    // H0a and H0b (row V3-10): the two names the delivered message installed are
+    // **live names of this task's space**, and this is the moment the record asks
+    // for the judgement — inside the delivery, while the faulting thread waits for
+    // its answer and its task is alive (`exception_message/raise_message`, field
+    // `identity_at_receipt`). Each hold sends an ordinary 24-byte inline message
+    // with COPY_SEND in the remote field and no local right: a name that denotes a
+    // live port answers MACH_MSG_SUCCESS, and a value that names nothing (or a port
+    // that had already died) answers MACH_SEND_INVALID_DEST. The messages go into
+    // the second buffer, because the answer of H4 reads `msgh_local_port` out of the
+    // raise message that is still in the first one.
+    p.label("identity");
+    // The two names are read as 32-bit words: `descriptor[0].name` stands at offset
+    // 28, which is not a multiple of 8, so a 64-bit load of it would name the
+    // descriptor count and the name together.
+    p.a.emit(ldr_w(10, 25, (D_MSG + 28) as u16));
+    p.a.emit(ldr_w(FAULT_ADDR_REG, 25, (D_MSG + 40) as u16));
+    p.stw_imm(D_MSG2 + 0, 0x0000_0013); // COPY_SEND (19) in the remote field
+    p.stw_imm(D_MSG2 + 4, 24);
+    p.stw(10, D_MSG2 + 8);
+    p.stw_imm(D_MSG2 + 12, 0);
+    p.stw_imm(D_MSG2 + 16, 0);
+    p.stw_imm(D_MSG2 + 20, 0x4213);
+    p.adr(0, M1_DATA + D_MSG2);
+    p.imm(1, 1);
+    p.imm(2, 24);
+    p.trap(31);
+    p.svc();
+    p.obs("H0A_STATUS", 0);
+    p.stw(FAULT_ADDR_REG, D_MSG2 + 8);
+    p.adr(0, M1_DATA + D_MSG2);
+    p.imm(1, 1);
+    p.imm(2, 24);
+    p.trap(31);
+    p.svc();
+    p.obs("H0B_STATUS", 0);
+    p.b("handle");
+
+    // The handler: map the page at the fault address, write the pattern there and
+    // answer success.
+    p.label("handle");
+    p.ld(9, D_X);
+    p.st(9, D_XCELL);
+    p.ld(0, D_TS);
+    p.adr(1, M1_DATA + D_XCELL);
+    p.imm(2, 0x4000);
+    p.imm(3, 0);
+    p.imm(4, 0); // VM_FLAGS_FIXED
+    p.imm(5, 3);
+    p.trap(15);
+    p.svc();
+    p.obs("MAP2_STATUS", 0);
+    p.ld(9, D_X);
+    p.imm(10, 0x5a5a_5a5a_5a5a_5a5a);
+    p.a.emit(str_x(10, 9, 0));
+    p.obs("PATTERN2", 10);
+
+    // The answer: 32 bytes, MOVE_SEND_ONCE in the remote field, the identifier
+    // 2505 and the status at offset 24.
+    p.stw_imm(D_MSG + 0, 0x0000_0012);
+    p.stw_imm(D_MSG + 4, 32);
+    p.a.emit(ldr_w(9, 25, (D_MSG + 12) as u16)); // the reply right of the raise message
+    p.stw(9, D_MSG + 8);
+    p.stw_imm(D_MSG + 12, 0);
+    p.stw_imm(D_MSG + 16, 0);
+    p.stw_imm(D_MSG + 20, 2505);
+    p.stw_imm(D_MSG + 24, 0);
+    p.stw_imm(D_MSG + 28, 0);
+    // The raise message itself is read back before the answer overwrites it.
+    p.label("answer");
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 1);
+    p.imm(2, 32);
+    p.trap(31);
+    p.svc();
+    p.obs("ANSWER_STATUS", 0);
+
+    // V3-9: a second receive on the exception port with a timeout of 0, which
+    // proves the fault was delivered once.
+    p.adr(0, M1_DATA + D_MSG);
+    p.imm(1, 0x0000_0102);
+    p.imm(2, 0);
+    p.imm(3, 128);
+    p.ld(4, D_WAIT);
+    p.imm(5, 0);
+    p.trap(31);
+    p.svc();
+    p.obs("RCV_AGAIN", 0);
+
+    // The handler ends itself with call 361 rather than with `exit`: a thread
+    // that leaves the running state is a switch point, so the faulting thread runs
+    // before the task ends, and the cell it writes is the evidence of `V3-8`
+    // (`thread_state/ended`: the last thread to end ends the task).
+    p.label("done");
+    p.obs("T0_DONE", 0);
+    p.imm(0, 0);
+    p.imm(1, 0);
+    p.imm(2, 0);
+    p.imm(3, 0);
+    p.bsd(361);
+    p.svc();
+    p.label("fault_end");
+    p.a.b("fault_end");
+
+    // ---- the faulting thread ----
+    p.align_to(FAULT_ENTRY);
+    p.adr(25, M1_DATA);
+    p.obs("CHILD_ENTERED", 0);
+    // F1: `ldr x9, [x10]` - the word the vector names.
+    p.mov(10, 0);
+    p.a.emit(ldr_x(9, 10, 0));
+    // Only reached when the load succeeded: the vector's row V3-8.
+    p.obs("CHILD_LOADED", 9);
+    p.st(9, D_RESULT);
+    p.imm(0, 0);
+    p.imm(1, 0);
+    p.imm(2, 0);
+    p.imm(3, 0);
+    p.bsd(361);
+    p.svc();
+    p.label("child_end");
+    p.a.b("child_end");
+
+    let slots = p.slots.clone();
+    (p.page(), slots, FAULT_ENTRY)
+}

@@ -26,7 +26,104 @@
 
 use crate::abi::dispatch;
 use crate::arch::saved_state::ArmSavedState64;
+use crate::exception::esr;
 use crate::exec::images;
+
+/// The record of the most recent EL0 fault, as the observation set of
+/// `stop_point_classification/address_zero_read` states it.
+///
+/// The record is what a check compares against, so it carries the four
+/// observations that record names and nothing else:
+///
+/// | observation | where it comes from |
+/// |---|---|
+/// | the fault address | `FAR_EL1` of the frame, and no other value |
+/// | the kind of the fault | `ISS[5:0]` of `ESR_EL1` (`esr::AbortSyndrome::kind`) |
+/// | the access and its width | `ISS[24]`, `ISS[23:22]` and `ISS[6]` (`direction`, `width`) |
+/// | whether a call was in progress | the exception class: a lower-EL abort (`EC` 32/36) means the program's own access, a same-EL abort (`EC` 33/37) means the kernel, i.e. a call, was running |
+///
+/// `program.body.seen` of the same record asks that the record exist somewhere a
+/// supervisor can read it; this static is that place for the kernel's own
+/// checks, and the `[trace] fault record` line is that place in a transcript.
+#[derive(Clone, Copy)]
+pub struct FaultRecord {
+    /// `FAR_EL1`: the address the program accessed.
+    pub far: u64,
+    /// `ELR_EL1`: where the program was when the fault was taken.
+    pub pc: u64,
+    /// The raw syndrome.
+    pub esr: u64,
+    /// The exception class (`EC`).
+    pub ec: u32,
+    /// The decoded abort, or `None` when the `EC` is not an abort.
+    pub syndrome: Option<esr::AbortSyndrome>,
+    /// True when a call was in progress, i.e. the abort was taken at EL1.
+    pub call_in_progress: bool,
+    /// Set once one fault has been recorded, so a check can tell "no fault" from
+    /// "a fault at 0".
+    pub recorded: bool,
+}
+
+impl FaultRecord {
+    /// The empty record.
+    pub const NONE: Self = Self {
+        far: 0,
+        pc: 0,
+        esr: 0,
+        ec: 0,
+        syndrome: None,
+        call_in_progress: false,
+        recorded: false,
+    };
+
+    /// The fault address, or `None` when no fault was recorded.
+    pub fn address(&self) -> Option<u64> {
+        if self.recorded {
+            Some(self.far)
+        } else {
+            None
+        }
+    }
+
+    /// The fault kind, or `None` when no fault (or a non-abort fault) was
+    /// recorded.
+    pub fn kind(&self) -> Option<esr::FaultKind> {
+        self.syndrome.map(|s| s.kind)
+    }
+
+    /// The direction of the access the fault reports.
+    pub fn direction(&self) -> Option<esr::Direction> {
+        self.syndrome.map(|s| s.direction)
+    }
+
+    /// The width of the access, when the syndrome carries it.
+    pub fn width(&self) -> Option<u8> {
+        self.syndrome.and_then(|s| s.width)
+    }
+
+    /// True when the recorded fault is a translation fault at address `addr` in
+    /// the direction `dir` — the observation `page_zero_contract` requires for a
+    /// read of address 0.
+    pub fn is_translation(&self) -> bool {
+        self.kind().map(|k| k.is_translation()).unwrap_or(false)
+    }
+}
+
+static mut LAST_FAULT: FaultRecord = FaultRecord::NONE;
+
+/// The most recent EL0 fault, or [`FaultRecord::NONE`]'s fields when none was
+/// recorded (`recorded` is then false).
+pub fn last_fault() -> FaultRecord {
+    unsafe { *core::ptr::addr_of!(LAST_FAULT) }
+}
+
+/// Forget the recorded fault (called when a run starts, so a check never reads a
+/// fault of an earlier run).
+pub fn clear_fault() {
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(LAST_FAULT), FaultRecord::NONE);
+    }
+}
 
 /// Which dispatcher path a record came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +190,7 @@ pub fn begin() {
         core::ptr::write_volatile(core::ptr::addr_of_mut!(STOP), false);
         core::ptr::write_volatile(core::ptr::addr_of_mut!(ENABLED), true);
     }
+    clear_fault();
 }
 
 /// Start a numbered, bounded trace for one payload run.
@@ -470,6 +568,39 @@ pub fn undefined_emulated(consumed: &crate::exception::undefined::Consumed) {
 pub fn user_fault(frame: &ArmSavedState64, ec_name: &str) {
     let c = unsafe { &mut *core::ptr::addr_of_mut!(COUNTERS) };
     c.faults += 1;
+
+    // ---- the record a stop point is classified from ----
+    //
+    // `page_zero_contract/address_zero_inaccessible`, duty "report the fault",
+    // and `stop_point_classification/address_zero_read`: the fault reaches the
+    // supervisor "with the fault address 0 and with the kind of the access: read,
+    // write or instruction fetch. The width of the access is carried as well, so
+    // a read of one byte and a read of eight bytes are told apart." Nothing here
+    // guesses: the address is `FAR_EL1`, the kind and the direction are the
+    // syndrome of `ESR_EL1`, and the width is reported only when `ISS[24]` says
+    // the syndrome is valid.
+    let syndrome = esr::AbortSyndrome::from_esr(frame.esr);
+    let ec = esr::decode_ec(frame.esr);
+    unsafe {
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!(LAST_FAULT),
+            FaultRecord {
+                far: frame.far,
+                pc: frame.pc,
+                esr: frame.esr,
+                ec: ec.as_u32(),
+                syndrome,
+                // A lower-EL abort (`DABORT_EL0` 36, `IABORT_EL0` 32) is the
+                // program's own access; a same-EL one means the kernel was
+                // running, which is a call in progress.
+                call_in_progress: matches!(
+                    ec,
+                    esr::ExceptionClass::DAbortEl1 | esr::ExceptionClass::IAbortEl1
+                ),
+                recorded: true,
+            },
+        );
+    }
     let mut cbuf = [0u8; 40];
     let mut ibuf = [0u8; 16];
     let insn = {
@@ -495,6 +626,46 @@ pub fn user_fault(frame: &ArmSavedState64, ec_name: &str) {
         crate::exec::stack::written(&ibuf[..insn])
     );
     crate::println!("[trace]   pc={:#018x} sp={:#018x} cpsr={:#010x}", frame.pc, frame.sp, frame.cpsr);
+    // The decoded record, on one line, so a transcript shows the address, the
+    // kind, the direction and the width next to the raw registers above.
+    {
+        let kind = syndrome.map(|s| s.kind.name()).unwrap_or("n/a");
+        let direction = syndrome.map(|s| s.direction.name()).unwrap_or("n/a");
+        let mut wbuf = [0u8; 24];
+        let width = match syndrome.and_then(|s| s.width) {
+            Some(bytes) => {
+                let n = {
+                    use core::fmt::Write;
+                    let mut w = crate::exec::stack::StrBuf::new(&mut wbuf);
+                    let _ = write!(w, "{} byte(s)", bytes);
+                    w.len()
+                };
+                crate::exec::stack::written(&wbuf[..n])
+            }
+            // Not a number the architecture gave: say so instead of inventing
+            // one — either the syndrome is not valid (`ISV` = 0) or the exception
+            // is not an abort at all.
+            None => {
+                if syndrome.is_none() {
+                    "n/a (not an abort)"
+                } else {
+                    "not carried (ISV=0)"
+                }
+            }
+        };
+        crate::println!(
+            "[trace]   fault record: address={:#018x} kind={} direction={} width={} call_in_progress={} ec={}",
+            frame.far,
+            kind,
+            direction,
+            width,
+            matches!(
+                ec,
+                esr::ExceptionClass::DAbortEl1 | esr::ExceptionClass::IAbortEl1
+            ),
+            ec.as_u32()
+        );
+    }
     for row in 0..8 {
         let base = row * 4;
         let mut buf = [0u8; 128];

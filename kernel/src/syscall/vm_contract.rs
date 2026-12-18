@@ -18,6 +18,8 @@
 //! | the two conditions behind status 10 are told apart by the permission the caller withheld, never by the number | `vm_failure_inspectability/memory_error_discrimination.probe` |
 //! | the write-back failure is checked by two separate observations: the range would be placed, and nothing of it remains | `memory_error_discrimination.inspectability_requirements` |
 //! | the target name is decided before the address cell is read | `task_target_denotation.order`, `memory_error_discrimination.distinguishing_method.ordering_requirement` |
+//! | **each of the four boundaries of the order** is decided by two runs of the same request that differ in one argument or in one permission, and the pair that separates the two conditions behind status 10 is one of them | `memory_error_discrimination.order_observability.boundaries`, `distinguishing_method.probe` |
+//! | **every premise of those runs** is established by a query of the caller's address space or by the page the specification publishes, and a premise that does not hold is a `FAIL` that names it and stops the case | `memory_error_discrimination.premise_independence` |
 //!
 //! A case that regresses prints `FAIL` and makes [`selftest`] return `false`, so
 //! the boot transcript carries the failure and its last line says so too.
@@ -54,6 +56,34 @@ macro_rules! check {
             format_args!($($arg)*)
         );
         $ok &= pass;
+    }};
+}
+
+/// Print a premise and fold it into `ok`, and return whether it held.
+///
+/// `vm_failure_inspectability/memory_error_discrimination.premise_independence`:
+/// "a premise that does not hold says nothing about the behaviour under test, so the
+/// check reports the premise and not the operation. It is reported as FAIL and never
+/// as a pass, a skip, or an inconclusive result that a summary counts as green", and
+/// "a check must not go on to use a premise it could not confirm". The caller
+/// therefore branches on the value this returns.
+macro_rules! premise {
+    ($ok:ident, $name:literal, $pass:expr, $($arg:tt)*) => {{
+        let pass = $pass;
+        crate::println!(
+            "[vm-contract]   {} premise: {}: {}",
+            if pass { "ok  " } else { "FAIL" },
+            $name,
+            format_args!($($arg)*)
+        );
+        if !pass {
+            crate::println!(
+                "[vm-contract]   FAIL premise: {} did not hold: the case that needs it is reported as FAIL and not carried out",
+                $name
+            );
+        }
+        $ok &= pass;
+        pass
     }};
 }
 
@@ -168,6 +198,17 @@ fn snapshot() -> Snapshot {
     }
 }
 
+/// True when a placement that was removed again gave the space back.
+///
+/// Page tables outlive a single unmap by design (the loader releases a whole address
+/// space at once, and the teardown prunes the empty ones), so a case that places a
+/// range and removes it again compares the frames and the recorded regions and lets
+/// the table count stay where it is. A case that places nothing at all compares the
+/// whole snapshot, tables included.
+fn restored(before: Snapshot, after: Snapshot) -> bool {
+    after.frames == before.frames && after.regions == before.regions
+}
+
 /// The caller's name space, as the observation `side_effect_free` needs.
 ///
 /// Three numbers, all of them the caller's own: how many name slots are free, how
@@ -200,6 +241,18 @@ pub unsafe fn selftest() -> bool {
     println!("---------------------------------------------");
     println!("[vm-contract] placement and failure contract (mach_ipc_vm.jsonl)");
     let mut ok = true;
+    // The two published pages are part of the address space this kernel sets up
+    // (`mm::commpage`), and the second one is the read-only cell this check uses
+    // because it needs no set-up step of its own
+    // (`memory_error_discrimination.premise_independence.independent_observations[3]`).
+    // A block that ran before this one may have released the address space, so the
+    // pages are installed here if the space does not hold them — *before* the
+    // baseline, so the frames and regions the commpage takes are part of it. The
+    // premise of section 7 then says whether they are really there; this call is not
+    // the evidence.
+    if paging::translate(commpage::RO_BASE).is_none() {
+        let _ = commpage::install();
+    }
     let baseline = snapshot();
 
     // ---- 0. the names this check uses ----
@@ -570,23 +623,81 @@ pub unsafe fn selftest() -> bool {
         "[vm-contract]   n/a  a name that reaches another task: cannot occur. This kernel has one task, so no name in the caller's name space denotes a different one; `not_conforming_any_name` has no instance here and the refusal of a name of another kind above is what the record's `refused_names` covers in this kernel"
     );
 
-    // ---- 7. the two conditions behind status 10, told apart ----
+    // ---- 7. the order of the five steps: one boundary per pair of runs ----
     //
-    // `vm_failure_inspectability/memory_error_discrimination`. The value 10 is the
-    // same for both conditions by design, so the check must not rest on the
-    // number: it rests on the permission the caller withheld and on the two
-    // separate observations below.
+    // `vm_failure_inspectability/memory_error_discrimination` fixes the steps of a
+    // request of this family — (1) the target name is decided, (2) the address cell is
+    // read, (3) the rest of the request is judged, (4) the range is placed, (5) the
+    // address cell is written — and then requires that the order be *observed* and not
+    // assumed (`order_observability.requirement`: "each step … must be observable on
+    // its own, and an implementation that performs two of the steps in the opposite
+    // order must produce, for at least one request, an answer that a check reports as
+    // FAIL … no check of this record may rest on the stated order alone").
     //
-    // (a) the premise. The read-only cell is mapped by this check, is readable, and
-    // is not writable — read out of the leaf descriptor, so a page that is simply
-    // absent (which is what the earlier version of this case used, and why the
-    // read failed before anything could be observed) cannot pass for it.
+    // Each boundary is decided by two runs of the same request that differ in **one
+    // argument or one permission** (`one_boundary_per_pair`), so a line that turns red
+    // names the step it failed and not the operation as a whole:
+    //
+    // | boundary | the one thing the two runs differ in | conforming | an implementation of the swapped order |
+    // |---|---|---|---|
+    // | (1) < (2) | the cell: unreadable vs writable | `0x10000003` for both | `10` for the refused name with the unreadable cell |
+    // | (2) < (3) | the flag word: acceptable vs one stray bit | `10` and `10` | the operation's own status for the unacceptable request |
+    // | (3) < (4) | the base: free vs already mapped | the operation's own status in both runs, and the queries report the state the caller had | a range placed, or the earlier mapping replaced |
+    // | (4) < (5) | the cell: writable vs read-only, and then a request that cannot be placed | `0` with the base in the cell; `10` with nothing left; the cell unchanged | a base in the cell, or a changed cell |
+    //
+    // `observation_channel` forbids reading the order from a trace the system writes
+    // about itself, so every observation below is either the answer of a request the
+    // caller sent or a query of the caller's own address space.
+    //
+    // `premise_independence` applies to every premise these runs need: "a premise … is
+    // established by an observation and not by the answer of the call whose behaviour
+    // the check judges". Each premise below is confirmed by a query of the address
+    // space (`paging::translate`, `vma::find`, the protection of the leaf) or by the
+    // page the specification publishes and that needs no set-up of its own
+    // (`premise_second_fixed_page`). A premise that does not hold prints `FAIL` with
+    // its own name, and the case that needs it is **not carried out**: a broken premise
+    // must never turn into an access to a page the check only believed mapped, because
+    // that would end the run in a fault instead of a verdict.
+
+    // ---- 7.1 the premises ----
+    //
+    // (a) a cell the caller made unreadable by removing the mapping of the page that
+    // holds it. The page comes from this check's own allocation and is given back, so
+    // the premise is the *query* that the page no longer translates — not the answer of
+    // the call that removed it.
+    let gone_cell = match cell_page(protection::READ | protection::WRITE, "vm-gone-cell") {
+        Some(c) => c,
+        None => {
+            println!("[vm-contract]   FAIL no third cell page: the frame pool is empty");
+            println!("[vm-contract] placement and failure contract: FAIL");
+            return false;
+        }
+    };
+    let _ = vm::unmap(gone_cell, PAGE);
+    let gone_in_window = gone_cell >= paging::USER_BASE
+        && gone_cell < paging::USER_END
+        && !commpage::names_window(gone_cell, gone_cell + PAGE);
+    let gone_ok = premise!(
+        ok,
+        "the cell of the unreadable run does not translate",
+        gone_in_window
+            && paging::translate(gone_cell).is_none()
+            && vma::find(gone_cell).is_none()
+            && uaccess::page_access(gone_cell).is_none(),
+        "{:#x} lies inside the user window {} and has no leaf descriptor {} and no region record {} (a query of the address space, not the answer of the call that removed it)",
+        gone_cell,
+        gone_in_window,
+        paging::translate(gone_cell).is_none(),
+        vma::find(gone_cell).is_none()
+    );
+
+    // (b) the read-only cell this check maps itself.
     let ro_access = uaccess::page_access(ro_cell);
     let ro_readable = uaccess::load_u64(ro_cell).is_some();
     let ro_unwritable = uaccess::store_u64(ro_cell, 0xdead_0000).is_none();
-    check!(
+    let ro_ok = premise!(
         ok,
-        "premise: the read-only cell is mapped, readable and not writable",
+        "the read-only cell is mapped, readable and not writable",
         ro_access == Some(uaccess::Access::Read) && ro_readable && ro_unwritable,
         "leaf access {:?}, a read of the cell succeeded {}, a write of the cell was refused {}",
         ro_access,
@@ -594,8 +705,28 @@ pub unsafe fn selftest() -> bool {
         ro_unwritable
     );
 
-    // A base of this check's own, taken from an anywhere request and given back,
-    // so that the fixed requests below are free to place there.
+    // (c) the published second fixed page. `independent_observations[3]`: "This
+    // premise needs no set-up step of its own and is the only one a check may rely on
+    // without a query of the address space". It is the second read-only cell of the
+    // (2) < (3) pair, so that boundary does not rest on a cell this check made.
+    let published_access = uaccess::page_access(commpage::RO_BASE);
+    let published_readable = uaccess::load_u64(commpage::RO_BASE).is_some();
+    let published_unwritable = uaccess::store_u64(commpage::RO_BASE, 0).is_none();
+    let published_ok = premise!(
+        ok,
+        "the published second fixed page is present, readable and not writable",
+        published_access == Some(uaccess::Access::Read)
+            && published_readable
+            && published_unwritable,
+        "{:#x}: leaf access {:?}, a read succeeded {}, a write was refused {}",
+        commpage::RO_BASE,
+        published_access,
+        published_readable,
+        published_unwritable
+    );
+
+    // (d) a base of this check's own, taken from an anywhere request and given back,
+    // so the fixed requests of the pairs may place there.
     write_u64(cell, 0);
     let scratch = allocate(name_a, cell, PAGE, vmf::ANYWHERE);
     let free_base = read_u64(cell);
@@ -612,120 +743,368 @@ pub unsafe fn selftest() -> bool {
         paging::translate(free_base).is_some(),
         vma::find(free_base).is_some()
     );
-
-    // (b) observation 1 — `the_range_would_be_placed`: the same request with a
-    // writable cell succeeds and reports the base in the cell. It is what makes
-    // the failing run below a statement about the cell and not about the request.
-    write_u64(cell, free_base);
-    let twin = allocate(name_a, cell, PAGE, vmf::FIXED);
-    let twin_base = read_u64(cell);
-    let twin_mapped = paging::translate(free_base).is_some();
-    check!(
+    let free_ok = premise!(
         ok,
-        "the writable twin places the range",
-        twin == status::SUCCESS && twin_base == free_base && twin_mapped,
-        "status {} (want {}), cell {:#x} (want {:#x}), translated {}",
-        twin,
-        status::SUCCESS,
-        twin_base,
+        "the fixed base of the pair is free before the request is sent",
+        paging::translate(free_base).is_none() && vma::find(free_base).is_none(),
+        "{:#x} does not translate {} and has no region record {}",
         free_base,
-        twin_mapped
+        paging::translate(free_base).is_none(),
+        vma::find(free_base).is_none()
     );
-    let _ = deallocate(name_a, free_base, PAGE);
 
-    // (c) observation 2 — `nothing_remains`: the same request with a cell that can
-    // be read and cannot be written. The range is placed and removed again, the
-    // cell keeps the value it held, and a second request for the same base and
-    // size succeeds — which it could not if the range had stayed.
+    // (e) the occupied base of the pair: the first anywhere allocation of this check,
+    // which a query reports as the caller's own read+write mapping.
+    let occupied_ok = premise!(
+        ok,
+        "the occupied fixed base is mapped by the caller",
+        paging::translate(base).is_some()
+            && vma::find(base)
+                .map(|v| v.prot == (protection::READ | protection::WRITE))
+                .unwrap_or(false),
+        "{:#x} translates {} and is recorded with protection {:?}",
+        base,
+        paging::translate(base).is_some(),
+        vma::find(base).map(|v| v.prot)
+    );
+
+    // ---- 7.2 boundary (1) < (2): the name is decided before the cell is read ----
+    //
+    // The stimulus is one request whose target name must be refused
+    // (`vm_target_name_acceptance/task_target_denotation.refused_names`) and whose
+    // address cell the caller has made unreadable. The cell is unreadable in *both*
+    // orders, so the pair differs in one permission and the two answers differ only in
+    // which of the two steps ran first: `0x10000003` if the name was judged first, and
+    // `10` if the cell was read first. The second answer "is reported as an order
+    // violation of this record and not as a memory error of the request".
+    let sentinel = 0x1122_3344_5566_7788u64;
+    let before_boundary_one = snapshot();
+    if gone_ok {
+        // run A: the refused name with the cell the caller made unreadable.
+        let unreadable_row = allocate(0x00ff_ffff, gone_cell, PAGE, vmf::ANYWHERE);
+        // run B: the same name with a writable cell — one permission more, and the
+        // answer must be the same one.
+        write_u64(cell, sentinel);
+        let readable_row = allocate(0x00ff_ffff, cell, PAGE, vmf::ANYWHERE);
+        let cell_kept = read_u64(cell) == sentinel;
+        // A second refused name of the record (the all-zero one) with the unreadable
+        // cell: the same step, judged on the name's meaning and not on its value.
+        let zero_row = allocate(0, gone_cell, PAGE, vmf::ANYWHERE);
+        check!(
+            ok,
+            "the order (1) < (2): a name that must be refused is judged before the cell is read",
+            unreadable_row == status::INVALID_DESTINATION
+                && readable_row == status::INVALID_DESTINATION
+                && zero_row == status::INVALID_DESTINATION
+                && cell_kept
+                && snapshot() == before_boundary_one,
+            "refused name + unreadable cell -> {:#x} (want {:#x}; a system that read the cell first answers {}), the same name + writable cell -> {:#x}, the all-zero name + unreadable cell -> {:#x}, the cell kept {:#x} {}, nothing placed {}",
+            unreadable_row,
+            status::INVALID_DESTINATION,
+            probe::UNREADABLE_ACCEPTABLE,
+            readable_row,
+            zero_row,
+            read_u64(cell),
+            cell_kept,
+            snapshot() == before_boundary_one
+        );
+    } else {
+        println!(
+            "[vm-contract]   FAIL the order (1) < (2): a name that must be refused is judged before the cell is read: not carried out, the premise 'the cell of the unreadable run does not translate' above did not hold"
+        );
+        ok = false;
+    }
+
+    // ---- 7.3 boundary (2) < (3): the cell is read before the request is judged ----
+    //
+    // One cell the caller unmapped, sent once with a request the operation accepts and
+    // once with one it must reject on its own: the two answers must be equal, whatever
+    // the request holds. The second half of the pair is the same stimulus on a cell
+    // that is readable and not writable, where the two answers must *differ* — that is
+    // the row of the record's probe table whose two cells are the two conditions behind
+    // status 10.
+    let before_probe = snapshot();
+    let (unreadable_ok, unreadable_bad) = if gone_ok {
+        (
+            allocate(name_a, gone_cell, PAGE, vmf::ANYWHERE),
+            allocate(name_a, gone_cell, PAGE, 0x40),
+        )
+    } else {
+        (0xffff_ffff, 0xffff_ffff)
+    };
+    if gone_ok {
+        check!(
+            ok,
+            "unreadable cell: both requests answer 10",
+            unreadable_ok == probe::UNREADABLE_ACCEPTABLE
+                && unreadable_bad == probe::UNREADABLE_UNACCEPTABLE
+                && unreadable_bad == unreadable_ok
+                && snapshot() == before_probe,
+            "acceptable -> {}, unacceptable flag bit -> {} (want {} and {}), nothing placed {}",
+            unreadable_ok,
+            unreadable_bad,
+            probe::UNREADABLE_ACCEPTABLE,
+            probe::UNREADABLE_UNACCEPTABLE,
+            snapshot() == before_probe
+        );
+        check!(
+            ok,
+            "the order (2) < (3): the cell decides before the rest of the request is judged",
+            unreadable_ok == probe::UNREADABLE_ACCEPTABLE
+                && unreadable_bad == unreadable_ok
+                && snapshot() == before_probe,
+            "the acceptable request and the one with a stray flag bit answer {} and {} (want two equal answers of {}; a system that judged the request first answers {} for the second)",
+            unreadable_ok,
+            unreadable_bad,
+            probe::UNREADABLE_ACCEPTABLE,
+            status::INVALID_ARGUMENT
+        );
+    } else {
+        println!(
+            "[vm-contract]   FAIL the order (2) < (3): the cell decides before the rest of the request is judged: not carried out, the premise 'the cell of the unreadable run does not translate' above did not hold"
+        );
+        ok = false;
+    }
+
+    // The same boundary on the cell that needs no set-up at all: the published second
+    // fixed page. It is readable, and nothing may write it, so the acceptable request
+    // answers the memory error and the unacceptable one answers its own status.
+    if published_ok {
+        let published_acceptable = allocate(name_a, commpage::RO_BASE, PAGE, vmf::ANYWHERE);
+        let published_unacceptable = allocate(name_a, commpage::RO_BASE, PAGE, 0x40);
+        let published_map_zero = map(name_a, commpage::RO_BASE, 0, 0, vmf::ANYWHERE, protection::READ);
+        check!(
+            ok,
+            "the order (2) < (3), on the cell the specification publishes",
+            published_acceptable == probe::READ_ONLY_ACCEPTABLE
+                && published_unacceptable == probe::READ_ONLY_UNACCEPTABLE
+                && published_map_zero == status::MAP_SIZE_ZERO
+                && restored(before_probe, snapshot()),
+            "allocate -> {} (want {}) and {} (want {}), map of size 0 -> {} (want {}), nothing placed {}",
+            published_acceptable,
+            probe::READ_ONLY_ACCEPTABLE,
+            published_unacceptable,
+            probe::READ_ONLY_UNACCEPTABLE,
+            published_map_zero,
+            status::MAP_SIZE_ZERO,
+            restored(before_probe, snapshot())
+        );
+    }
+
+    // The read-only cell this check mapped: the same pair, and the cell must keep its
+    // value in both rows, because the write-back never happens for a request that was
+    // judged unacceptable and never succeeds for one that was not.
+    let (ro_acceptable, ro_unacceptable, ro_kept_after, ro_kept_again, map_ro_zero, map_ro_acceptable) =
+        if ro_ok {
+            write_u64(ro_cell, free_base);
+            let acceptable = allocate(name_a, ro_cell, PAGE, vmf::ANYWHERE);
+            let kept_after = vm::read_user_u64(ro_cell) == Some(free_base);
+            let unacceptable = allocate(name_a, ro_cell, PAGE, 0x40);
+            let kept_again = vm::read_user_u64(ro_cell) == Some(free_base);
+            let map_zero = map(name_a, ro_cell, 0, 0, vmf::ANYWHERE, protection::READ);
+            let map_acceptable = map(name_a, ro_cell, PAGE, 0, vmf::ANYWHERE, protection::READ);
+            (acceptable, unacceptable, kept_after, kept_again, map_zero, map_acceptable)
+        } else {
+            (0xffff_ffff, 0xffff_ffff, false, false, 0xffff_ffff, 0xffff_ffff)
+        };
+    if ro_ok {
+        check!(
+            ok,
+            "read-only cell: 10 for the acceptable request, the operation's own status for the other",
+            ro_acceptable == probe::READ_ONLY_ACCEPTABLE
+                && ro_unacceptable == probe::READ_ONLY_UNACCEPTABLE
+                && ro_kept_after
+                && ro_kept_again
+                && map_ro_zero == status::MAP_SIZE_ZERO
+                && map_ro_acceptable == probe::READ_ONLY_ACCEPTABLE
+                && restored(before_probe, snapshot()),
+            "allocate -> {} (want {}) and {} (want {}); map size 0 -> {} (want {}) and map -> {} (want {}); cell kept {} / {}; nothing placed {}",
+            ro_acceptable,
+            probe::READ_ONLY_ACCEPTABLE,
+            ro_unacceptable,
+            probe::READ_ONLY_UNACCEPTABLE,
+            map_ro_zero,
+            status::MAP_SIZE_ZERO,
+            map_ro_acceptable,
+            probe::READ_ONLY_ACCEPTABLE,
+            ro_kept_after,
+            ro_kept_again,
+            restored(before_probe, snapshot())
+        );
+    } else {
+        println!(
+            "[vm-contract]   FAIL read-only cell: 10 for the acceptable request, the operation's own status for the other: not carried out, the premise 'the read-only cell is mapped, readable and not writable' above did not hold"
+        );
+        ok = false;
+    }
+
+    // ---- 7.4 boundary (3) < (4): a judged request places nothing ----
+    //
+    // One request the operation must reject on its own — a flag bit outside the
+    // accepted set, and the map entry's size of 0 — sent at a fixed base the caller has
+    // left free and at a base it has already mapped. Nothing may be placed and nothing
+    // may be replaced, whatever the status was: the verdict of this boundary is the two
+    // queries, not the two answers.
+    let before_boundary_three = snapshot();
+    if free_ok && occupied_ok {
+        write_u64(cell, free_base);
+        let at_free = allocate(name_a, cell, PAGE, vmf::FIXED | 0x40);
+        let free_after = paging::translate(free_base).is_none() && vma::find(free_base).is_none();
+        write_u64(cell, base);
+        let at_occupied = allocate(name_a, cell, PAGE, vmf::FIXED | 0x40);
+        let occupied_after = paging::translate(base).is_some()
+            && vma::find(base)
+                .map(|v| v.prot == (protection::READ | protection::WRITE))
+                .unwrap_or(false);
+        write_u64(cell, free_base);
+        let map_zero_free = map(name_a, cell, 0, 0, vmf::FIXED, protection::READ);
+        let free_still = paging::translate(free_base).is_none();
+        write_u64(cell, base);
+        let map_zero_occupied = map(name_a, cell, 0, 0, vmf::FIXED, protection::READ);
+        let occupied_still = paging::translate(base).is_some()
+            && vma::find(base)
+                .map(|v| v.prot == (protection::READ | protection::WRITE))
+                .unwrap_or(false);
+        check!(
+            ok,
+            "the order (3) < (4): a request that is judged unacceptable places nothing",
+            at_free == status::INVALID_ARGUMENT
+                && at_occupied == status::INVALID_ARGUMENT
+                && map_zero_free == status::MAP_SIZE_ZERO
+                && map_zero_occupied == status::MAP_SIZE_ZERO
+                && free_after
+                && occupied_after
+                && free_still
+                && occupied_still
+                && snapshot() == before_boundary_three,
+            "the stray flag bit answers {} at the free base and {} at the occupied one (want {}); the map of size 0 answers {} and {} (want {}); the query reports the free base still free {} and the earlier mapping unchanged {}; nothing placed {}",
+            at_free,
+            at_occupied,
+            status::INVALID_ARGUMENT,
+            map_zero_free,
+            map_zero_occupied,
+            status::MAP_SIZE_ZERO,
+            free_after,
+            occupied_after,
+            snapshot() == before_boundary_three
+        );
+    } else {
+        println!(
+            "[vm-contract]   FAIL the order (3) < (4): a request that is judged unacceptable places nothing: not carried out, the premise 'the fixed base of the pair is free before the request is sent' or 'the occupied fixed base is mapped by the caller' above did not hold"
+        );
+        ok = false;
+    }
+
+    // ---- 7.5 boundary (4) < (5): the cell is written only after the range exists ----
+    //
+    // Two directions are observed, because a check cannot exhaust the address space
+    // (`boundaries[3].limit`): "the successful run (status 0 with the base in the cell)
+    // and the read-only-cell run (10 with nothing left behind)". The third run below is
+    // the failing direction that is available: an acceptable request whose range cannot
+    // be placed, with a cell that holds a value of the caller's own. A system that wrote
+    // the cell before placing — or that wrote a zero there — changes that value.
+    //
+    // (a) the writable twin: the same fixed request that fails below succeeds here, and
+    // the cell holds the base. It is what makes the failing run a statement about the
+    // cell and not about the request.
+    let (twin, twin_base, twin_mapped) = if free_ok {
+        write_u64(cell, free_base);
+        let t = allocate(name_a, cell, PAGE, vmf::FIXED);
+        let b = read_u64(cell);
+        let m = paging::translate(free_base).is_some();
+        check!(
+            ok,
+            "the writable twin places the range",
+            t == status::SUCCESS && b == free_base && m,
+            "status {} (want {}), cell {:#x} (want {:#x}), translated {}",
+            t,
+            status::SUCCESS,
+            b,
+            free_base,
+            m
+        );
+        let _ = deallocate(name_a, free_base, PAGE);
+        (t, b, m)
+    } else {
+        println!(
+            "[vm-contract]   FAIL the writable twin places the range: not carried out, the premise 'the fixed base of the pair is free before the request is sent' above did not hold"
+        );
+        ok = false;
+        (0xffff_ffffu32, 0u64, false)
+    };
+
+    // (b) the same request with a cell that can be read and cannot be written: the range
+    // is placed and removed again, the cell keeps the value it held, and a second
+    // request for the same base and size succeeds — which it could not if the range had
+    // stayed.
     let before_fail = snapshot();
-    write_u64(ro_cell, free_base);
-    let unwritable = allocate(name_a, ro_cell, PAGE, vmf::FIXED);
-    let after_fail = snapshot();
-    let range_gone = paging::translate(free_base).is_none() && vma::find(free_base).is_none();
-    let ro_kept = vm::read_user_u64(ro_cell) == Some(free_base);
-    write_u64(cell, free_base);
-    let again = allocate(name_a, cell, PAGE, vmf::FIXED);
-    let again_base = read_u64(cell);
+    let (unwritable, range_gone, ro_kept) = if ro_ok && free_ok {
+        write_u64(ro_cell, free_base);
+        let answer = allocate(name_a, ro_cell, PAGE, vmf::FIXED);
+        let after = snapshot();
+        let gone = paging::translate(free_base).is_none() && vma::find(free_base).is_none();
+        let kept = vm::read_user_u64(ro_cell) == Some(free_base);
+        write_u64(cell, free_base);
+        let again = allocate(name_a, cell, PAGE, vmf::FIXED);
+        let again_base = read_u64(cell);
+        check!(
+            ok,
+            "the write-back failure removes the range and leaves the cell",
+            answer == probe::READ_ONLY_ACCEPTABLE
+                && gone
+                && kept
+                && restored(before_fail, after)
+                && again == status::SUCCESS
+                && again_base == free_base,
+            "status {} (want {}), range gone {}, cell kept {}, frames {} -> {} and regions {} -> {}, the same request then answers {} at {:#x}",
+            answer,
+            probe::READ_ONLY_ACCEPTABLE,
+            gone,
+            kept,
+            before_fail.frames,
+            after.frames,
+            before_fail.regions,
+            after.regions,
+            again,
+            again_base
+        );
+        let _ = deallocate(name_a, free_base, PAGE);
+        (answer, gone, kept)
+    } else {
+        println!(
+            "[vm-contract]   FAIL the write-back failure removes the range and leaves the cell: not carried out, a premise above (the read-only cell or the free base) did not hold"
+        );
+        ok = false;
+        (0xffff_ffffu32, false, false)
+    };
+
+    // (c) an acceptable request whose range cannot be placed, with a cell that holds a
+    // value of the caller's own: the status the family answers for a range that cannot
+    // be placed, and the cell still holding that value.
+    let hint_sentinel = paging::USER_END - PAGE;
+    write_u64(cell, hint_sentinel);
+    let unplaceable = allocate(name_a, cell, paging::USER_END - paging::USER_BASE, vmf::ANYWHERE);
+    let cell_after_unplaceable = read_u64(cell);
     check!(
         ok,
-        "the write-back failure removes the range and leaves the cell",
-        unwritable == probe::READ_ONLY_ACCEPTABLE
+        "the order (4) < (5): the cell is written only after the range exists",
+        twin == status::SUCCESS
+            && twin_base == free_base
+            && twin_mapped
+            && unwritable == probe::READ_ONLY_ACCEPTABLE
             && range_gone
             && ro_kept
-            && after_fail == before_fail
-            && again == status::SUCCESS
-            && again_base == free_base,
-        "status {} (want {}), range gone {}, cell kept {}, frames {} -> {} and regions {} -> {}, the same request then answers {} at {:#x}",
+            && unplaceable == status::NO_SPACE
+            && cell_after_unplaceable == hint_sentinel,
+        "the successful run answered {} with the base in the cell ({:#x}) and the range translated {}; the read-only run answered {} with nothing left behind ({}); the request that cannot be placed answered {} and the cell still holds {:#x} (want {:#x} — a system that stored the base before placing, or a zero, changes it)",
+        twin,
+        twin_base,
+        twin_mapped,
         unwritable,
-        probe::READ_ONLY_ACCEPTABLE,
         range_gone,
-        ro_kept,
-        before_fail.frames,
-        after_fail.frames,
-        before_fail.regions,
-        after_fail.regions,
-        again,
-        again_base
-    );
-    let _ = deallocate(name_a, free_base, PAGE);
-
-    // (d) the pair of runs that tells the two conditions apart
-    // (`distinguishing_method.probe`): the same request twice, once with arguments
-    // the operation accepts and once with one it must reject on its own, against a
-    // cell the caller unmapped and against one it kept and made read-only.
-    //
-    // | cell | acceptable | unacceptable |
-    // |---|---|---|
-    // | no read access | 10 | 10 | the cell decided both rows first
-    // | read-only | 10 | the operation's own status | the request was judged first
-    let before_probe = snapshot();
-    let unmapped_cell = 0xdead_0000u64;
-    let unreadable_ok = allocate(name_a, unmapped_cell, PAGE, vmf::ANYWHERE);
-    let unreadable_bad = allocate(name_a, unmapped_cell, PAGE, 0x40);
-    check!(
-        ok,
-        "unreadable cell: both requests answer 10",
-        unreadable_ok == probe::UNREADABLE_ACCEPTABLE
-            && unreadable_bad == probe::UNREADABLE_UNACCEPTABLE
-            && unreadable_bad == unreadable_ok
-            && snapshot() == before_probe,
-        "acceptable -> {}, unacceptable flag bit -> {} (want {} and {}), nothing placed {}",
-        unreadable_ok,
-        unreadable_bad,
-        probe::UNREADABLE_ACCEPTABLE,
-        probe::UNREADABLE_UNACCEPTABLE,
-        snapshot() == before_probe
-    );
-
-    write_u64(ro_cell, free_base);
-    let ro_acceptable = allocate(name_a, ro_cell, PAGE, vmf::ANYWHERE);
-    let ro_kept_after = vm::read_user_u64(ro_cell) == Some(free_base);
-    let ro_unacceptable = allocate(name_a, ro_cell, PAGE, 0x40);
-    let ro_kept_again = vm::read_user_u64(ro_cell) == Some(free_base);
-    let map_ro_zero = map(name_a, ro_cell, 0, 0, vmf::ANYWHERE, protection::READ);
-    let map_ro_acceptable = map(name_a, ro_cell, PAGE, 0, vmf::ANYWHERE, protection::READ);
-    check!(
-        ok,
-        "read-only cell: 10 for the acceptable request, the operation's own status for the other",
-        ro_acceptable == probe::READ_ONLY_ACCEPTABLE
-            && ro_unacceptable == probe::READ_ONLY_UNACCEPTABLE
-            && ro_kept_after
-            && ro_kept_again
-            && map_ro_zero == status::MAP_SIZE_ZERO
-            && map_ro_acceptable == probe::READ_ONLY_ACCEPTABLE
-            && snapshot() == before_probe,
-        "allocate -> {} (want {}) and {} (want {}); map size 0 -> {} (want {}) and map -> {} (want {}); cell kept {} / {}; nothing placed {}",
-        ro_acceptable,
-        probe::READ_ONLY_ACCEPTABLE,
-        ro_unacceptable,
-        probe::READ_ONLY_UNACCEPTABLE,
-        map_ro_zero,
-        status::MAP_SIZE_ZERO,
-        map_ro_acceptable,
-        probe::READ_ONLY_ACCEPTABLE,
-        ro_kept_after,
-        ro_kept_again,
-        snapshot() == before_probe
+        unplaceable,
+        cell_after_unplaceable,
+        hint_sentinel
     );
 
     // ---- 8. no residue when the space has no room ----

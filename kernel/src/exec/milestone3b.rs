@@ -143,16 +143,31 @@ pub unsafe fn run() -> bool {
         base_tables,
         paging::tables_total()
     );
-    // Nothing of the previous user context may survive the release.
-    let user_space_empty = vma::count() == 0
+    // Nothing of the previous user context may survive the release: no region that
+    // carries a page, and no leaf descriptor where the four slots of the previous
+    // address space were. The page-zero guard is the one record the release puts
+    // back on purpose — it belongs to the address space that follows
+    // (`page_zero_contract/address_zero_inaccessible`, duty "the guard is present
+    // before the program's first instruction") — and it carries no page, so it is
+    // counted apart: "the guard is reserved" and "no page of the old program is
+    // left" have to hold in the same run, and a single count of every record would
+    // make each of them deny the other.
+    let guard_kept = matches!(
+        vma::find(crate::abi::contract::guard::BASE),
+        Some(v) if v.kind == vma::VmaKind::Guard && v.prot == 0 && v.end > v.start
+    );
+    let user_space_empty = vma::count_placed() == 0
+        && guard_kept
         && paging::translate(MAIN_BASE).is_none()
         && paging::translate(DYLD_BASE).is_none()
         && paging::translate(commpage::BASE).is_none()
         && paging::translate(stack::USRSTACK64 - PAGE_SIZE as u64).is_none();
     crate::println!(
-        "> 3b: previous user space fully released: {} ({} region(s) recorded)",
+        "> 3b: previous user space fully released: {} ({} region(s) carrying a page, {} reservation(s) without one, the page-zero guard kept {})",
         user_space_empty,
-        vma::count()
+        vma::count_placed(),
+        vma::count_reserved(),
+        guard_kept
     );
     ok &= user_space_empty;
 

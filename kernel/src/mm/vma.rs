@@ -145,8 +145,29 @@ pub fn reset() {
 }
 
 /// Number of live regions.
+///
+/// This is every record of the table, including a reservation that carries no page
+/// ([`count_placed`] is the count of the regions that do).
 pub fn count() -> usize {
     table().used
+}
+
+/// Number of live regions that carry pages.
+///
+/// A [`VmaKind::Guard`] record reserves a range and takes no frame
+/// (`page_zero_contract/address_zero_inaccessible`, duty "reserve, do not map"), so
+/// it is not a region of the address space in the sense a check like "the previous
+/// user space was fully released" asks about: after a release that reserves the
+/// guard again, the guard is *expected* to be there and no page of a former program
+/// is. Counting the two together would make the same run report both "the guard is
+/// present" and "the space is not empty", which are not the same statement.
+pub fn count_placed() -> usize {
+    iter().filter(|v| v.kind != VmaKind::Guard).count()
+}
+
+/// Number of live regions that carry no page (the reservations).
+pub fn count_reserved() -> usize {
+    iter().filter(|v| v.kind == VmaKind::Guard).count()
 }
 
 /// Iterate live regions in ascending address order.
@@ -173,6 +194,43 @@ pub fn insert(v: Vma) -> bool {
     let t = table();
     if t.used >= MAX_VMAS {
         return false;
+    }
+    // A guard may be stated more than once, and the two statements describe one
+    // property — reserved, not mapped. The address space reserves the page that
+    // contains address 0 before any image is loaded
+    // (`page_zero_contract/address_zero_inaccessible`, duty "reserve, do not
+    // map"), and the loader then restates the guard over the range the image's
+    // leading segment declares (duty "restate the guard of a loaded image"). The
+    // second statement must therefore neither fail nor narrow the first:
+    //
+    //   * a guard already covered by a recorded guard adds nothing;
+    //   * a guard that covers recorded guards absorbs them, so the range the
+    //     image declares is the range that is reserved.
+    //
+    // A guard that overlaps a *non-guard* region is still a conflict and is
+    // rejected by the overlap test below.
+    if v.kind == VmaKind::Guard {
+        if t.slots[..t.used]
+            .iter()
+            .any(|s| s.kind == VmaKind::Guard && s.start <= v.start && v.end <= s.end)
+        {
+            return true;
+        }
+        let mut i = 0usize;
+        while i < t.used {
+            let s = t.slots[i];
+            if s.kind == VmaKind::Guard && v.start <= s.start && s.end <= v.end {
+                let mut k = i;
+                while k + 1 < t.used {
+                    t.slots[k] = t.slots[k + 1];
+                    k += 1;
+                }
+                t.used -= 1;
+                t.slots[t.used] = Vma::EMPTY;
+                continue;
+            }
+            i += 1;
+        }
     }
     // Reject overlap.
     if t.slots[..t.used].iter().any(|s| v.start < s.end && s.start < v.end) {

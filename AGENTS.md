@@ -350,18 +350,36 @@ Last verified state of the arrival points, with what was actually observed:
 * Boot, 2B/2C/3A/3A/3B, `PAUTH_LR`, `SVC_ROUTING`, `PLATFORM_ENTRY`, `EC0`,
   `[proc]`, `[vm-contract]`, `[report]` — all print `PASS` with no `FAIL` or
   `MISMATCH` line and no leak at teardown.
-* M1-1 (two threads, separate per-thread values, restoration on switch back)
-  and M1-2 (bootstrap lookup and a message round trip with the reply
-  identifier, body and right disposition the records require) — **PASS** in the
-  round-8 verification.
-* M1-3 (fault delivered to an exception port, handler's reply re-executing the
-  faulting instruction), M1-3b (no handler ends the task with the signal in the
-  status word) and the M1-4 gate — **open**. Round 8 found the fault vectors
-  writing to the wrong address in their own setup, the no-handler vector
-  registering a port it must not register, thread exit deleting the port name
-  instead of leaving it dead, and a teardown regression in `MILESTONE 3B`.
-  Those fixes were in flight when this file was written; treat M1 as unreached
-  until a later verification prints all four conditions as `PASS` in one boot.
+* **M1 is reached.** All four conditions printed `PASS` in one boot, with 26
+  verdict lines `PASS`, no `FAIL`, no `MISMATCH`, and no leak at teardown:
+  * M1-1 — `[threads] two threads and the per-thread value: PASS`: two threads
+    switched twice, the created thread's first read of its per-thread value was
+    `0x0`, and the first thread read `0xa1` again after the switch back.
+  * M1-2 — `[messages] one port name from the bootstrap port and one round
+    trip: PASS`: one name obtained, reply identifier `0x4274`, body identical,
+    no reply right left unspent, and a second receive answered `0x10004003`.
+  * M1-3 — `[faults] exception_delivered_and_retried: PASS`: one fault
+    delivered (`code[2]=0xf9400149`), and after the handler's reply the same
+    instruction ran again and left `0x5a5a5a5a5a5a5a5a` in the cell.
+  * M1-3b — `fault_without_handler_ends_task: PASS` and
+    `fault_after_clear_ends_task: PASS`: both ended with the word `0xb`
+    (signal 11, empty exit field), and neither stopped the machine.
+  * M1-4 — `[m1] groups of this milestone: [threads] PASS, [messages] PASS,
+    [faults] PASS, layouts PASS`, with all eleven earlier labels `PASS` in the
+    same boot.
+* The round-8 defects are closed and each one now has a row that turns red when
+  it comes back: the fault vectors write to an address they confirm by a store
+  and a read back; the no-handler vector registers nothing; a thread's port name
+  survives its death as a dead name (`MACH_PORT_RIGHT_DEAD_NAME`, deallocate
+  succeeds once); the two identity descriptors of an exception message resolve
+  at the moment of receipt; a created thread reads `0` before anything installs
+  a value; and `MILESTONE 3B` is green again with the guard counted as a
+  reservation rather than a region carrying a page.
+* What is still open is documentation and row naming, not behaviour: two rows in
+  the injection table name a row that does not go red for the stated edit, one
+  table row is listed twice, and one edit turns a neighbouring row red instead
+  of the named one. Those must be corrected to match what was measured before
+  the table is trusted again.
 * The external payload advances through the VM surface and stops at an address
   it does not map; the last trace line names it. That stop is classified by
   `12_page_zero_and_shared_region.jsonl/stop_point_classification` and is not

@@ -56,12 +56,65 @@ use crate::abi::constants::mach_port_name;
 pub const MAX_NAMES: usize = 24;
 /// Number of port objects this kernel can hand out. Three of them are the
 /// thread, task and host self ports, which exist from boot.
-pub const MAX_PORT_OBJECTS: u32 = 8;
+pub const MAX_PORT_OBJECTS: u32 = 12;
 /// Special reply ports one thread may hold at the same time.
 pub const MAX_SPECIAL_REPLY_PORTS: u32 = 4;
 /// The port objects that exist before any trap runs: the thread, task and host
 /// self ports.
 pub const BOOT_OBJECTS: u32 = 3;
+
+/// One of the three rights of `42_port_messaging.jsonl`,
+/// `port_right_contract/minimum_set`.
+///
+/// The values are the record's: `MACH_PORT_RIGHT_SEND` is 0,
+/// `MACH_PORT_RIGHT_RECEIVE` is 1 and `MACH_PORT_RIGHT_SEND_ONCE` is 2. M1 needs
+/// these three and no others, and a name holds exactly one of them in this
+/// kernel: the set a name holds is a set of references to one right, which is
+/// what `right_lifecycle/destroy` means by "the reference count of every right
+/// the name holds falls by one".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Right {
+    /// `MACH_PORT_RIGHT_RECEIVE` (1): one live receive right per port, and the
+    /// presence of the port.
+    Receive,
+    /// `MACH_PORT_RIGHT_SEND` (0): many references.
+    Send,
+    /// `MACH_PORT_RIGHT_SEND_ONCE` (2): one send, and the right is spent by it.
+    SendOnce,
+    /// `MACH_PORT_RIGHT_DEAD_NAME` (4): what a name holds once the port it named
+    /// ended. It is not a right that a call can use — `dead_name_contract/
+    /// dead_and_absent` fixes that a send and a receive through it fail — it is the
+    /// reference the name keeps so that the deallocation call can drop it and answer
+    /// `0` for it, which is the one observation that tells a dead name apart from a
+    /// name that holds nothing.
+    Dead,
+}
+
+impl Right {
+    /// The `mach_port_right_t` value of the record.
+    pub const fn value(self) -> u32 {
+        match self {
+            Right::Send => 0,
+            Right::Receive => 1,
+            Right::SendOnce => 2,
+            Right::Dead => crate::ipc::spec::RIGHT_DEAD_NAME,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Right::Receive => "receive",
+            Right::Send => "send",
+            Right::SendOnce => "send-once",
+            Right::Dead => "dead name",
+        }
+    }
+
+    /// True when the right permits sending a message to the port.
+    pub fn can_send(self) -> bool {
+        matches!(self, Right::Send | Right::SendOnce | Right::Receive)
+    }
+}
 
 /// What one installed name refers to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,6 +131,9 @@ pub enum Kind {
     SpecialReplyPort,
     /// `_kernelrpc_mach_port_allocate_trap` (index 16): a port of the caller's.
     Allocated,
+    /// The bootstrap name `0x00000101` a task holds from creation
+    /// (`42_port_messaging.jsonl`, `bootstrap_port_contract/task_start`).
+    Bootstrap,
 }
 
 impl Kind {
@@ -94,15 +150,46 @@ impl Kind {
             Kind::ReplyPort => "mach_reply_port",
             Kind::SpecialReplyPort => "special_reply_port",
             Kind::Allocated => "mach_port_allocate",
+            Kind::Bootstrap => "bootstrap",
         }
     }
 }
 
 /// One name slot.
+///
+/// A name holds one right of one port object (`right_lifecycle/name_encoding`:
+/// the name is `(index << 8) | generation` and it *selects a slot*; the right is
+/// what the slot carries). `refs` is the number of references of that right the
+/// name holds, which is what `MOVE_SEND` decrements and what `deallocate` drops
+/// one of.
 #[derive(Clone, Copy)]
 struct Entry {
     name: u32,
     kind: Kind,
+    /// The port object the name refers to, in [`crate::ipc`]'s table.
+    obj: u16,
+    right: Right,
+    refs: u16,
+    /// True when this name's install took one slot of the port-object supply, so that
+    /// the release of the name gives it back exactly once. A name installed for a
+    /// right that *arrived* in a message (`install_object`) took none.
+    counts_object: bool,
+    /// The name is a **dead name**: the port it referred to ended, the slot is
+    /// still occupied and still resolves to the object, and no right of it is
+    /// usable any more.
+    ///
+    /// `right_lifecycle/destroy`: "the last reference of the receive right ends
+    /// the port: … every holder of a send right or of a send-once right for it
+    /// holds a dead name", and `dead_port.send` /`dead_port.receive` fix what
+    /// such a name answers. `40_threads_and_scheduling.jsonl/syscall_contract/
+    /// thread_terminate.what_another_thread_observes[0]` is the case this field
+    /// exists for: "the name the ended thread held for its own port becomes a
+    /// dead name: a send to it fails with MACH_SEND_INVALID_DEST". The name is
+    /// kept instead of removed, because a name is what another thread, a
+    /// descriptor of a delivered message or a later deallocate names, and a
+    /// removed name could not tell a dead destination from a name the caller
+    /// never held.
+    dead: bool,
 }
 
 /// The namespace and the two small supplies the failure conditions bound.
@@ -169,6 +256,42 @@ impl Shortage {
 /// The order of the three checks is this kernel's: the specification records it
 /// as `unobserved`.
 fn install(kind: Kind, needs_object: bool, needs_special: bool) -> Result<u32, Shortage> {
+    // The object a name of this kind refers to. A reply port and an allocated
+    // port are new objects of their own; the three self ports and the bootstrap
+    // name refer to objects the task already has.
+    let (obj, right) = match kind {
+        Kind::ThreadSelf => (
+            crate::ipc::current_thread_port().unwrap_or(crate::ipc::NONE_OBJECT),
+            Right::Send,
+        ),
+        Kind::TaskSelf => (crate::ipc::TASK_PORT, Right::Send),
+        Kind::HostSelf => (crate::ipc::HOST_PORT, Right::Send),
+        Kind::Bootstrap => (crate::ipc::BOOTSTRAP_PORT, Right::Send),
+        Kind::ReplyPort | Kind::SpecialReplyPort => {
+            (crate::ipc::reply_port_object(), Right::Receive)
+        }
+        Kind::Allocated => (crate::ipc::new_plain_port(), Right::Receive),
+    };
+    if obj == crate::ipc::NONE_OBJECT && !matches!(kind, Kind::ThreadSelf) {
+        // No object could be created: the same shortage as an exhausted supply.
+        state().refused_no_right += 1;
+        return Err(Shortage::NoObject);
+    }
+    install_named(kind, obj, right, needs_object, needs_special, None)
+}
+
+/// Install a name for `obj` holding `right`, or report the shortage.
+///
+/// `fixed` installs the name the specification fixes (the bootstrap name) instead
+/// of one the generation counter produces.
+fn install_named(
+    kind: Kind,
+    obj: u16,
+    right: Right,
+    needs_object: bool,
+    needs_special: bool,
+    fixed: Option<u32>,
+) -> Result<u32, Shortage> {
     let s = state();
     if needs_special && s.special >= MAX_SPECIAL_REPLY_PORTS {
         s.refused_special += 1;
@@ -187,13 +310,36 @@ fn install(kind: Kind, needs_object: bool, needs_special: bool) -> Result<u32, S
     };
     // The generation is the low eight bits of the name and advances with every
     // install, so a name is never reissued with the same index and generation
-    // and is never 0.
-    s.generation = s.generation.wrapping_add(1);
-    if s.generation == 0 {
-        s.generation = 1;
-    }
-    let name = mach_port_name((slot + 1) as u32, s.generation);
-    s.names[slot] = Some(Entry { name, kind });
+    // and is never 0. A fixed name (the bootstrap one) keeps its own value, and
+    // the generated values skip any value already in the table so that a
+    // generation wrap cannot hand out a name that is still live
+    // (`right_lifecycle/name_encoding.generation`).
+    let name = match fixed {
+        Some(n) => n,
+        None => {
+            let mut candidate;
+            loop {
+                s.generation = s.generation.wrapping_add(1);
+                if s.generation == 0 {
+                    s.generation = 1;
+                }
+                candidate = mach_port_name((slot + 1) as u32, s.generation);
+                if !s.names.iter().flatten().any(|e| e.name == candidate) {
+                    break;
+                }
+            }
+            candidate
+        }
+    };
+    s.names[slot] = Some(Entry {
+        name,
+        kind,
+        obj,
+        right,
+        refs: 1,
+        counts_object: needs_object,
+        dead: false,
+    });
     if needs_object {
         s.objects += 1;
     }
@@ -202,6 +348,21 @@ fn install(kind: Kind, needs_object: bool, needs_special: bool) -> Result<u32, S
     }
     s.installed += 1;
     Ok(name)
+}
+
+/// Install the name `name` for `obj` with `right` (the bootstrap name of
+/// `bootstrap_port_contract/task_start`, which the specification fixes).
+pub fn install_fixed(name: u32, kind: Kind, obj: u16, right: Right) -> Result<u32, Shortage> {
+    install_named(kind, obj, right, false, false, Some(name))
+}
+
+/// Install a name for a right a message transferred to the receiver
+/// (`message_transfer/delivered_message`: "the receiver's name for the right the
+/// sender transferred in that field").
+///
+/// The object already exists, so no port object is consumed; only a name slot is.
+pub fn install_object(kind: Kind, obj: u16, right: Right) -> Result<u32, Shortage> {
+    install_named(kind, obj, right, false, false, None)
 }
 
 /// Release one name. Returns the kind it had, or `None` for a name this kernel
@@ -221,8 +382,17 @@ pub fn deallocate(name: u32) -> Option<Kind> {
         .iter()
         .position(|e| matches!(e, Some(entry) if entry.name == name))?;
     let entry = s.names[slot].take()?;
-    if !entry.kind.object_exists() {
+    if entry.counts_object {
         s.objects = s.objects.saturating_sub(1);
+    }
+    // The last reference of the receive right ends the port
+    // (`right_lifecycle/destroy`: "the last reference of the receive right ends the
+    // port"). Two names are not released a second time: a dead name, whose port died
+    // before (`dead_name_contract/dead_and_absent` — the call drops the reference the
+    // name kept and answers 0), and a name that never held the receive right of that
+    // object.
+    if !entry.dead && !entry.kind.object_exists() {
+        crate::ipc::release_right(entry.obj, entry.right);
     }
     if entry.kind == Kind::SpecialReplyPort {
         s.special = s.special.saturating_sub(1);
@@ -231,6 +401,173 @@ pub fn deallocate(name: u32) -> Option<Kind> {
         s.reply = None;
     }
     Some(entry.kind)
+}
+
+/// One reference of `name`'s right is spent (`right_lifecycle/move`).
+///
+/// A name whose last reference goes is removed from the table, which is the state
+/// in which `message_return` requires `MACH_SEND_INVALID_DEST` and
+/// `MACH_RCV_INVALID_NAME`. A name that was already a dead name is spent by
+/// nothing: its reference count is 0 and the object it named is gone, so a second
+/// spend is a no-op that reports the name dead. Returns `true` when the name is
+/// dead afterwards.
+pub fn spend_reference(name: u32) -> bool {
+    let s = state();
+    let slot = match s
+        .names
+        .iter()
+        .position(|e| matches!(e, Some(entry) if entry.name == name))
+    {
+        Some(i) => i,
+        None => return true,
+    };
+    let entry = match s.names[slot].as_mut() {
+        Some(e) => e,
+        None => return true,
+    };
+    if entry.dead {
+        return true;
+    }
+    if entry.refs > 1 {
+        entry.refs -= 1;
+        return false;
+    }
+    let entry = *entry;
+    s.names[slot] = None;
+    if entry.counts_object {
+        s.objects = s.objects.saturating_sub(1);
+    }
+    if !entry.dead && !entry.kind.object_exists() {
+        crate::ipc::release_right(entry.obj, entry.right);
+    }
+    if entry.kind == Kind::SpecialReplyPort {
+        s.special = s.special.saturating_sub(1);
+    }
+    if entry.kind == Kind::ReplyPort {
+        s.reply = None;
+    }
+    true
+}
+
+/// Turn every name of this space that refers to `obj` into a dead name, and leave
+/// its slot occupied (`right_lifecycle/destroy`, `dead_port`).
+///
+/// The one caller is the end of a thread, whose port the system owns: the receive
+/// right of that port ends with the thread, so every name for it — the name the
+/// creator received and any name a delivered descriptor installed — is a name for
+/// a dead port. Removing those names would hide the object's identity from the
+/// very observations that have to name it (`thread_terminate.what_another_thread_
+/// observes[0]`), and would also take away names other threads hold, which that
+/// rule does not allow: only the ended thread's own right ends.
+///
+/// Returns how many names were marked.
+pub fn mark_dead(obj: u16) -> usize {
+    let s = state();
+    let mut marked = 0usize;
+    for slot in 0..MAX_NAMES {
+        if let Some(entry) = s.names[slot].as_mut() {
+            if entry.obj == obj && !entry.dead {
+                entry.dead = true;
+                // "what it holds is the dead-name right …, which is one reference of
+                // the name": the name keeps that one reference so that a deallocation
+                // call can drop it and answer 0, and the name is gone afterwards.
+                entry.right = Right::Dead;
+                entry.refs = 1;
+                marked += 1;
+            }
+        }
+    }
+    marked
+}
+
+/// Add one reference of the right the name holds (`mach_port_mod_refs` with a
+/// positive delta). Returns `false` for a name that is not in the table or that is
+/// dead: a dead name has no right to add a reference to.
+pub fn add_reference(name: u32) -> bool {
+    match state()
+        .names
+        .iter_mut()
+        .flatten()
+        .find(|e| e.name == name && !e.dead)
+    {
+        Some(e) => {
+            e.refs = e.refs.saturating_add(1);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The names of this space that refer to the object `obj`, read without touching
+/// the table.
+///
+/// The names are reported whether or not they are dead, so that the identity of an
+/// object can be answered after the object ended
+/// (`40_threads_and_scheduling.jsonl/syscall_contract/thread_terminate`).
+pub fn names_of(obj: u16) -> [Option<u32>; MAX_NAMES] {
+    let mut out = [None; MAX_NAMES];
+    for (slot, entry) in state().names.iter().enumerate() {
+        if let Some(e) = entry {
+            if e.obj == obj {
+                out[slot] = Some(e.name);
+            }
+        }
+    }
+    out
+}
+
+/// What a name denotes, together with the right and the object behind it.
+#[derive(Clone, Copy)]
+pub struct Resolved {
+    pub kind: Kind,
+    pub obj: u16,
+    pub right: Right,
+    pub refs: u16,
+    /// The name is a dead name: the port it named ended
+    /// (`right_lifecycle/destroy`). Such a name still resolves — it is the
+    /// observation that names an object after it ended — but no right of it is
+    /// usable: [`Right::can_send`] answers nothing and a receive on it is
+    /// refused.
+    pub dead: bool,
+}
+
+impl Resolved {
+    /// True when the name carries a usable right of `right`.
+    pub fn holds(self, right: Right) -> bool {
+        !self.dead && self.refs > 0 && self.right == right
+    }
+
+    /// True when the name permits a send (a send, a send-once or a receive
+    /// right, `message_transfer/send.acceptance`).
+    pub fn sends(self) -> bool {
+        !self.dead && self.refs > 0 && self.right.can_send()
+    }
+}
+
+/// Resolve a name in the caller's space, without touching it.
+///
+/// The resolution answers for a dead name too, with [`Resolved::dead`] set: that is
+/// how the name a delivered message installed can still be checked against the
+/// object it denoted after that object ended
+/// (`40_threads_and_scheduling.jsonl/syscall_contract/thread_terminate.what_an
+/// other_thread_observes`). Every *decision* that needs a usable right asks
+/// [`Resolved::sends`] or [`Resolved::holds`], so a dead name decides nothing.
+pub fn resolved(name: u32) -> Option<Resolved> {
+    if name == 0 {
+        return None;
+    }
+    state()
+        .names
+        .iter()
+        .flatten()
+        .find(|entry| entry.name == name)
+        .map(|entry| Resolved {
+            kind: entry.kind,
+            obj: entry.obj,
+            right: entry.right,
+            refs: entry.refs,
+            dead: entry.dead,
+        })
 }
 
 /// `mach_reply_port` (index 26): the thread's reply port.
@@ -305,6 +642,17 @@ pub fn free_objects() -> u32 {
     MAX_PORT_OBJECTS.saturating_sub(state().objects)
 }
 
+/// Names of this space that are dead names (`right_lifecycle/destroy`): they still
+/// occupy their slot and still report the object they were installed for.
+pub fn dead_names() -> usize {
+    state().names.iter().flatten().filter(|e| e.dead).count()
+}
+
+/// Names of this space that carry a usable right.
+pub fn live_names() -> usize {
+    state().names.iter().flatten().filter(|e| !e.dead).count()
+}
+
 /// Special reply ports the thread holds.
 pub fn special_held() -> u32 {
     state().special
@@ -359,8 +707,9 @@ pub enum Denotation {
 /// (`denotation.accepts_here`). This kernel models exactly one such right for its
 /// own task — the name `task_self_trap` (index 28) installs, [`Kind::TaskSelf`].
 /// The other kinds reach the thread, the host, a reply port or a port of the
-/// caller's own, and a name whose port is no longer alive is not in the table at
-/// all, which is the same case as a name the caller does not hold.
+/// caller's own, and a name whose port died is a dead name (`Entry::dead`), which
+/// [`resolve`] reports as no name at all: a dead name carries no right, so it denotes
+/// nothing the family could accept, exactly like a name the caller does not hold.
 pub fn denote(name: u32) -> Denotation {
     match resolve(name) {
         None => Denotation::NoSuchName,
@@ -395,7 +744,7 @@ fn resolve(name: u32) -> Option<Kind> {
         .names
         .iter()
         .flatten()
-        .find(|entry| entry.name == name)
+        .find(|entry| entry.name == name && !entry.dead)
         .map(|entry| entry.kind)
 }
 
@@ -594,11 +943,12 @@ pub fn describe() {
     );
     for entry in s.names.iter().flatten() {
         crate::println!(
-            "> ports:   name {:#010x} = index {}, generation {}, {}",
+            "> ports:   name {:#010x} = index {}, generation {}, {}{}",
             entry.name,
             entry.name >> 8,
             entry.name & 0xff,
-            entry.kind.name()
+            entry.kind.name(),
+            if entry.dead { " (dead name)" } else { "" }
         );
     }
 }

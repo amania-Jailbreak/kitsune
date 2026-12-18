@@ -14,6 +14,9 @@
 //! | no required entry is answered with 78, and each one answers as itself when it is called | R8, R10 and `unimplemented_detection/answered_by_response` |
 //! | with a console and without one, the same program derives the same verdict from the answer of its report call, and the parent reads that code | R9 and `degradation_rule/no_console.program_verdict` |
 //! | a program that writes and then ends reaches its own end | `report_path_requirements/report_order` |
+//! | **the descriptor-flags query of call 92** reports descriptors 1 and 2 open and a descriptor that was never opened as not open | `degradation_rule/no_console.console_absence_observation.observations[0]` |
+//! | **the destination side of the same program**: the reference run's bytes arrive and the console-less run's arrive nowhere, on the bytes the program itself reported | `console_absence_observation.observations[1]` and its `table` |
+//! | **the values the program receives are the same on both sides**, which is why a second observation is needed at all | `console_absence_observation.verdict_split` |
 //!
 //! The "program" of R6 is the embedded EL0 image the kernel already boots: the
 //! console is switched off, the program runs, writes and exits with the code it
@@ -23,7 +26,7 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
-use crate::abi::contract::{abnormal, response, signals, status_word, write_entry};
+use crate::abi::contract::{abnormal, console, response, signals, status_word, write_entry};
 use crate::abi::errno;
 use crate::arch::saved_state::{ArmSavedState64, PSR_C};
 use crate::drivers::uart;
@@ -568,17 +571,106 @@ pub unsafe fn selftest() -> bool {
     // run, a configuration switch, or the mere fact that the process ended:
     // `must_not_be_the_evidence` names each of those, and the verdict is taken from
     // the program's code and from the status word the parent reads.
+    //
+    // The second question — *was the degradation in force* — is a different one and
+    // needs different evidence (`console_absence_observation`): "the three carriers of
+    // program_verdict are the same in the two runs … Those values decide whether the
+    // degradation is correct and cannot decide whether it took place, so the second
+    // question needs a second observation". The three observations of that record are
+    // made below, in its own order: the attributes of the descriptors, the destination
+    // side of the same program, and the run that must not be possible.
     let frames_before_probe = paging::frames_in_use();
-    let _ = crate::exec::release_address_space();
 
+    // ---- (a) the attributes of the descriptors ----
+    //
+    // "the descriptor-flags query of the descriptor call (92) on descriptor 1 and on
+    // descriptor 2, which transfers no bytes: -1 in the return register with the error
+    // value 9 for a descriptor that is not open, and the descriptor's flag word with the
+    // carry flag clear for one that is open (0 when no flag is set)."
+    //
+    // "A descriptor that is open decides nothing by itself, because a system may keep
+    // both open on a sink that discards" — so this observation separates the branch of
+    // `permitted_alternatives` the run must take, and it is not a switch: it is a call
+    // of the interface under test, answered by the interface.
+    let _ = crate::exec::release_address_space();
+    let flags_out = call(
+        console::DESCRIPTOR_CALL as u32,
+        [1, console::F_GETFD as u64, 0, 0, 0, 0, 0, 0],
+    );
+    let flags_err = call(
+        console::DESCRIPTOR_CALL as u32,
+        [2, console::F_GETFD as u64, 0, 0, 0, 0, 0, 0],
+    );
+    let flags_closed = call(
+        console::DESCRIPTOR_CALL as u32,
+        [5, console::F_GETFD as u64, 0, 0, 0, 0, 0, 0],
+    );
+    let descriptors_open = !flags_out.carry
+        && flags_out.value == console::OPEN_FLAGS
+        && !flags_err.carry
+        && flags_err.value == console::OPEN_FLAGS;
+    check!(
+        ok,
+        "the descriptor-flags query reports descriptor 1 and descriptor 2 open, and 5 not open",
+        descriptors_open
+            && flags_closed.carry
+            && flags_closed.errno() == console::EBADF,
+        "fd 1 -> flag word {:#x} carry {}; fd 2 -> flag word {:#x} carry {}; fd 5 -> errno {} carry {} (want flag word {} with the carry clear, and {} for the descriptor that is not open)",
+        flags_out.value,
+        flags_out.carry,
+        flags_err.value,
+        flags_err.carry,
+        flags_closed.errno(),
+        flags_closed.carry,
+        console::OPEN_FLAGS,
+        console::EBADF
+    );
+
+    // ---- (b) the destination side of the same program ----
+    //
+    // One program, the same bytes, run twice: once where the destination is known to
+    // receive them, once on the configuration under test. `uart::delivered_bytes` counts
+    // what the sink accepted, so the difference between the two runs is the observation
+    // — not a message the system wrote about the run, and not the value of a switch
+    // (`the_configuration_switch_is_not_the_observation`: "The switch chooses the run;
+    // the destination observation decides what the run was").
+    // The capture holds the bytes themselves, so the check compares what the
+    // destination accepted with the program's own report instead of counting the
+    // lines the kernel writes about itself (`console_absence_observation`,
+    // `why_it_is_not_a_system_side_log`: "the bytes observed are the program's own
+    // report and not a message the system writes about itself").
     uart::set_console_present(true);
+    uart::tap_arm();
+    let tap_before = uart::delivered_bytes();
     let with_console = crate::exec::report_run::run_entry(crate::exec::report_run::ENTRY_REPORT);
+    let delivered_with = uart::delivered_bytes().wrapping_sub(tap_before);
+    uart::tap_disarm();
+    let mut arrived_reference = [0u8; uart::TAP_CAPACITY];
+    let captured = uart::tap_bytes();
+    let arrived_reference_len = captured.len().min(arrived_reference.len());
+    arrived_reference[..arrived_reference_len].copy_from_slice(&captured[..arrived_reference_len]);
     let _ = crate::exec::release_address_space();
 
     uart::set_console_present(false);
+    uart::tap_arm();
+    let tap_before = uart::delivered_bytes();
     let without_console = crate::exec::report_run::run_entry(crate::exec::report_run::ENTRY_REPORT);
+    let delivered_without = uart::delivered_bytes().wrapping_sub(tap_before);
+    uart::tap_disarm();
+    let mut arrived_silent = [0u8; uart::TAP_CAPACITY];
+    let captured = uart::tap_bytes();
+    let arrived_silent_len = captured.len().min(arrived_silent.len());
+    arrived_silent[..arrived_silent_len].copy_from_slice(&captured[..arrived_silent_len]);
     let _ = crate::exec::release_address_space();
     uart::set_console_present(true);
+
+    // The report the program writes. The write path turns the newline into CRLF
+    // (`h_write`), so the text before the newline is compared byte for byte and the
+    // captured prefix must be at least as long as that text.
+    let report = crate::exec::report_run::MESSAGE;
+    let text = &report[..report.len().saturating_sub(1)];
+    let reference_received_the_report =
+        arrived_reference_len >= text.len() && &arrived_reference[..text.len()] == text;
 
     let probes_ok = match (with_console, without_console) {
         (Some(with), Some(without)) => {
@@ -601,6 +693,74 @@ pub unsafe fn selftest() -> bool {
         without_console.map(|v| v.word).unwrap_or(0),
         without_console.map(|v| v.faults).unwrap_or(u32::MAX),
         crate::exec::report_run::CODE_ACCEPTED
+    );
+
+    // ---- the destination observation decides what the run was ----
+    //
+    // Row 1 of the record's table: "a destination known to receive bytes" — the
+    // reference run "shows that the program and its report path work and that this
+    // check can see a destination at all". Row 2: "no bytes arrive anywhere, while the
+    // call reported them accepted". Row 3 is the run that must not be possible.
+    let message_len = crate::exec::report_run::MESSAGE_LEN;
+    check!(
+        ok,
+        "the reference run put the program's own bytes on a destination",
+        reference_received_the_report && delivered_with >= message_len,
+        "the destination accepted \"{}\" (the program's own report, {} byte(s) of {}), {} byte(s) in all, so this check can see a destination at all",
+        crate::exec::stack::written(&arrived_reference[..text.len()]),
+        text.len(),
+        message_len,
+        delivered_with
+    );
+    check!(
+        ok,
+        "the console-less run accepts the bytes and no byte reaches any destination",
+        delivered_without == 0
+            && arrived_silent_len == 0
+            && with_console.map(|v| v.code) == Some(crate::exec::report_run::CODE_ACCEPTED)
+            && without_console.map(|v| v.code) == Some(crate::exec::report_run::CODE_ACCEPTED),
+        "{} byte(s) reached a destination and the capture holds {} byte(s) (both want 0: the bytes were reported accepted and discarded), the program's codes were {:#04x} and {:#04x}",
+        delivered_without,
+        arrived_silent_len,
+        with_console.map(|v| v.code).unwrap_or(-1),
+        without_console.map(|v| v.code).unwrap_or(-1)
+    );
+    // Row 3, "the run that must not be possible": the same program again on the
+    // console-less configuration, after the descriptor query above has reported both
+    // descriptors open. Bytes that reach a destination here show that an open
+    // descriptor still had one, "which contradicts requirement. The check reports FAIL
+    // and names the degradation".
+    uart::set_console_present(false);
+    let tap_before = uart::delivered_bytes();
+    let third = crate::exec::report_run::run_entry(crate::exec::report_run::ENTRY_REPORT);
+    let delivered_third = uart::delivered_bytes().wrapping_sub(tap_before);
+    let _ = crate::exec::release_address_space();
+    uart::set_console_present(true);
+    check!(
+        ok,
+        "a third console-less run with both descriptors open reaches no destination",
+        descriptors_open
+            && delivered_third == 0
+            && third.map(|v| v.code) == Some(crate::exec::report_run::CODE_ACCEPTED),
+        "the descriptors were reported open {}, {} byte(s) reached a destination (want 0), the program's code was {:#04x} — bytes here would mean the degradation was not in force",
+        descriptors_open,
+        delivered_third,
+        third.map(|v| v.code).unwrap_or(-1)
+    );
+    // `verdict_split`: the values the program receives are the same on both sides, which
+    // is exactly why they cannot decide the absence. This line states the observation the
+    // split rests on, so a check that lost the destination side is visible.
+    check!(
+        ok,
+        "the program's own values are the same with and without a destination, so they cannot decide the absence",
+        with_console.map(|v| (v.code, v.word, v.faults))
+            == without_console.map(|v| (v.code, v.word, v.faults))
+            && delivered_with != delivered_without,
+        "with a destination {:?}, without one {:?} (want the same triple), and the two destination observations differ ({} vs {} byte(s))",
+        with_console.map(|v| (v.code, v.word, v.faults)),
+        without_console.map(|v| (v.code, v.word, v.faults)),
+        delivered_with,
+        delivered_without
     );
 
     // The code the program passes to its end call is derived from the answer of its

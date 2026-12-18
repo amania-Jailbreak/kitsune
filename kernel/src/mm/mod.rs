@@ -23,7 +23,9 @@
 pub mod commpage;
 pub mod desc;
 pub mod module;
+pub mod page_zero;
 pub mod paging;
+pub mod shared_region;
 pub mod uaccess;
 pub mod vm;
 pub mod vma;

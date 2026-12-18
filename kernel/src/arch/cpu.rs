@@ -621,3 +621,33 @@ pub fn cntpct_el0() -> u64 {
     }
     v
 }
+
+/// Read CNTFRQ_EL0, the frequency of the system counter in Hz.
+///
+/// `40_threads_and_scheduling.jsonl` (`scheduling_contract/switch_points_and_order`,
+/// field `tick`) measures the timeouts of the message calls **on the system
+/// counter** with a resolution of 1 millisecond, so the call that converts a
+/// timeout argument into a counter value needs this frequency and nothing else.
+/// The register is readable at EL1 on every implementation of the architecture.
+#[inline(always)]
+pub fn read_cntfrq_el0() -> u64 {
+    let v: u64;
+    unsafe {
+        asm!("isb", "mrs {}, cntfrq_el0", out(reg) v, options(nomem, nostack));
+    }
+    v
+}
+
+/// Counter ticks in one millisecond: the resolution the specification fixes for
+/// a timeout. A frequency read as 0 (a system that publishes none) falls back to
+/// 1 tick per millisecond, which keeps a timeout finite instead of dividing by
+/// zero.
+#[inline(always)]
+pub fn ticks_per_ms() -> u64 {
+    let freq = read_cntfrq_el0();
+    if freq < 1000 {
+        1
+    } else {
+        freq / 1000
+    }
+}
