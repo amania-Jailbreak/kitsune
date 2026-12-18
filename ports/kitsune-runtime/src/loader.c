@@ -15,9 +15,9 @@ enum {
     LOAD_DYLIB = 0xc, DYLD_INFO = 0x80000022U, ENTRY = 0x80000028U,
     WEAK_DYLIB = 0x80000018U, REEXPORT_DYLIB = 0x8000001fU,
     LAZY_DYLIB = 0x20, UPWARD_DYLIB = 0x80000023U,
-    CHAINED = 0x80000034U, R = 1, W = 2, X = 4, PRIVATE_MAP = 2,
+    CHAINED = 0x80000034U, R = 1, W = 2, X = 4, PRIVATE_MAP = 2, ANON_MAP = 0x1000,
     SYS_EXIT = 1, SYS_WRITE = 4, SYS_OPEN = 5, SYS_CLOSE = 6,
-    SYS_MMAP = 197, SYS_SEEK = 199, SEEK_END = 2,
+    SYS_MUNMAP = 73, SYS_MMAP = 197, SYS_SEEK = 199, SEEK_END = 2,
     PAGE = 16384, MAX_VECTOR = 16, MAX_LIBS = 4, MAX_COMMANDS = 128, MAX_SEGMENTS = 12, MAX_LIBRARY = 1048576,
 };
 
@@ -320,7 +320,12 @@ static int bind_chains(const byte *base, const Image *m, Library *libraries, cha
         .opaque=libraries,.resolve=chain_export,.sign=chain_sign_native,
         .key_mask=native_pac_mask(apple)
     };
-    return chain_apply(&chain);
+    const u64 scratch_size=CHAIN_MAX_FIXUPS*sizeof(ChainFix);
+    i64 scratch=ksys(0,scratch_size,R|W,PRIVATE_MAP|ANON_MAP,(u64)-1,0,SYS_MMAP);
+    if (scratch<=0) return CHAIN_RESOURCE;
+    int result=chain_apply(&chain,(ChainFix *)(u64)scratch,CHAIN_MAX_FIXUPS);
+    if (sc(SYS_MUNMAP,(u64)scratch,scratch_size,0)<0) return CHAIN_RESOURCE;
+    return result;
 }
 #endif
 
@@ -350,6 +355,7 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
     if (m.chainsize) {
         int result=bind_chains(base,&m,libraries,apple);
         if (result==CHAIN_AUTH) STOP(76,"authenticated chained pointer requires native PAC");
+        if (result==CHAIN_RESOURCE) STOP(77,"chained workspace unavailable");
         if (result!=CHAIN_OK) STOP(74,"invalid chained fixup or unresolved import");
         const char marker[]="kitsune bootstrap: chained bindings committed\n";
         (void)sc(SYS_WRITE,1,(u64)marker,sizeof(marker)-1);

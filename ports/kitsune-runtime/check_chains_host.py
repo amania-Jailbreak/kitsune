@@ -14,6 +14,10 @@ class Segment(c.Structure):
     _fields_ = [("offset", u64), ("file_size", u64), ("size", u64), ("prot", c.c_uint)]
 
 
+class Fix(c.Structure):
+    _fields_ = [("offset", u64), ("value", u64)]
+
+
 class Input(c.Structure):
     _fields_ = [("blob", c.POINTER(u8)), ("length", u64), ("base", c.POINTER(u8)),
                 ("preferred_base", u64), ("segments", c.POINTER(Segment)),
@@ -50,7 +54,7 @@ def build(data):
 
 def main():
     lib = c.CDLL(str(Path(sys.argv[1]).resolve()))
-    lib.chain_apply.argtypes = [c.POINTER(Input)]
+    lib.chain_apply.argtypes = [c.POINTER(Input), c.POINTER(Fix), c.c_uint]
     lib.chain_apply.restype = c.c_int
     fixture = Path(sys.argv[2])
     files = [(fixture/"rootfs/usr/bin/chain-probe", 0)]
@@ -70,7 +74,8 @@ def main():
         base = (u8 * len(image)).from_buffer(image)
         encoded = (u8 * len(blob)).from_buffer_copy(blob)
         args = Input(encoded, len(blob), base, preferred, segments, len(segments), 2, None, resolve, None, 0)
-        restored = lib.chain_apply(c.byref(args))
+        workspace = (Fix * 2048)()
+        restored = lib.chain_apply(c.byref(args), workspace, len(workspace))
         assert restored == expected, (path.name, expected, restored, observed)
         if restored:
             assert image == copy, path.name + ": rejection modified pointer slots"

@@ -162,3 +162,57 @@ The fixture intentionally exits 42 after the positive marker; launchd reaps
 it and treats that nonzero result as a boot-job failure (init exit 93).
 The boot CPU still uses fixed test keys shared by tasks, so these results
 show native instruction behavior, not per-process PAC security.
+
+### Measured-size chained planning
+
+The loader now obtains a private 32 KiB read/write anonymous mapping for a
+bounded plan of at most 2,048 fixups and supports up to 1,024 import records.
+The plan is sorted in place before checking all eight-byte write intervals
+for overlap. No input slot is written until the complete parse, native
+signing decisions and overlap check succeed. The plan is unmapped before
+passing control to a program; failure to obtain or release it exits 77.
+
+    cc -std=c11 -shared -fPIC ports/kitsune-runtime/src/chained.c -o kernel/target/chain-scale.so
+    python3 ports/kitsune-runtime/check_chain_scale_host.py kernel/target/chain-scale.so
+
+The host check uses original synthetic records: 1,443 planned writes across
+two 16 KiB pages and 193 imported symbols. It checks every resolved value in
+the unsigned success case; rejection cases include insufficient workspace,
+a final malformed ordinal or unavailable PAC, a duplicate chain and a
+four-byte overlap. It does not synthesize signatures or stand in for the
+guest authenticated check.
+
+To reproduce the original Mach-O with the reference zsh's **counts and pointer
+shapes** (not its code or import names):
+
+    sh ports/kitsune-runtime/build-scale-chains.sh kernel/target/zsh-scale
+    python3 scripts/macho_fixup_shape.py kernel/target/zsh-scale/variants/good
+
+The generated program has 193 distinct original imports spread across four
+staged dylibs and 1,443 fixup slots in the two measured segment classes.
+The guest uses actual AUT for 404 pointers, calls the bound functions and
+checks every rebase against a known local object. Positive marker
+`kitsune scale: all 1443 slots, 193 imports and IA PASS` intentionally exits
+42. The same fixture with the earlier decoder is refused. For the late
+negative, replace only `rootfs/usr/bin/scale-probe` with `variants/late-invalid`
+in a separate root: only the final raw rebase differs. Expected exit 74,
+no commit marker and no execution of the program. A guest refusal alone
+does not prove that the target bytes stayed unchanged; the host memory
+snapshot test is separate.
+
+Boot these roots on a native-PAC QEMU profile as documented above, with
+`KITSUNE_PAYLOAD_MAIN=/usr/bin/scale-probe` for a direct launch, or use
+`launchd` with that path configured as startup job. Init deliberately treats
+either nonzero fixture exit as a startup-job failure. The matching shape
+does not imply the real macOS zsh or its dependency libraries can run.
+
+Run the exact-image snapshot check against either generated fixture directory:
+
+    cc -std=c11 -shared -fPIC ports/kitsune-runtime/src/chained.c -o kernel/target/scale-decoder.so
+    python3 ports/kitsune-runtime/check_actual_scale.py kernel/target/scale-decoder.so \
+      kernel/target/zsh-scale/variants/good kernel/target/zsh-scale/variants/late-invalid
+
+It independently derives expected pointer results and compares the whole
+mapped extent after success or refusal, including the workspace canary. Its
+host signing callback traces requests only; QEMU validates native IA
+instructions separately.

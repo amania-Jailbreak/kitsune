@@ -5,12 +5,11 @@ typedef ChainWord U;
 typedef ChainSigned S;
 typedef ChainByte B;
 
-enum { MAX_FIXUPS = 128, MAX_IMPORTS = 128, MAX_PAGE = 16384, LIMIT = 1048576 };
-typedef struct { U offset, value; } Fix;
+enum { MAX_PAGE = 16384, LIMIT = 1048576 };
 typedef struct {
     const ChainInput *in;
-    Fix fixes[MAX_FIXUPS];
-    unsigned used, count, record_size;
+    ChainFix *fixes;
+    unsigned used, capacity, count, record_size;
     U imports, symbols;
 } Plan;
 
@@ -72,14 +71,10 @@ static int chain(Plan *p, const ChainSegment *s, U page, U size, U start, U form
     const U stride=arm ? 8 : 4;
     U at=start;
     for (;;) {
-        if (p->used==MAX_FIXUPS || at%stride || !fits(size,at,8)
+        if (p->used==p->capacity || at%stride || !fits(size,at,8)
             || !fits(s->file_size,page+at,8) || !fits(s->size,page+at,8))
             return CHAIN_INVALID;
         U offset=s->offset+page+at;
-        for (unsigned i=0; i<p->used; ++i) {
-            U previous=p->fixes[i].offset;
-            if (offset<previous+8 && previous<offset+8) return CHAIN_INVALID;
-        }
         U raw=get(in->base+offset,8), next=field(raw,51,arm?11:12);
         const int authenticated=arm && (raw>>63);
         const unsigned key=(unsigned)field(raw,49,2);
@@ -120,7 +115,7 @@ static int chain(Plan *p, const ChainSegment *s, U page, U size, U start, U form
                 return CHAIN_AUTH;
             value=signed_pointer;
         }
-        p->fixes[p->used++]=(Fix){offset,value};
+        p->fixes[p->used++]=(ChainFix){offset,value};
         if (!next) return CHAIN_OK;
         at+=next*stride;
     }
@@ -135,7 +130,8 @@ static int segment(Plan *p, unsigned index, U rec, U available) {
         || (page_size!=4096 && page_size!=MAX_PAGE) || pages>LIMIT/page_size
         || (format!=2 && format!=6 && format!=9 && format!=12)
         || get(r+8,8)!=s->offset || get(r+16,4)
-        || (s->prot&7)!=3 || !s->size || !s->file_size
+        || (s->prot&7)!=3 || !s->size || !s->file_size || s->file_size>s->size
+        || s->offset>~(U)0-s->size || s->size>~(U)0-(page_size-1)
         || pages>(s->size+page_size-1)/page_size)
         return CHAIN_INVALID;
     U entries=(size-22)/2;
@@ -160,7 +156,33 @@ static int segment(Plan *p, unsigned index, U rec, U available) {
     return CHAIN_OK;
 }
 
-int chain_apply(const ChainInput *input) {
+// Sorting after traversal keeps the original pointer words intact (including
+// overlapping claims) and avoids quadratic duplicate scans. Iterative max
+// heap, O(N log N), with no additional storage proportional to image size.
+static void sift_down(ChainFix *a, unsigned root, unsigned count) {
+    while (root<count/2) {
+        unsigned child=root*2+1;
+        if (child+1<count && a[child].offset<a[child+1].offset) ++child;
+        if (a[root].offset>=a[child].offset) return;
+        ChainFix temp=a[root];
+        a[root]=a[child];
+        a[child]=temp;
+        root=child;
+    }
+}
+
+static void sort_fixes(ChainFix *a, unsigned count) {
+    for (unsigned i=count/2;i>0;--i) sift_down(a,i-1,count);
+    for (unsigned i=count;i>1;--i) {
+        ChainFix temp=a[0];
+        a[0]=a[i-1];
+        a[i-1]=temp;
+        sift_down(a,0,i-1);
+    }
+}
+
+int chain_apply(const ChainInput *input, ChainFix *workspace, unsigned capacity) {
+    if (!workspace || !capacity || capacity>CHAIN_MAX_FIXUPS) return CHAIN_RESOURCE;
     if (input->length<28 || input->length>LIMIT || input->segment_count>12)
         return CHAIN_INVALID;
     const B *blob=input->blob;
@@ -168,12 +190,15 @@ int chain_apply(const ChainInput *input) {
       count=get(blob+16,4), format=get(blob+20,4);
     unsigned record=format==1?4:format==2?8:format==3?16:0;
     if (get(blob,4) || get(blob+24,4) || starts<28 || starts>imports || imports>symbols
-        || symbols>input->length || !record || count>MAX_IMPORTS
+        || symbols>input->length || !record || count>CHAIN_MAX_IMPORTS
         || !fits(symbols,imports,count*record) || !fits(imports,starts,4))
         return CHAIN_INVALID;
     U n=get(blob+starts,4), table=starts+4;
     if (n!=input->segment_count || !fits(imports,table,n*4)) return CHAIN_INVALID;
-    Plan p={.in=input,.count=(unsigned)count,.record_size=record,.imports=imports,.symbols=symbols};
+    Plan p={
+        .in=input,.fixes=workspace,.capacity=capacity,
+        .count=(unsigned)count,.record_size=record,.imports=imports,.symbols=symbols
+    };
     for (unsigned i=0; i<n; ++i) {
         U offset=get(blob+table+i*4,4);
         if (!offset) continue;
@@ -182,6 +207,9 @@ int chain_apply(const ChainInput *input) {
         if (result!=CHAIN_OK) return result;
     }
     if (!p.used) return CHAIN_INVALID;
+    sort_fixes(p.fixes,p.used);
+    for (unsigned i=1;i<p.used;++i)
+        if (p.fixes[i].offset-p.fixes[i-1].offset<8) return CHAIN_INVALID;
     // Byte stores also serve 64-bit slots that are only four-byte aligned.
     for (unsigned i=0; i<p.used; ++i)
         for (unsigned j=0; j<8; ++j)
