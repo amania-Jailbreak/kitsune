@@ -24,10 +24,10 @@ SERVER=b"server-stream!"
 def add(x,n):
     return (x+n)&0xffffffff
 
-def wire(seq,ack,flags,dport,payload=b"",options=b"",corrupt=False):
+def wire(seq,ack,flags,dport,payload=b"",options=b"",corrupt=False,window=512):
     assert len(options)%4==0
     h=20+len(options)
-    t=struct.pack("!HHIIBBHHH",PORT,dport,seq,ack,(h//4)<<4,flags,512,0,0)+options+payload
+    t=struct.pack("!HHIIBBHHH",PORT,dport,seq,ack,(h//4)<<4,flags,window,0,0)+options+payload
     c=checksum(PIP+GIP+struct.pack("!BBH",0,6,len(t))+t)
     if corrupt:
         c=(c+1)&0xffff
@@ -98,7 +98,7 @@ def peer(conn):
     ):
         send(conn,f)
         idle(conn,0.035)
-    send(conn,wire(peer_seq,current,PSH|ACK,src,SERVER))
+    send(conn,wire(peer_seq,current,PSH|ACK,src,SERVER,window=0))
     peer_seq=add(peer_seq,len(SERVER))
     windows=[]
     for _ in range(5):

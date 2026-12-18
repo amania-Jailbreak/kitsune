@@ -683,6 +683,7 @@ fn poll_fd(fd: i32, events: u16) -> Result<u16, i32> {
     let Some(index) = index_of(fd) else { return Ok(0x20); }; // POLLNVAL
     let open = table()[index];
     if let Some(end) = open.pipe { return Ok(pipe::poll(end, events)); }
+    if open.tcp { return crate::drivers::virtio_net::tcp::poll(events); }
     if open.console { return Err(errno::ENOTSUP); }
     if open.obj.kind == Kind::Char {
         if !is_tty(fd) && !is_console_endpoint(fd) { return Ok(events & 0x45); }
