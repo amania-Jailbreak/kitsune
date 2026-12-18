@@ -206,20 +206,22 @@ following baseline, all of which remains green in the O1–O5 verification:
 | `[messages]` | PASS | M1-2: bootstrap lookup and one round trip |
 | `[faults]` (four) | PASS | M1-3/3b: delivery with retry, no-handler and after-clear termination, scope order |
 | `[m1] groups …` | PASS | M1-4: eleven earlier labels still green in the same boot |
+| `[vfs]` (nine lines) | PASS | the filesystem contract: root, relative open, enumeration, type report, descriptor life, capabilities, read-only refusals, mapped backing |
 
 The current four normal runs (`max`, `cortex-a72`, internal dummy, external
-rootfs) each contain 37 lines ending in `: PASS`, with zero `FAIL` and zero
+rootfs) each contain **46 lines ending in `: PASS`** — the 37 of the previous
+round plus nine for the filesystem contract — with zero `FAIL` and zero
 `MISMATCH`, plus successful LFT detail rows. Every run reached the idle loop.
-The old 26 verdict lines are present. All measured teardown counters return to
-`0/1024` frames and `14/128` tables. The dummy retains its expected second-page
-write permission fault (22 calls, status 139).
+All measured teardown counters return to `0/1024` frames and `14/128` tables.
+The dummy retains its expected second-page write permission fault. The VFS
+block adds 41 detail rows over eight vectors.
 
-The external run no longer faults. It ends by calling `abort_with_payload` and
-reports why: the dynamic linker opens the root directory `/`, the embedded file
-table has no directory, and the call answers `errno 2`. The current tree traced
-33 calls before that abort, with zero EL0 faults; the 65-call figure in
-`f62e512` predates the identity fix, and the count is not a stable measure — the
-path depends on what the linker can resolve.
+The external run no longer faults and no longer stops on the root directory. It
+now stops on a **library it cannot load**, and says so with the search paths it
+tried (`Library not loaded … Reason: tried: …`), ending through
+`abort_with_payload` with namespace 6, code 1, status 6 and zero EL0 faults.
+That is the boundary of the process: the loader works, the files can be read,
+and there is nothing to link against.
 
 | New evidence | `kernel/target/wall-c-final/base.log` |
 |---|---|
@@ -244,28 +246,23 @@ abstract.
 
 ### P1 — blocks the next arrival point
 
-* **O6 The external launch aborts because the root directory cannot be opened.**
-  Settled in round 11: the dynamic linker opens `/`, the embedded file table has
-  no notion of a directory, the call returns `errno 2`, and the program ends by
-  `abort_with_payload` with the reason string `failed to open root directory: /`.
-  Status 6 alone does not distinguish that from any other abort, so read the
-  reason value, not the status word.
-
-  What a successor has to build, in order, before the external payload can go
-  further:
-  1. A directory can be resolved by name: `open("/")` succeeds and `fstat`
-     reports a directory.
-  2. A relative `open` from a directory descriptor works.
-  3. A directory's type is reported and its entries can be enumerated.
-  4. The absence of a shared cache is answered as a fact the specification
-     states, not as five failed lookups whose meaning is inferred.
-  5. The initial user stack is large enough for the launch, or grows downwards —
-     the probe that answers the root open next stops on a read below the stack,
-     outside any mapping.
-
-  Doing only the first two replaces one stop with another; the plan for arrival
-  point C (see §6) is the honest version, and the two items above are its first
-  slice.
+* **O6 The payload stops on a library it cannot load.** The root open is
+  answered now; what remains is that there is nothing to link against. The
+  loader names what it tried, which is arrival point B stated by the program
+  itself: a dynamic linker and a C library have to exist, built in
+  `kitsune-ports` (§6.1), and the staged tree has to be able to carry them.
+  Next actions, in order: stage a minimal library set, observe how far the
+  loader gets, then add the calls it actually asks for rather than the ones a
+  specification suggests.
+* **O7 Identity answers are decided by registration order.** `getpid` and its
+  neighbours are bound more than once, so the last binding wins and an ordinary
+  launch can answer with a value reserved for the system-initialisation task.
+  Replacing the answer moves the observed value from `0` to `501`/`20` without
+  turning a single row red — which is the defect: nothing measures it.
+  Requirement: *one implementation decides the answer for a call number; if two
+  contexts must differ, that one implementation distinguishes them by the
+  properties of the calling task, and the answer never depends on registration
+  order.*
 
 ### Closed O1–O5
 
@@ -289,26 +286,37 @@ abstract.
   when the created thread inherits its parent's value or a switch fails to
   restore the selected value.
 
-### P2 — correct behaviour with a documentation or evidence gap
+### P2 — correct behaviour with a checking or documentation gap
 
-* **O7 Stop-point records drift.** The record of where a run stops must name the
-  tree it describes, and must carry the failing call and the reason value, not
-  only the exit status. Two documents still quote a call count from before the
-  identity fix, and one quotes 39 verdict lines where the run prints 37 plus two
-  detail rows.
-* **O8 A new verdict row must declare what it decides.** The rows added for the
-  fixed pages, SIMD context, launch teardown and process identity are not listed
-  in the acceptance file's table of contents, so a reader cannot tell which
-  acceptance criterion each of them settles.
-* **O9 Shared judgements hide behind two rows.** The audit-token check and the
-  target-acceptance check rest on the same decision, so one injection reddens
-  both; the rows must state their dependency instead of appearing independent.
+* **O8 Three VFS rows do not follow their revised vectors.** One adds a step the
+  record does not have, one measures with a byte the call did not write, and one
+  never reads the tail it claims to. Requirement: a row measures the state the
+  record defines, adds no step, and a row that claims "the call wrote these
+  bytes" cannot be satisfied by the buffer's prior contents.
+* **O9 A descriptor-ignoring mistake is not caught.** Resolving from the wrong
+  origin leaves all 41 VFS rows green, because every name used also exists at
+  the origin the mistake falls back to. Requirement: measure it with a name that
+  exists only under the descriptor in question.
+* **O10 The double-binding record names too few implementations.** Two call
+  numbers involve three implementations and the record names fewer.
+  Requirement: the record names them all and the check compares sets.
+* **O11 The user and group identifiers have no record**, though their answers
+  exist in code, so no row can catch a wrong one.
+* **O12 The "current directory" call number appears in no record**, though the
+  payload passes it.
+* **O13 Stop-point records drift**, and the verdict-line count is quoted
+  differently in three places. Record the tree, the failing call and the reason
+  value; derive the count from the run.
 
 ### P3 — known gaps, none blocking
 
+* A discriminator that cannot discriminate: the "synthetic write" probe returns
+  the same value in a healthy and a broken tree. Measure a path by what it
+  accepts instead.
+* Sensitivity notes still quote pre-revision edits, and one former "limit" is
+  now a requirement.
 * A generated immediate that does not fit the field is silently re-encoded
   rather than failing the build; the error then surfaces in an unrelated row.
-* `getpid`'s "supported selector form" is not enumerated in the record.
 * Handler faults while handling a fault: general rules apply, never observed.
 * Trap 19 (`mach_port_mod_refs`) implemented, unexercised by a vector.
 * `write`'s buffer check tests presence, not read permission: a `PROT_NONE` page
@@ -316,7 +324,7 @@ abstract.
 * Private message framing has no `map` routine (no MIG id in the records);
   `allocate` carries flags.
 * IPC: inline only (512 B), queue 5, no OOL descriptors, no port sets, no
-  notifications, no `mach_msg` combined-call send path beyond `skip_send`.
+  notifications.
 * Threads: no pre-emption, no priorities, 8 threads, one address space at a
   time; deadline resolution depends on `CNTFRQ_EL0`.
 * Module sections are page-aligned one per run; `SHN_COMMON`, compressed sections

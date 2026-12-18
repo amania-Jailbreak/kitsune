@@ -400,11 +400,12 @@ Last verified state of the arrival points, with what was actually observed:
   reservation to fail stops the image with `exec: load FAILED: GuardReservation`
   before anything is entered, and exactly the four groups that depend on a loaded
   image go red while the rest stay green and the machine reaches its idle loop.
-* **O1–O5 are resolved in the current working tree.** The four QEMU base
-  runs (max, cortex-a72, dummy, external) each print 37 lines ending in
-  `: PASS` and zero `FAIL` or `MISMATCH`, with the LFT detail rows also green.
-  All reach the idle loop. All 15 fault-injected cases reached the idle loop
-  and failed their named checks. See `kernel/target/wall-c-final/REPORT.md`.
+* **O1–O5 were resolved in that round**, which printed 37 lines ending in
+  `: PASS` (the current tree prints 46 — see below). The four QEMU base runs
+  (max, cortex-a72, dummy, external) had zero `FAIL` or `MISMATCH`, the LFT
+  detail rows green, all reaching the idle loop, and all 15 fault-injected cases
+  reached the idle loop and failed their named checks. See
+  `kernel/target/wall-c-final/REPORT.md`.
   * O1: full-width SIMD/FP preservation fixed the loss of a live vector across
     a consumed instruction; that loss, not a missing mapping, was what produced
     the null read the payload used to stop on. The external payload now runs to
@@ -424,16 +425,32 @@ Last verified state of the arrival points, with what was actually observed:
     All three rows fail when their corresponding rule is broken.
   * O5: `[syscall] per_thread_scope: PASS` reports the actual M1 observations;
     inheriting the creator's value or omitting switch restoration makes it FAIL.
-* The current next blocker is the external payload's abort, and its reason is
-  now known rather than inferred: the dynamic linker opens the root directory
-  `/`, the embedded file table has no directory, the call answers `errno 2`, and
-  the program ends through `abort_with_payload` with the reason string
-  `failed to open root directory: /`. The stop is an abort the program reports,
-  not a fault, so reading the status word alone cannot tell it from any other
-  abort — read the reason value. The probe that answers the root open stops
-  next, on a read below the user stack; the interface the payload needs is a
-  directory-capable VFS, and the ordered list is in `HANDOVER.md` §5. Teardown
-  restores both resource pools to baseline.
+* **The four QEMU base runs now print 46 verdict lines `PASS`** — the 37 of the
+  previous round plus nine for the filesystem contract — with zero `FAIL` and
+  zero `MISMATCH`, the LFT detail rows green, and every teardown group clean.
+  The VFS block adds 41 detail rows over eight vectors, each row carrying the
+  mistake it catches. All reach the idle loop.
+* **The filesystem contract is met by one backend.** The staged tree is now a
+  tree of real directories: the root opens and reports itself as a directory,
+  a relative open resolves against a descriptor, enumeration includes the two
+  dot entries and terminates with zero, a directory read answers "is a
+  directory" instead of zero bytes, an absent facility answers "absent" rather
+  than "not found", every change to the read-only backend is refused with the
+  read-only error, and a mapped file matches its reads. The launch stack grew
+  from four pages to sixty-four.
+* **A call number now has exactly one implementation.** It did not: the refusal
+  table registered `write` a second time and replaced the console handler, so
+  every write to a standard descriptor failed and six verdict lines went red.
+  A binding table refuses the second binding at compile time, a build check
+  rejects a number registered from two modules, and the refusal table skips
+  numbers another layer answers. Removing the console path again reproduces
+  exactly those six failures, which is how the check is known to carry them.
+* **What is open next is not the filesystem.** The external payload passes the
+  root open and stops on a library it cannot load, stating the search paths it
+  tried; the identity answers of `getpid`-family calls are still chosen by
+  registration order rather than by one implementation, and three VFS rows and
+  one shared judgement do not yet measure what their records describe. The list
+  with priorities is in `HANDOVER.md` §5.
 
 Nothing in this repository has been measured on Apple hardware. Every
 observation behind the above comes from QEMU with an IMPDEF pointer
