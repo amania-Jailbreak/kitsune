@@ -131,6 +131,13 @@ fn table() -> &'static mut Table {
     unsafe { &mut (*core::ptr::addr_of_mut!(TABLES))[crate::exec::space::current()] }
 }
 
+/// Snapshot the metadata accompanying a cloned or committed page-table root.
+pub(crate) unsafe fn copy_slot(from: usize, into: usize) {
+    let tables = &mut *core::ptr::addr_of_mut!(TABLES);
+    tables[into].slots = tables[from].slots;
+    tables[into].used = tables[from].used;
+}
+
 fn ceil_page(v: u64) -> u64 {
     (v + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1)
 }

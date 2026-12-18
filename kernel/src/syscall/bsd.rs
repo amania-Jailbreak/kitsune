@@ -288,6 +288,9 @@ fn h_abort_with_payload(args: &[u64; 8]) -> SyscallResult {
 fn h_kill(args: &[u64; 8]) -> SyscallResult {
     let pid = args[0] as i32;
     let sig = args[1] as i32;
+    if proc::is_system_initialization() {
+        return super::child::kill(pid, sig);
+    }
     raise_on_self(pid, sig)
 }
 
@@ -538,6 +541,8 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 3, handler: h_read }, // read
     Binding { number: write_entry::NUMBER as u32, handler: h_write }, // write (4)
     Binding { number: 7, handler: h_wait4 }, // wait4, the observing side
+    Binding { number: 2, handler: super::child::fork }, // raw ARM64 fork
+    Binding { number: 59, handler: super::child::execve }, // scoped child exec
     Binding { number: 244, handler: super::child::spawn }, // posix_spawn, static bootstrap subset
     Binding { number: 400, handler: h_wait4 }, // wait4_nocancel (no cancellation state)
     Binding { number: 37, handler: h_kill }, // kill

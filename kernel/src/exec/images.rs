@@ -34,6 +34,13 @@ static mut RANGES: [[Range; MAX_IMAGES]; super::space::COUNT] =
 /// (0 for a thin image). `csops CS_OPS_PIDOFFSET` reports this value.
 static mut SLICE_OFFSETS: [u64; super::space::COUNT] = [0; super::space::COUNT];
 
+pub(super) unsafe fn copy_slot(from: usize, into: usize) {
+    let ranges = &mut *core::ptr::addr_of_mut!(RANGES);
+    ranges[into] = ranges[from];
+    let offsets = &mut *core::ptr::addr_of_mut!(SLICE_OFFSETS);
+    offsets[into] = offsets[from];
+}
+
 /// Record the offset of the slice the loader selected.
 pub fn set_slice_offset(offset: u64) {
     unsafe {

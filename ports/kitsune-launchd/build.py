@@ -4,6 +4,7 @@
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,14 +15,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "kernel" / "tests")
 from make_rootfs_probe import remove_dylinker
 
 
-def compile_static(out, source, entry):
+def compile_static(out, source, entry, flags=()):
     obj = out / f"{source}.o"
     image = out / source
     src = Path(__file__).with_name(f"{source}.c")
     subprocess.run([os.getenv("CLANG", "clang"), "--target=arm64-apple-macos11",
                     "-mcpu=generic", "-march=armv8-a", "-O2", "-ffreestanding",
                     "-fno-builtin", "-fno-stack-protector", "-Wall", "-Wextra", "-Werror",
-                    "-c", src, "-o", obj], check=True)
+                    *flags, "-c", src, "-o", obj], check=True)
     subprocess.run([os.getenv("LD64", "ld64.lld"), "-arch", "arm64", "-platform_version",
                     "macos", "11.0", "11.0", "-no_uuid", "-no_adhoc_codesign",
                     "-no_fixup_chains", "-e", entry, "-o", image, obj], check=True)
@@ -33,7 +34,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("new_output", type=Path)
     parser.add_argument("--fault", choices=("config", "missing-init", "bad-init", "missing-job"))
+    parser.add_argument("--program", default="/usr/libexec/kitsune-boot-service",
+                        help="absolute path in the guest; overlay non-default binaries separately")
+    parser.add_argument("--retries", type=int, choices=range(4), default=0)
+    parser.add_argument("--job-test", choices=("fail-first", "always-fail"))
     args = parser.parse_args()
+    if re.fullmatch(r"/[A-Za-z0-9._/\-]{1,62}", args.program) is None:
+        parser.error("--program must be an absolute ASCII guest path of at most 63 bytes")
     out = args.new_output.absolute()
     out.mkdir()
     root = out / "rootfs"
@@ -49,10 +56,11 @@ def main():
     config = root / "private/etc/kitsune/launchd.conf"
     config.write_bytes(b"KITSUNE-LAUNCHD/1\nperiod_ms=" +
                        (b"0" if args.fault == "config" else b"50") +
-                       b"\nprogram=/usr/libexec/kitsune-boot-service\n")
+                       f"\nprogram={args.program}\nretries={args.retries}\n".encode("ascii"))
     image = compile_static(out, "launchd", "_launchd")
-    if args.fault != "missing-job":
-        job = compile_static(out, "boot_service", "_boot_service")
+    if args.fault != "missing-job" and args.program == "/usr/libexec/kitsune-boot-service":
+        flags = {"fail-first": ("-DFAIL_FIRST",), "always-fail": ("-DALWAYS_FAIL",)}.get(args.job_test, ())
+        job = compile_static(out, "boot_service", "_boot_service", flags)
         shutil.copyfile(job, root / "usr/libexec/kitsune-boot-service")
 
     if args.fault in ("missing-init", "bad-init"):

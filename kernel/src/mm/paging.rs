@@ -424,27 +424,48 @@ unsafe fn release_level(pa: u64, level: usize, base: u64) -> usize {
     freed
 }
 
-/// Clone the kernel portion of the currently active root. Every table, not
-/// just the L0 descriptor, is owned by the new root; the only shared objects
-/// are the existing EL1 kernel/MMIO leaves below USER_BASE.
+/// Clone the kernel portion of the current root, sharing only existing
+/// EL1 kernel/MMIO leaves. All destination tables are independently owned.
 pub(crate) unsafe fn clone_kernel_root() -> Option<u64> {
+    clone_active_root(None)
+}
+
+/// Duplicate the current address space for the single-process `fork` profile.
+/// Current user pages are privately backed: each destination leaf gets a new
+/// frame and retains the source leaf's permission and memory-attribute bits.
+/// Unmanaged, aliased and block-backed user mappings are outside this profile.
+pub(crate) unsafe fn clone_private_root() -> Option<u64> {
+    let mut seen = [0; BITMAP_WORDS];
+    let root = clone_active_root(Some(&mut seen))?;
+    crate::arch::cpu::invalidate_icache_all();
+    Some(root)
+}
+
+unsafe fn clone_active_root(seen: Option<&mut [u64; BITMAP_WORDS]>) -> Option<u64> {
     let source = ttbr0_root_pa();
     if source == 0 {
         return None;
     }
     let target = alloc_table()?;
-    if !clone_low_entries(source, target, 0, 0) {
+    if !copy_root_entries(source, target, 0, 0, seen) {
+        // The partial tree has never been selected. Published user leaves
+        // below it are only the new frames and can all be reclaimed.
+        release_level(target, 0, 0);
         destroy_table_tree(target, 0);
         return None;
     }
     Some(target)
 }
 
-unsafe fn clone_low_entries(source: u64, target: u64, level: usize, base: u64) -> bool {
+unsafe fn copy_root_entries(
+    source: u64, target: u64, level: usize, base: u64,
+    mut seen: Option<&mut [u64; BITMAP_WORDS]>,
+) -> bool {
     let span = region_bytes(level);
     for i in 0..ENTRIES_PER_TABLE {
         let va = base + i as u64 * span;
-        if va >= USER_BASE {
+        let user = va >= USER_BASE;
+        if user && seen.is_none() {
             break;
         }
         let d = core::ptr::read_volatile((source as *const u64).add(i));
@@ -452,20 +473,41 @@ unsafe fn clone_low_entries(source: u64, target: u64, level: usize, base: u64) -
             continue;
         }
         let entry = (target as *mut u64).add(i);
-        if level == 3 || !is_table_or_block(d) {
-            // A block straddling USER_BASE must not be published. The
-            // current kernel maps its windows with 4 KiB leaves.
+        if level < 3 && is_table_or_block(d) {
+            let Some(child) = alloc_table() else { return false };
+            // Publish into the inactive tree so rollback can find it.
+            core::ptr::write_volatile(entry, (d & !OA_MASK_4K) | child);
+            if !copy_root_entries(table_target(d), child, level + 1, va, seen.as_deref_mut()) {
+                return false;
+            }
+        } else if user {
+            if level != 3 {
+                return false;
+            }
+            let page = d & OA_MASK_4K;
+            let Some(offset) = page.checked_sub(frame_phys(0)) else { return false };
+            let index = (offset / PAGE_SIZE as u64) as usize;
+            if index >= POOL_PAGES || !bitmap_get(index) {
+                return false;
+            }
+            let seen = seen.as_deref_mut().expect("mode was checked");
+            let bit = 1 << (index % 64);
+            if seen[index / 64] & bit != 0 {
+                return false;
+            }
+            seen[index / 64] |= bit;
+            let Some(private) = alloc_page() else { return false };
+            core::ptr::copy_nonoverlapping(page as *const u8, private as *mut u8, PAGE_SIZE);
+            if d & PTE_XN_UXN == 0 {
+                crate::arch::cpu::clean_dcache_range(private, PAGE_SIZE as u64);
+            }
+            core::ptr::write_volatile(entry, (d & !OA_MASK_4K) | private);
+        } else {
+            // A kernel block straddling the user boundary cannot be shared.
             if va + span > USER_BASE {
                 return false;
             }
             core::ptr::write_volatile(entry, d);
-        } else {
-            let Some(child) = alloc_table() else { return false };
-            // Publish in the new, still inactive tree to enable rollback.
-            core::ptr::write_volatile(entry, (d & !OA_MASK_4K) | child);
-            if !clone_low_entries(table_target(d), child, level + 1, va) {
-                return false;
-            }
         }
     }
     true

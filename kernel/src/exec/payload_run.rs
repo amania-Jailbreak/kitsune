@@ -30,6 +30,7 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
+use crate::abi::errno;
 use crate::abi::constants::{MH_DYLINKER, MH_EXECUTE, VM_PROT_EXECUTE, VM_PROT_READ, VM_PROT_WRITE};
 use crate::exec::dyld::DYLD_BASE;
 use crate::exec::payload::{self, PayloadFile};
@@ -61,13 +62,20 @@ macro_rules! render {
 }
 
 /// Where to eret, and with which process arguments.
-struct Launch {
-    entry: u64,
-    sp: u64,
-    argc: u64,
-    argv: u64,
-    envp: u64,
-    apple: u64,
+pub(super) struct Launch {
+    pub(super) entry: u64,
+    pub(super) sp: u64,
+    pub(super) argc: u64,
+    pub(super) argv: u64,
+    pub(super) envp: u64,
+    pub(super) apple: u64,
+}
+
+pub(super) fn load_errno(error: exec::LoadError) -> i32 {
+    match error {
+        exec::LoadError::OutOfMemory => errno::ENOMEM,
+        _ => errno::ENOEXEC,
+    }
 }
 
 /// True when the bytes are a Mach-O this kernel can start as a main executable.
@@ -186,30 +194,32 @@ fn list_segments(path: &str, macho: &MachOImage, slide: u64) {
 
 /// Map the main executable and, when the image asks for one, its linker.
 ///
-/// Returns the process launch parameters, or `None` when a mapping failed.
-unsafe fn launch_dynamic(
-    main_file: &PayloadFile,
+/// Caller supplies the program's complete argv and envp.
+pub(super) unsafe fn launch_dynamic(
+    main_path: &str,
     main_macho: &MachOImage,
     main_bytes: &'static [u8],
     linker_path: &str,
     linker_bytes: &'static [u8],
     linker_macho: &MachOImage,
-) -> Option<Launch> {
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<Launch, i32> {
     let main: MappedImage = match exec::map_image_only(main_bytes, MAIN_BASE) {
         Ok(m) => m,
         Err(e) => {
-            crate::println!("> payload: {} load failed: {:?}", main_file.path, e);
-            return None;
+            crate::println!("> payload: {} load failed: {:?}", main_path, e);
+            return Err(load_errno(e));
         }
     };
-    list_segments(main_file.path, main_macho, main.slide);
+    list_segments(main_path, main_macho, main.slide);
 
     crate::println!();
     let linker: MappedImage = match exec::map_image_only(linker_bytes, DYLD_BASE) {
         Ok(m) => m,
         Err(e) => {
             crate::println!("> payload: {} load failed: {:?}", linker_path, e);
-            return None;
+            return Err(load_errno(e));
         }
     };
     list_segments(linker_path, linker_macho, linker.slide);
@@ -219,7 +229,7 @@ unsafe fn launch_dynamic(
         Some(base) => base,
         None => {
             crate::println!("> payload: commpage mapping failed");
-            return None;
+            return Err(errno::ENOMEM);
         }
     };
     crate::println!(
@@ -270,21 +280,21 @@ unsafe fn launch_dynamic(
         thport_s,
         security_s,
     ];
-    let mut args = [""; stack::MAX_VEC];
-    let argv = payload_argv(main_file.path, &mut args);
-    let envp = ["KITSUNE=1"];
     let layout = match stack::build(&StackRequest {
         argv,
-        envp: &envp,
+        envp,
         apple: &apple,
-        exec_path: main_file.path,
+        exec_path: main_path,
         main_mach_header: Some(main.image_base),
         stack_pages: 0,
     }) {
         Ok(l) => l,
         Err(e) => {
             crate::println!("> payload: stack build failed: {:?}", e);
-            return None;
+            return Err(match e {
+                stack::StackError::OutOfMemory => errno::ENOMEM,
+                stack::StackError::Overflow => errno::E2BIG,
+            });
         }
     };
     crate::println!(
@@ -304,7 +314,7 @@ unsafe fn launch_dynamic(
         main.image_base,
         linker.image_base
     );
-    Some(Launch {
+    Ok(Launch {
         entry: linker.entry,
         sp: layout.sp,
         argc: layout.argc,
@@ -315,25 +325,24 @@ unsafe fn launch_dynamic(
 }
 
 /// Map, relocate and stage a static image through the Milestone 2C loader.
-unsafe fn launch_static(
-    main_file: &PayloadFile,
+pub(super) unsafe fn launch_static(
+    main_path: &str,
     main_macho: &MachOImage,
     main_bytes: &'static [u8],
-) -> Option<Launch> {
-    let mut args = [""; stack::MAX_VEC];
-    let argv = payload_argv(main_file.path, &mut args);
-    let envp = ["KITSUNE=1"];
-    let image = match exec::load_at(main_bytes, argv, &envp, Some(MAIN_BASE)) {
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<Launch, i32> {
+    let image = match exec::load_at(main_bytes, argv, envp, Some(MAIN_BASE)) {
         Ok(i) => i,
         Err(e) => {
-            crate::println!("> payload: {} load failed: {:?}", main_file.path, e);
-            return None;
+            crate::println!("> payload: {} load failed: {:?}", main_path, e);
+            return Err(load_errno(e));
         }
     };
-    list_segments(main_file.path, main_macho, image.slide);
+    list_segments(main_path, main_macho, image.slide);
     if commpage::install().is_none() {
         crate::println!("> payload: commpage mapping failed");
-        return None;
+        return Err(errno::ENOMEM);
     }
     crate::println!(
         "> payload: eret entry {:#x} (image base {:#x}, slide {:#x}), stubs and fixups applied",
@@ -341,7 +350,7 @@ unsafe fn launch_static(
         image.image_base,
         image.slide
     );
-    Some(Launch {
+    Ok(Launch {
         entry: image.entry,
         sp: image.user_sp,
         argc: image.argc,
@@ -619,22 +628,25 @@ unsafe fn run_selected(system_initialization: bool) -> i32 {
     );
     crate::println!();
 
+    let mut args = [""; stack::MAX_VEC];
+    let argv = payload_argv(main_file.path, &mut args);
+    let envp = ["KITSUNE=1"];
     let launch = match (linker_bytes, linker_macho) {
         (Some(bytes), Some(macho)) => launch_dynamic(
-            main_file,
+            main_file.path,
             &main_macho,
             main_bytes,
             linker_path,
             bytes,
             &macho,
+            argv,
+            &envp,
         ),
-        _ => launch_static(main_file, &main_macho, main_bytes),
+        _ => launch_static(main_file.path, &main_macho, main_bytes, argv, &envp),
     };
     let launch = match launch {
-        Some(l) => l,
-        None => {
-            return failed_launch();
-        }
+        Ok(l) => l,
+        Err(_) => return failed_launch(),
     };
 
     let label = if linker_bytes.is_some() {

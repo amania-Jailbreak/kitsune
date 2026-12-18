@@ -12,6 +12,7 @@
     "The process validates its identity and verifies that no child is available; ECHILD leaves the supplied status cell unchanged.",
     "The process opens and reads its project-owned boot configuration through /etc, validates the version, timer period and selected job path.",
     "Start one configured static service via posix_spawn entry 244; blocking wait4 observes and reaps its real completion. Report readiness only if the child exits normally with code zero.",
+    "Optional local retry policy restarts a reaped unsuccessful job after a hardware-backed delay; no overlapping instances. At most retries additional attempts, and never retry success.",
     "Readiness is printed only after a successful observed deadline. A second observed deadline demonstrates liveness; the process remains resident and waits without a userspace spin loop."
   ],
   "config": {
@@ -21,7 +22,9 @@
     "minimum_period_ms": 20,
     "maximum_period_ms": 1000,
     "maximum_bytes": 128,
-    "maximum_program_bytes": 63
+    "maximum_program_bytes": 63,
+    "optional_final_line": "retries=<single digit 0 to 3>\\n (default zero)",
+    "status_restart_policy": "retry a nonzero completed wait word only, not failing spawn/wait; child argv unchanged, env gets KITSUNE_ATTEMPT=<1-based decimal>"
   },
   "failures": {
     "missing_init": "build refuses the missing selected node; no fallback",
@@ -33,6 +36,6 @@
   },
   "unobserved": [
     "Apple launchd process internals, job format and compatibility behavior",
-    "general multi-process scheduling, inherited descriptors/action descriptors, service restart and Mach IPC namespaces"
+    "Darwin launchd KeepAlive/plist semantics, restart of long-lived concurrent processes, inherited descriptors/action descriptors and Mach IPC namespaces"
   ]
 }

@@ -87,6 +87,16 @@ fn table() -> &'static mut [Open; MAX_FDS] {
     unsafe { &mut (*core::ptr::addr_of_mut!(FILES))[space::current()] }
 }
 
+/// Whether the current task owns any descriptor beyond the console.
+pub(crate) fn has_extra_descriptors() -> bool {
+    table().iter().any(|slot| slot.open)
+}
+
+pub(crate) unsafe fn copy_cwd(from: usize, into: usize) {
+    let dirs = &mut *core::ptr::addr_of_mut!(WORKING_DIRS);
+    dirs[into] = dirs[from];
+}
+
 /// The current directory (`path_grammar.current_directory`).
 pub fn cwd() -> Loc {
     // SAFETY: as `table`; this is a single word-sized copy of a `Copy` value.

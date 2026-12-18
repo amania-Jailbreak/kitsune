@@ -54,12 +54,22 @@ makes the child runnable; a blocking wait runs it, while WNOHANG does not.
 A failed status copyout leaves the exit record available for retry.
 
 Supported calls: raw Darwin-shaped `posix_spawn` #244 with a null descriptor,
-and `wait4`/its nocancel form with a positive PID or -1, zero or WNOHANG, and
-no resource usage output. Only staged, static images are admitted. There is
-no general `fork` or `execve`, non-console descriptor inheritance, process
-groups, signal/job control, arbitrary concurrency, automatic restart, real
-plist handling, service launch via XPC, or Mach namespace inheritance. These
-restrictions are Kitsune choices, not statements about Darwin.
+`wait4`/its nocancel form with a positive PID or -1 and zero or WNOHANG,
+ARM64 `fork` #2 for the single-threaded PID 1 profile, `execve` #59 for its
+running child, and positive-PID `kill` #37 for signal 0 and default
+SIGTERM/SIGKILL. A fork copies supported private pages; successful child exec
+keeps PID/PPID and replaces the image, and failed loading leaves the old image
+untouched. Static images and the controlled classic-binding bootstrap
+runtime are supported. There is no support here for process groups, signal
+handlers or masks, non-console descriptor inheritance for fork/spawn,
+arbitrary concurrency, real plist handling, XPC or Mach namespace inheritance.
+These are Kitsune scope limits, not Darwin interface claims.
+
+A configured `retries=0..3` (default 0) allows a failed **completed** job to be
+restarted after a hardware deadline. Each attempt receives a distinct PID and
+`KITSUNE_ATTEMPT`. A successful job never restarts, and failing spawn or wait
+is not retried. This is a bounded boot policy, not a general daemon KeepAlive
+implementation.
 
 ## Independent lifecycle check
 
@@ -74,6 +84,38 @@ child exits 42 during a blocking wait through syscall #400. Both exits are
 reported as exactly `0x2a00` without writing adjacent sentinel words.
 
 The [spawn/wait behavior-only specification](../../specs/56_darwin_child_lifecycle.jsonl)
-was derived separately from a pinned public XNU release. The implementation
+and [fork/exec/signal contract](../../specs/57_darwin_process_control.jsonl) were derived separately from a pinned public XNU release. The implementation
 uses the specification, not reference source. The source revision is not a
 measurement of the reference Mac.
+
+## Process-control and dynamic checks
+
+Generate the independent fork/exec/signal fixture and build its root as the
+boot-init payload:
+
+```sh
+python3 -B kernel/tests/make_fork_exec_probe.py kernel/target/fork-exec-check
+```
+
+The optional `--rollback-control` adds an image with an invalid entry after
+segment mapping. The old child must continue on ENOEXEC before a later valid
+exec replaces it. The test parent exits zero instead of remaining resident.
+
+For a controlled dynamic boot service, build the original runtime I/O probe
+and overlay its curated tree before building the kernel:
+
+```sh
+python3 ports/kitsune-launchd/build.py --program /usr/bin/io-probe kernel/target/dynamic-init
+sh ports/kitsune-runtime/build.sh io kernel/target/dynamic-runtime
+cp -R kernel/target/dynamic-runtime/rootfs/. kernel/target/dynamic-init/rootfs/
+```
+
+Set `KITSUNE_PAYLOAD_DIR` to the resulting dynamic init root. The original
+loader calls a service that checks the forwarded arguments/environment and
+independently exercises the mapped dylib. For a negative control, remove
+only the generated `rootfs/usr/lib/libSystem.B.dylib` from a separate root.
+No unmodified macOS binary or chained-fixup support is demonstrated.
+
+For retry controls, build with `--job-test fail-first --retries 1` (a different
+child succeeds), `--job-test always-fail --retries 2` (exactly three attempts),
+or `--job-test always-fail` (one failed attempt, no restart).
