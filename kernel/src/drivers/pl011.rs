@@ -133,6 +133,11 @@ impl Pl011 {
         }
     }
 
+    /// Enable only receive-level and receive-timeout interrupts.
+    pub(super) fn receive_irq(&self, enabled: bool) {
+        unsafe { self.write(IMSC, if enabled { (1 << 4) | (1 << 6) } else { 0 }); }
+    }
+
     /// Wait until the TX FIFO is empty and the UART is idle.
     pub fn flush(&self) {
         unsafe {

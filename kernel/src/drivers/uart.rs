@@ -8,6 +8,29 @@ use core::fmt;
 
 /// The single system console.
 static CONSOLE: Pl011 = Pl011::uart0();
+const RX_CAP: usize = 256;
+struct DeferredRx { bytes: [u8; RX_CAP], first: usize, used: usize }
+static mut DEFERRED_RX: DeferredRx = DeferredRx { bytes: [0; RX_CAP], first: 0, used: 0 };
+fn deferred_rx() -> &'static mut DeferredRx {
+    // Only IRQ-masked scheduler/console code changes FIFO contents. IRQ just
+    // masks the source and publishes an event.
+    unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_RX) }
+}
+pub(crate) fn rx_room() -> bool { console_present() && deferred_rx().used < RX_CAP }
+pub(crate) fn rx_irq(enable: bool) { CONSOLE.receive_irq(enable); }
+/// Only an explicit tty input flush may discard the software backlog.
+pub(crate) fn clear_deferred_rx() { deferred_rx().used = 0; }
+/// Inspect only bytes that can be retained; never read UART DR when full.
+/// The callback may consume a recognized device control byte only.
+pub(crate) fn defer_rx(mut consume: impl FnMut(u8) -> bool) {
+    while rx_room() {
+        let Some(b) = CONSOLE.getc() else { break; };
+        if consume(b) { continue; }
+        let fifo = deferred_rx();
+        fifo.bytes[(fifo.first + fifo.used) % RX_CAP] = b;
+        fifo.used += 1;
+    }
+}
 
 /// Whether a console destination exists at all.
 ///
@@ -156,7 +179,12 @@ pub fn getc() -> Option<u8> {
     if !console_present() {
         return None;
     }
-    CONSOLE.getc()
+    let fifo = deferred_rx();
+    if fifo.used == 0 { return CONSOLE.getc(); }
+    let value = fifo.bytes[fifo.first];
+    fifo.first = (fifo.first + 1) % RX_CAP;
+    fifo.used -= 1;
+    Some(value)
 }
 
 /// Flush the console TX FIFO.
