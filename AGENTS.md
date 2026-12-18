@@ -33,7 +33,7 @@ running system, not when the code that should satisfy them is written.
 | — | 3A/3B: universal containers, dynamic linker launch, 48-bit user space, commpage | reached |
 | — | `FEAT_PAuth_LR` degradation, `EC 0` dispatch (`FEAT_CPA`, three system registers) | reached |
 | — | SVC routing by `x16`, platform entry, VM calls, report/exit surface | reached |
-| **M1** | **threads, fault delivery, one message round trip** | **in progress** — see §11 |
+| **M1** | **threads, fault delivery, one message round trip** | **reached (QEMU)** — see §11 |
 
 Beyond M1 the direction is a runnable Darwin-compatible system assembled from
 separately licensed components (dynamic linker, C library, service manager) in
@@ -175,7 +175,7 @@ degradation paths the first does not.
 With a staged userland:
 
 ```sh
-KITSUNE_PAYLOAD_DIR=/home/amania/kitsune-verify/kitsune-rootfs \
+KITSUNE_PAYLOAD_DIR=/home/amania/kitsune-verify/kitsune-rootfs cargo build --release
 qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
   -kernel target/aarch64-unknown-none/release/kitsune-kernel
 ```
@@ -347,7 +347,7 @@ Co-Authored-By: Mistral Vibe <vibe@mistral.ai>
 
 Last verified state of the arrival points, with what was actually observed:
 
-* Boot, 2B/2C/3A/3A/3B, `PAUTH_LR`, `SVC_ROUTING`, `PLATFORM_ENTRY`, `EC0`,
+* Boot, 2B/2C/3A/3B, `PAUTH_LR`, `SVC_ROUTING`, `PLATFORM_ENTRY`, `EC0`,
   `[proc]`, `[vm-contract]`, `[report]` — all print `PASS` with no `FAIL` or
   `MISMATCH` line and no leak at teardown.
 * **M1 is reached.** All four conditions printed `PASS` in one boot, with 26
