@@ -41,3 +41,10 @@ _rt_end_thread:
     mov x16, #RT_SYS_EXIT
     svc #0x80
 1:  b 1b
+
+.globl _rt_thread_id
+_rt_thread_id:
+    mov x16, #RT_THREAD_ID
+    svc #0x80
+    csel x0, xzr, x0, cs
+    ret
