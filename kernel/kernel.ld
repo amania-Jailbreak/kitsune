@@ -51,6 +51,10 @@ SECTIONS
      * BSS-clearing loop. */
     __kernel_end = .;
 
+    /* Keep this limit in sync with the identity window in mm/paging.rs.
+     * Fail the build rather than boot with an identity-unmapped image tail. */
+    ASSERT(__kernel_end <= 0x41000000, "kernel image exceeds the 16 MiB identity RAM window")
+
     /DISCARD/ : {
         *(.comment)
         *(.note .note.*)

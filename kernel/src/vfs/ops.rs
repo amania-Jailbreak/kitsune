@@ -226,6 +226,10 @@ fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
         Ok(obj) => obj,
         Err(e) => return SyscallResult::err(e),
     };
+    use crate::abi::constants::open_flags::{O_CLOEXEC, O_DIRECTORY};
+    if flags & O_DIRECTORY != 0 && obj.kind != Kind::Dir {
+        return SyscallResult::err(errno::ENOTDIR);
+    }
     if obj.kind == Kind::Char {
         if tree::is_tty(obj.loc) && !crate::drivers::uart::console_present() {
             return SyscallResult::err(errno::ENXIO);
@@ -237,9 +241,21 @@ fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
         if tree::is_tty(obj.loc) && flags & NONBLOCK != 0 {
             return SyscallResult::err(errno::ENOTSUP);
         }
+        // O_CREAT without O_EXCL opens an existing node; it does not
+        // create or mutate a name on this read-only tree. All supported
+        // non-tty character objects are the built-in null source/sink,
+        // where O_TRUNC changes no stored data.
+        const CREAT: u32 = 0x0200;
+        const TRUNC: u32 = 0x0400;
+        const EXCL: u32 = 0x0800;
         let mode = flags & spec::O_ACCMODE;
-        if mode == spec::O_ACCMODE || flags & !(spec::O_ACCMODE | NONBLOCK | NOCTTY | CLOEXEC) != 0 {
+        let allowed = spec::O_ACCMODE | NONBLOCK | NOCTTY | CLOEXEC | CREAT | EXCL
+            | if tree::is_tty(obj.loc) { 0 } else { TRUNC };
+        if mode == spec::O_ACCMODE || flags & !allowed != 0 || (flags & EXCL != 0 && flags & CREAT == 0) {
             return SyscallResult::err(errno::EINVAL);
+        }
+        if flags & (CREAT | EXCL) == (CREAT | EXCL) {
+            return SyscallResult::err(errno::EEXIST);
         }
         return fd_result(vfs::open_with_flags(obj, mode | (flags & NONBLOCK),
                                                u32::from(flags & CLOEXEC != 0)).map(|n| n as u64));
@@ -252,10 +268,8 @@ fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
         // surface: a write open of an object that exists is a change.
         return refuses_change();
     }
-    match vfs::open_obj(obj) {
-        Ok(fd) => SyscallResult::ok(fd as u64),
-        Err(e) => SyscallResult::err(e),
-    }
+    fd_result(vfs::open_with_flags(obj, spec::O_RDONLY, u32::from(flags & O_CLOEXEC != 0))
+        .map(|fd| fd as u64))
 }
 
 /// Query the same directory tree, read-only policy and permission bits as

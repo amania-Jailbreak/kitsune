@@ -119,6 +119,7 @@ pub(super) fn end_ordinary() {
 }
 
 pub(super) fn getpgrp(_: &[u64; 8]) -> SyscallResult {
+    if let Some(group) = super::child::ordinary_group() { return SyscallResult::ok(group as u64); }
     match session() {
         Some(s) => SyscallResult::ok(s.pgid as u64),
         None => SyscallResult::err(errno::EOPNOTSUPP),
@@ -127,6 +128,11 @@ pub(super) fn getpgrp(_: &[u64; 8]) -> SyscallResult {
 
 pub(super) fn setpgid(args: &[u64; 8]) -> SyscallResult {
     let (pid, pgid) = (args[0] as i32, args[1] as i32);
+    if super::child::ordinary_group().is_some() {
+        return match super::child::set_ordinary_group(pid, pgid) {
+            Ok(()) => SyscallResult::ok(0), Err(e) => SyscallResult::err(e),
+        };
+    }
     let Some(s) = session() else { return SyscallResult::err(errno::EOPNOTSUPP); };
     SyscallResult::err(if pgid < 0 {
         errno::EINVAL
@@ -162,13 +168,17 @@ impl Terminal {
     fn interrupt_char(&mut self, b: u8) -> Option<(bool, bool)> {
         let lf = flag(&self.settings, 24);
         if lf & ISIG == 0 || !self.control(VINTR, b)
-            || !session().is_some_and(|s| s.sid == self.control_sid && s.pgid == self.foreground_pgid)
+            || (super::child::ordinary_session() != Some(self.control_sid)
+                && !session().is_some_and(|s| s.sid == self.control_sid && s.pgid == self.foreground_pgid))
         {
             return None;
         }
         let flush = lf & NOFLSH == 0;
         if flush { self.clear_input(); }
-        Some((flush, super::signals::terminal_interrupt()))
+        let interrupt = if super::child::ordinary_session().is_some() {
+            super::child::interrupt_foreground(self.control_sid, self.foreground_pgid)
+        } else { super::signals::terminal_interrupt() };
+        Some((flush, interrupt))
     }
 
     fn read_line(&mut self, output: &mut [u8]) -> Result<usize, i32> {
@@ -306,6 +316,11 @@ pub(super) fn read(fd: i32, addr: u64, len: u64) -> SyscallResult {
     if len == 0 {
         return SyscallResult::ok(0);
     }
+    if super::child::ordinary_group().is_some_and(|group| group != terminal().foreground_pgid) {
+        // Background-reader SIGTTIN stops are not implemented. Do not let a
+        // background process consume the foreground group's serial bytes.
+        return SyscallResult::err(errno::ENOTSUP);
+    }
     let count = len.min(MAX_INPUT as u64);
     if !uaccess::range_has(addr, count, Access::ReadWrite) {
         return SyscallResult::err(errno::EFAULT);
@@ -349,9 +364,12 @@ pub(super) fn ioctl(args: &[u64; 8]) -> SyscallResult {
 
     match request {
         GET_PGRP | SET_PGRP => {
-            let Some(s) = session() else { return SyscallResult::err(errno::ENOTTY); };
+            let scope = super::child::ordinary_session().zip(super::child::ordinary_group());
+            let Some((sid, pgid)) = scope.or_else(|| session().map(|s| (s.sid, s.pgid))) else {
+                return SyscallResult::err(errno::ENOTTY);
+            };
             let t = terminal();
-            if s.sid != t.control_sid {
+            if sid != t.control_sid {
                 return SyscallResult::err(errno::ENOTTY);
             }
             if request == GET_PGRP {
@@ -367,8 +385,13 @@ pub(super) fn ioctl(args: &[u64; 8]) -> SyscallResult {
             if group <= 0 {
                 return SyscallResult::err(errno::EINVAL);
             }
-            if group != s.pgid {
+            if group != pgid && !super::child::ordinary_group_exists(group) {
                 return SyscallResult::err(errno::EPERM);
+            }
+            if pgid != t.foreground_pgid && !super::signals::terminal_ttou_blocked() {
+                // Do not pretend to generate SIGTTOU stops. A process may
+                // explicitly block it when reclaiming the controlling tty.
+                return SyscallResult::err(errno::ENOTSUP);
             }
             t.foreground_pgid = group;
             SyscallResult::ok(0)

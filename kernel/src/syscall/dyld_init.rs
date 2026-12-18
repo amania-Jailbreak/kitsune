@@ -474,7 +474,7 @@ fn kern_value(id: i32, old: u64, oldlenp: u64) -> Option<SyscallResult> {
             super::limits::descriptor_capacity() as u32),
         // All modeled processes have the same UID: supervisor + child slots.
         KERN_MAXPROCPERUID => publish_u32(old, oldlenp, super::limits::process_capacity() as u32),
-        KERN_ARGMAX => publish_u32(old, oldlenp, 2048),
+        KERN_ARGMAX => publish_u32(old, oldlenp, crate::exec::stack::EXEC_ARG_BYTES as u32),
         KERN_SECURELEVEL => publish_u32(old, oldlenp, 0),
         KERN_HOSTNAME => publish(old, oldlenp, b"kitsune\0"),
         KERN_USRSTACK64 => publish_u64(old, oldlenp, crate::exec::stack::USRSTACK64),

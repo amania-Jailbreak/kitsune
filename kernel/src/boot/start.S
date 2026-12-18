@@ -4,7 +4,7 @@
  * Entered at 0x4008_0000 with MMU off, caches off, EL1 (QEMU -kernel hands
  * control at EL1 for a bare-metal image). We:
  *   - mask DAIF
- *   - set SP to the top of a 16 KiB boot stack defined here
+ *   - set SP to the top of a 64 KiB boot stack defined here
  *   - clear .bss
  *   - install VBAR_EL1 = __exception_vectors
  *   - branch to kernel_main (Rust, C ABI)
@@ -31,7 +31,7 @@ _start:
     msr cpacr_el1, x0
     isb
 
-    /* 2. Stack pointer. Use a dedicated 16 KiB stack in .bss-free region. */
+    /* 2. Stack pointer. Use a dedicated 64 KiB stack in .bss-free region. */
     ldr x0, =__boot_stack_top
     mov sp, x0
 
@@ -66,12 +66,12 @@ _start:
 
 .size _start, . - _start
 
-/* ------------- Boot stack (16 KiB), placed after the kernel image ------- */
+/* ------------- Boot stack (64 KiB), placed after the kernel image ------- */
 .section .bss.boot_stack, "aw", %nobits
 .balign 16
 .global __boot_stack
 __boot_stack:
-    .space 16384
+    .space 65536
 .global __boot_stack_top
 __boot_stack_top:
 

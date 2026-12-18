@@ -369,9 +369,10 @@ pub(super) unsafe fn launch_static(
 unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> i32 {
     use crate::syscall::proc;
 
+    let quiet = cfg!(feature = "quiet-payload") && !system_initialization;
     if system_initialization {
-        crate::syscall::child::clear_session();
         proc::begin_system_initialization();
+        crate::syscall::child::begin_session(proc::current_pid(), false);
         crate::println!(
             "[init] entering /sbin/launchd as pid={} ppid={} uid={} gid={}",
             proc::current_pid(), proc::parent_pid(), proc::uid(), proc::gid(),
@@ -379,20 +380,28 @@ unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> 
         crate::println!("[init] residence is not subject to payload trace ceilings");
         trace::begin_system_initialization();
     } else {
-        crate::println!(
-            "> payload: trace ceiling {} call(s), {} consecutive unimplemented call(s)",
-            trace::DEFAULT_STEP_LIMIT,
-            trace::DEFAULT_MISSING_LIMIT
-        );
+        if quiet {
+            crate::println!("> payload: interactive console (guest output only)");
+        } else {
+            crate::println!(
+                "> payload: trace ceiling {} call(s), {} consecutive unimplemented call(s)",
+                trace::DEFAULT_STEP_LIMIT,
+                trace::DEFAULT_MISSING_LIMIT
+            );
+        }
+        if payload::ORDINARY_SUPERVISOR {
+            crate::syscall::child::begin_session(proc::current_pid(), true);
+        }
         crate::syscall::signals::begin_ordinary();
         crate::syscall::login::begin();
-        trace::begin_payload(trace::DEFAULT_STEP_LIMIT, trace::DEFAULT_MISSING_LIMIT);
+        trace::begin_payload(if quiet { 0 } else { trace::DEFAULT_STEP_LIMIT }, trace::DEFAULT_MISSING_LIMIT);
     }
     crate::println!("---------------------------------------------");
     crate::drivers::uart::flush();
 
     crate::exception::set_user_fault_recovery(true);
     crate::arch::clear_exit_request();
+    if quiet { crate::drivers::uart::set_kernel_logs(false); }
     crate::arch::run_user(
         launch.entry,
         launch.sp,
@@ -401,9 +410,13 @@ unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> 
         launch.envp,
         launch.apple,
     );
+    if quiet { crate::drivers::uart::set_kernel_logs(true); }
     crate::exception::set_user_fault_recovery(false);
     trace::end();
     if !system_initialization {
+        if payload::ORDINARY_SUPERVISOR {
+            crate::syscall::child::clear_session();
+        }
         crate::syscall::login::end();
         crate::syscall::signals::end_ordinary();
     }

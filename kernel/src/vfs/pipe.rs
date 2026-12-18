@@ -57,6 +57,13 @@ pub(super) fn readable(slot: usize) -> bool {
     p.len != 0 || !p.writer
 }
 
+fn write_ready(p: &Pipe, count: u64) -> bool {
+    let free = CAPACITY - p.len;
+    !p.reader || free != 0 && (count > CAPACITY as u64 || count <= free as u64)
+}
+
+pub(super) fn writable(slot: usize, count: u64) -> bool { write_ready(&table()[slot], count) }
+
 pub(super) fn read(end: End, addr: u64, count: u64) -> Result<u64, i32> {
     if end.writer { return Err(errno::EBADF); }
     if count == 0 { return Ok(0); }
@@ -83,7 +90,7 @@ pub(super) fn write(end: End, addr: u64, count: u64) -> Result<u64, i32> {
     let p = &mut table()[end.slot];
     if !p.reader { return Err(errno::EPIPE); }
     let free = CAPACITY - p.len;
-    if free == 0 || (count <= CAPACITY as u64 && count > free as u64) {
+    if !write_ready(p, count) {
         return Err(errno::EAGAIN);
     }
     let n = count.min(free as u64) as usize;

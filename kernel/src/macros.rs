@@ -9,9 +9,7 @@
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => {{
-        use core::fmt::Write as _;
-        let mut w = $crate::drivers::uart::console();
-        let _ = write!(w, $($arg)*);
+        $crate::drivers::uart::kernel_log(core::format_args!($($arg)*));
     }};
 }
 
@@ -22,8 +20,6 @@ macro_rules! println {
         $crate::print!("\n");
     }};
     ($($arg:tt)*) => {{
-        use core::fmt::Write as _;
-        let mut w = $crate::drivers::uart::console();
-        let _ = writeln!(w, $($arg)*);
+        $crate::drivers::uart::kernel_log(core::format_args!("{}\n", core::format_args!($($arg)*)));
     }};
 }

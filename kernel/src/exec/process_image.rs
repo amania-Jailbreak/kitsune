@@ -117,7 +117,7 @@ pub unsafe fn prepare(
     if argv.is_empty() {
         return Err(errno::EINVAL);
     }
-    if argv.len() >= stack::MAX_VEC || envp.len() >= stack::MAX_VEC {
+    if argv.len() > stack::MAX_VEC || envp.len() > stack::MAX_VEC {
         return Err(errno::E2BIG);
     }
     let launch = if let Some(dyld) = &image.linker {

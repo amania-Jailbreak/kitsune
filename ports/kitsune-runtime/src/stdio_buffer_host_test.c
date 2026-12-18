@@ -67,6 +67,8 @@ int main(void) {
     assert(setvbuf(out,0,IOFBF,5)==0&&setvbuf(err,0,IOFBF,0)==0);
     assert(fputs("xyz",out)==0&&fputs("!",err)==0&&used==3);
     assert(fflush(0)==0&&used==7&&output[3]=='x'&&output[6]=='!');
+    assert(fpurge(0)==-1&&errnum==RT_EBADF);
+    assert(fputs("gone",out)==0&&fpurge(out)==0&&fflush(out)==0&&used==7);
     assert(fputs("1234",out)==0);
     short_write=1;
     assert(fputc('5',out)==-1&&used==8&&output[7]=='1');

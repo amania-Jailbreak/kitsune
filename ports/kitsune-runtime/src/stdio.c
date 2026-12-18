@@ -258,6 +258,14 @@ int fflush(Stream *s) {
     return 0;
 }
 
+/* Darwin fpurge(3): discard user-space buffers without doing any I/O.
+ * The current reader fetches exactly what each call uses and has no pushback. */
+int fpurge(Stream *s) {
+    if (unavailable(s, 0)) return END;
+    s->pending = 0;
+    return 0;
+}
+
 int fgetc(Stream *s) {
     byte value;
     if (unavailable(s, READ)) return END;

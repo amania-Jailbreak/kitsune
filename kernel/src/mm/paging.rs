@@ -45,8 +45,11 @@ pub const UART_BASE: u64 = 0x0900_0000;
 // Static physical-frame / page-table pools
 // ---------------------------------------------------------------------------
 
-/// Number of 4 KiB frames in the pool. 1024 pages = 4 MiB.
-pub const POOL_PAGES: usize = 1024;
+/// The opt-in supervisor needs to hold a genuine CLI image, its full private
+/// clone, and the next child image during transactional exec. Other boot
+/// profiles retain the original 4 MiB pool. The linker verifies that the
+/// selected pool and staged user payload both fit in the mapped RAM window.
+pub const POOL_PAGES: usize = if crate::exec::payload::ORDINARY_SUPERVISOR { 2048 } else { 1024 };
 /// Number of dedicated page-table pages. Each is 4 KiB (512 entries).
 const TABLE_PAGES: usize = 128;
 

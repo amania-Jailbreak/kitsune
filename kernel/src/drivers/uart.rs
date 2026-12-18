@@ -194,3 +194,17 @@ impl fmt::Write for Console {
 pub fn console() -> Console {
     Console
 }
+
+// Kernel formatting is separate from the guest TTY's raw byte output.
+static KERNEL_LOGS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+pub fn set_kernel_logs(enabled: bool) {
+    KERNEL_LOGS.store(enabled, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn kernel_log(args: core::fmt::Arguments<'_>) {
+    if KERNEL_LOGS.load(core::sync::atomic::Ordering::Relaxed) {
+        use core::fmt::Write as _;
+        let _ = console().write_fmt(args);
+    }
+}

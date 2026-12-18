@@ -71,14 +71,7 @@ fn h_write(args: &[u64; 8]) -> SyscallResult {
             SyscallResult::err(errno::EBADF)
         };
     }
-    let result = crate::vfs::ops::write_file(fd, args[1], args[2]);
-    if result.error && result.value == errno::EAGAIN as u64
-        && crate::vfs::is_pipe(fd) && !crate::vfs::pipe_nonblocking(fd)
-    {
-        // This cooperative milestone does not yet park blocked writers.
-        return SyscallResult::err(errno::ENOTSUP);
-    }
-    result
+    pipe_park_or_return(crate::vfs::ops::write_file(fd, args[1], args[2]), fd, args[1], args[2], true)
 }
 
 /// Put `nbyte` bytes of the user buffer at `buf` on the console.
@@ -144,16 +137,23 @@ fn h_read(args: &[u64; 8]) -> SyscallResult {
     if !crate::vfs::is_open(fd) { return SyscallResult::err(errno::EBADF); }
     if crate::vfs::is_console_endpoint(fd) {
         return if crate::vfs::tty_readable(fd) {
-            super::tty::read(STDIN, buf, nbyte)
+            // Treat physical input polling as blocked time, not CPU usage.
+            super::child::usage_pause_kernel();
+            let result = super::tty::read(STDIN, buf, nbyte);
+            super::child::usage_unpause_kernel();
+            result
         } else {
             SyscallResult::err(errno::EBADF)
         };
     }
-    let result = crate::vfs::ops::read_file(fd, buf, nbyte);
+    pipe_park_or_return(crate::vfs::ops::read_file(fd, buf, nbyte), fd, buf, nbyte, false)
+}
+
+fn pipe_park_or_return(result: SyscallResult, fd: i32, addr: u64, len: u64, writing: bool) -> SyscallResult {
     if result.error && result.value == errno::EAGAIN as u64 && !crate::vfs::pipe_nonblocking(fd) {
-        if let Some(pipe) = crate::vfs::ParkedPipeRead::for_fd(fd) {
-            if super::child::park_pipe_read(pipe, fd, buf, nbyte) {
-                // Dispatcher skips this placeholder; only resumed read is logged.
+        if let Some(pipe) = crate::vfs::ParkedPipe::for_fd(fd, writing) {
+            if super::child::park_pipe(pipe, fd, addr, len) {
+                // Dispatcher logs only the final result in the resumed frame.
                 return SyscallResult::ok(0);
             }
             return SyscallResult::err(errno::ENOTSUP);
@@ -203,7 +203,7 @@ fn h_exit(args: &[u64; 8]) -> SyscallResult {
 /// EL0 context the kernel itself started. A caller with nothing to collect is
 /// told `ECHILD` rather than being given a word that means nothing.
 fn h_wait4(args: &[u64; 8]) -> SyscallResult {
-    if proc::is_system_initialization() {
+    if super::child::supervising() {
         return super::child::wait4(args);
     }
     let pid = args[0] as i32;
@@ -281,7 +281,13 @@ fn h_abort_with_payload(args: &[u64; 8]) -> SyscallResult {
 fn h_kill(args: &[u64; 8]) -> SyscallResult {
     let pid = args[0] as i32;
     let sig = args[1] as i32;
-    if proc::is_system_initialization() {
+    if pid <= 0 && super::child::ordinary_group().is_some() {
+        return super::child::kill_ordinary_group(pid, sig);
+    }
+    if super::child::ordinary_signal_slot().is_some() && pid == proc::current_pid() {
+        return super::signals::raise(pid, sig);
+    }
+    if proc::is_system_initialization() || super::child::running_pid().is_some() || super::child::has_child(pid) {
         return super::child::kill(pid, sig);
     }
     raise_on_self(pid, sig)

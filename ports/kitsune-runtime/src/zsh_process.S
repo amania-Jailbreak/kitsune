@@ -37,6 +37,30 @@ fallible _lseek, 199
 fallible _getpgrp, 81
 fallible _setpgid, 82
 
+// Darwin kill carries a third POSIX-mode word in the raw trap ABI.
+.globl _kill
+_kill:
+    mov w2, #1
+    mov x16, #37
+    svc #0x80
+    b.cs Lerrno
+    ret
+
+// killpg uses the Darwin kill process-group selector. Unsupported group
+// operations return the kernel's error instead of reporting a fake delivery.
+.globl _killpg
+_killpg:
+    tbnz w0, #31, Lbad_pgrp
+    neg w0, w0
+    mov w2, #1
+    mov x16, #37
+    svc #0x80
+    b.cs Lerrno
+    ret
+Lbad_pgrp:
+    mov w0, #22
+    b Lerrno
+
 .globl _fork
 _fork:
     mov x16, #2
