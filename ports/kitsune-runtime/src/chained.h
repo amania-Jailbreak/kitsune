@@ -29,6 +29,11 @@ typedef struct {
     unsigned key_mask; // bits 0..3: IA, IB, DA, DB
 } ChainInput;
 
-enum { CHAIN_OK, CHAIN_INVALID, CHAIN_AUTH };
-int chain_apply(const ChainInput *);
+typedef struct { ChainWord offset, value; } ChainFix;
+
+enum { CHAIN_OK, CHAIN_INVALID, CHAIN_AUTH, CHAIN_RESOURCE };
+enum { CHAIN_MAX_FIXUPS = 2048, CHAIN_MAX_IMPORTS = 1024 };
+// Workspace must not alias the input image, blob, or callback-owned memory.
+// A failure can change the workspace, but never any fixup in the input image.
+int chain_apply(const ChainInput *, ChainFix *workspace, unsigned capacity);
 #endif

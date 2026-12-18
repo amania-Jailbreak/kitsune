@@ -1,0 +1,16 @@
+{
+  "license": "MIT OR Apache-2.0",
+  "provenance": "Counts measured from the reference arm64e zsh with the Kitsune metadata-only collector. Format layout follows the public LLVM Mach-O interface. All generated source, names and image bytes are project fixtures, not from macOS.",
+  "pointer_format": 12,
+  "page_size": 16384,
+  "import_format": 1,
+  "imports": 193,
+  "fixups": 1443,
+  "segments": {
+    "__DATA_CONST": {"auth_bind": 186, "auth_rebase": 144, "bind": 9, "rebase": 243},
+    "__DATA": {"auth_rebase": 74, "rebase": 787}
+  },
+  "authenticated": "IA; binds have address diversity, rebases use constant diversity",
+  "acceptance": "Inspect actual Mach-O shape, compare each resolved pointer against independent known fixture results and require 193 real imports. Compare all original destination/guard bytes after rejecting the image that differs only at the final chained slot. Guest marker alone does not establish atomicity.",
+  "unobserved": "Stock macOS zsh execution, dependency graph, system libraries or exact reference pointer targets."
+}

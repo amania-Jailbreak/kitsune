@@ -1,0 +1,29 @@
+{
+  "license": "MIT OR Apache-2.0",
+  "slice": "descriptor-backed-unbuffered-stdio-v1",
+  "provenance": [
+    "Public Apple stdio(3), fgetc(3), fputc(3), fread(3), fflush(3) and fopen(3) manual contracts: https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/stdio.3.html",
+    "POSIX.1 Issue 8 C stdio contracts; no external implementation or header copied.",
+    "Kitsune basic_io syscall veneer, documented read-only VFS and runtime spec/io.json."
+  ],
+  "values": {
+    "RT_EBADF": 9,
+    "RT_EIO": 5,
+    "RT_EMFILE": 24,
+    "RT_EINVAL": 22,
+    "RT_EOVERFLOW": 84
+  },
+  "contract": {
+    "streams": "Three predefined unbuffered descriptors 0/read, 1/write, and 2/write; fopen admits r/rb only and reserves a bounded eight-stream table. Opaque pointer identity; no binary layout from the target was assumed.",
+    "globals": "Original writable standard-stream pointer exports __stdinp, __stdoutp, __stderrp are populated by kitsune_stdio_attach. The combined startup profile calls that initializer from Kitsune's private startup hook, and its probe references the data symbols directly before using stdio accessors.",
+    "bytes": "fgetc returns a nonnegative unsigned byte or EOF, and EOF and error flags are separate and sticky until clearerr. fputc converts its argument to unsigned char and returns that byte if written; fputs writes bytes but does not append NUL or newline.",
+    "items": "fread/fwrite return complete items, not bytes; a partial read can modify part of the last item. Zero size/count means no I/O, failure flags or errno change. Multiplication overflow refuses the request (EOVERFLOW, stream error).",
+    "flush": "Unbuffered writes complete immediately; fflush validates a live stream or accepts NULL, with no pending bytes or read-ahead to drain. No durability claim.",
+    "unobserved": "Darwin FILE struct inline access ABI, real zsh, Apple startup ABI and original runtime initialization, stdio locking, positioning and formatting, write-open modes, buffering/setvbuf, fdopen, cancellation and signal interaction."
+  },
+  "tests": {
+    "INPUT": "Read complete objects and a partial final item without touching the adjacent sentinel, return true EOF separately, clear flags, distinguish byte 0xff from EOF, and propagate kernel bad descriptor reads.",
+    "OUTPUT": "Console stdout and stderr each use distinct descriptors, fputc truncates to low byte, fputs omits its NUL, fwrite returns item count, fflush handles no pending bytes, and writing to a read-only stream sets its error indicator.",
+    "NEGATIVE": "wrong-eof incorrectly returns zero at end (expected probe status 42); wrong-items reports bytes instead of objects (expected 49)."
+  }
+}
