@@ -247,6 +247,7 @@ pub(super) unsafe fn launch_dynamic(
     let mut b_mainstack = [0u8; 128];
     let mut b_thport = [0u8; 96];
     let mut b_security = [0u8; 96];
+    let mut b_pauth = [0u8; 32];
     let pfz = commpage::PFZ;
     let guard = seed & !0xff00u64;
     let guard_s = render!(b_guard, "stack_guard=0x{:x}", guard);
@@ -271,6 +272,9 @@ pub(super) unsafe fn launch_dynamic(
         crate::abi::constants::mach_port_name(0x20, 1)
     );
     let security_s = render!(b_security, "security_config=0x{:x}", 0u32);
+    let pauth_s = render!(
+        b_pauth, "kitsune_pauth=0x{:x}", crate::arch::cpu::address_pauth_mask()
+    );
     let apple = [
         pfz,
         guard_s,
@@ -279,6 +283,7 @@ pub(super) unsafe fn launch_dynamic(
         mainstack_s,
         thport_s,
         security_s,
+        pauth_s,
     ];
     let layout = match stack::build(&StackRequest {
         argv,

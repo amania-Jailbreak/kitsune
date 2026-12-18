@@ -18,7 +18,7 @@ class Input(c.Structure):
     _fields_ = [("blob", c.POINTER(u8)), ("length", u64), ("base", c.POINTER(u8)),
                 ("preferred_base", u64), ("segments", c.POINTER(Segment)),
                 ("segment_count", c.c_uint), ("libraries", c.c_uint),
-                ("opaque", c.c_void_p), ("resolve", Resolve)]
+                ("opaque", c.c_void_p), ("resolve", Resolve), ("sign", c.c_void_p), ("key_mask", c.c_uint)]
 
 
 def build(data):
@@ -69,7 +69,7 @@ def main():
         copy = bytes(image)
         base = (u8 * len(image)).from_buffer(image)
         encoded = (u8 * len(blob)).from_buffer_copy(blob)
-        args = Input(encoded, len(blob), base, preferred, segments, len(segments), 2, None, resolve)
+        args = Input(encoded, len(blob), base, preferred, segments, len(segments), 2, None, resolve, None, 0)
         restored = lib.chain_apply(c.byref(args))
         assert restored == expected, (path.name, expected, restored, observed)
         if restored:

@@ -81,25 +81,44 @@ static int chain(Plan *p, const ChainSegment *s, U page, U size, U start, U form
             if (offset<previous+8 && previous<offset+8) return CHAIN_INVALID;
         }
         U raw=get(in->base+offset,8), next=field(raw,51,arm?11:12);
-        if (arm && (raw>>63)) return CHAIN_AUTH;
+        const int authenticated=arm && (raw>>63);
+        const unsigned key=(unsigned)field(raw,49,2);
+        if (authenticated && (!in->sign || !(in->key_mask & (1U<<key)))) return CHAIN_AUTH;
         U value;
         if ((raw>>(arm?62:63))&1) {
             unsigned ordinal_bits=arm ? (format==12 ? 24:16) : 24;
             if (arm ? field(raw,ordinal_bits,32-ordinal_bits) : field(raw,32,19))
                 return CHAIN_INVALID;
-            S add=arm ? signed_field(field(raw,32,19),19) : (S)field(raw,24,8);
+            S add=authenticated ? 0
+                : arm ? signed_field(field(raw,32,19),19) : (S)field(raw,24,8);
             value=resolve(p,field(raw,0,ordinal_bits),add);
             if (!value) return CHAIN_INVALID;
         } else {
-            unsigned bits=arm?43:36;
-            if (field(raw,bits,8) || (!arm && field(raw,44,7))) return CHAIN_INVALID;
-            U target=field(raw,0,bits);
-            if (format==2) {
-                if (target<in->preferred_base) return CHAIN_INVALID;
-                target-=in->preferred_base;
+            U target;
+            if (authenticated) {
+                target=field(raw,0,32);
+            } else {
+                unsigned bits=arm?43:36;
+                if (field(raw,bits,8) || (!arm && field(raw,44,7))) return CHAIN_INVALID;
+                target=field(raw,0,bits);
+                if (format==2) {
+                    if (target<in->preferred_base) return CHAIN_INVALID;
+                    target-=in->preferred_base;
+                }
             }
             if (!mapped(in,target)) return CHAIN_INVALID;
             value=(U)in->base+target;
+        }
+        if (authenticated) {
+            const U diversity=field(raw,32,16);
+            const U slot=(U)(in->base+offset);
+            const U modifier=field(raw,48,1)
+                ? (slot & 0x0000ffffffffffffUL) | (diversity<<48)
+                : diversity;
+            U signed_pointer;
+            if (!in->sign(value,modifier,key,&signed_pointer))
+                return CHAIN_AUTH;
+            value=signed_pointer;
         }
         p->fixes[p->used++]=(Fix){offset,value};
         if (!next) return CHAIN_OK;

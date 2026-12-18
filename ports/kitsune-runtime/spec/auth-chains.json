@@ -1,0 +1,13 @@
+{
+  "provenance": [
+    "https://llvm.org/doxygen/MachO_8h_source.html",
+    "https://clang.llvm.org/docs/PointerAuthentication.html",
+    "https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/Learn%20the%20Architecture/Providing%20protection%20for%20complex%20software.pdf"
+  ],
+  "pointer": "Authenticated ARM64E_USERLAND(9)/USERLAND24(12) nodes: auth bit 63, bind bit 62, next bits 51..61 in 8-byte units, key bits 49..50 (IA, IB, DA, DB respectively), address diversity bit 48, diversity bits 32..47. A rebase's bits 0..31 are an offset from the current image base. A bind's low 16 or 24 bits are the import index and remaining bits below 32 must be zero. There is no inline authenticated bind addend.",
+  "modifier": "Without address diversity, zero-extend the 16-bit diversity. With address diversity, use the actual runtime fixup slot VA, replace its high 16 bits by the diversity, and retain low 48 bits.",
+  "capability": "Original loader only calls hardware PACIA/PACIB/PACDA/PACDB if supplied the unique valid lowercase single-nibble kitsune_pauth=0xMASK in the initial Apple vector and the requested key bit is set. No software PAC, stripping, raw pointer fallback, or unauthenticated commit. Without capability, status 76 before entering the image.",
+  "scope": "Original, controlled images only. Hardware verification is the independent AUTIA/AUTIB/AUTDA/AUTDB consumers. Fixtures change chained pointer representation, not the Mach-O baseline arm64 CPU subtype. No claim about Apple binaries, other auth forms, per-process key management, or host hardware beyond the measured QEMU CPUs.",
+  "license": "MIT OR Apache-2.0",
+  "acceptance": "Use AUT on two imported functions and two image-local data rebases, covering IA/IB/DA/DB and both diversity classes. A known mismatched data modifier is detected before dereference. Non-native CPU rejects before signing. Malformed continuation publishes no pointers."
+}

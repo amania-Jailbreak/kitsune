@@ -9,6 +9,11 @@ import stat
 import subprocess
 from pathlib import Path
 
+try:
+    from macho_fixup_shape import analyze_path, InvalidFormat
+except ModuleNotFoundError:
+    analyze_path = None
+
 ZSH = "/bin/zsh"
 SYSTEM_PATHS = (
     "/", "/Applications", "/Library", "/System", "/System/Library",
@@ -84,6 +89,12 @@ def main():
         raise SystemExit("no arm64e or arm64 slice in /bin/zsh")
     commands = load_command_metadata(run("otool", "-arch", arch, "-l", ZSH))
     imports = run("nm", "-arch", arch, "-u", "-m", ZSH)
+    shapes = {"unobserved": "run macho_fixup_shape.py separately or from the same checkout"}
+    if analyze_path is not None:
+        try:
+            shapes = analyze_path(Path(ZSH))
+        except (OSError, ValueError) as exc:
+            shapes = {"unobserved": str(exc) if isinstance(exc, InvalidFormat) else type(exc).__name__}
     report = {
         "os_version": run("sw_vers", "-productVersion"),
         "build": run("sw_vers", "-buildVersion"),
@@ -93,6 +104,7 @@ def main():
             "path": ZSH, "architectures": slices, "selected_slice": arch,
             "sha256": run("shasum", "-a", "256", ZSH).split()[0],
             "load_commands": commands,
+            "fixup_shapes": shapes,
             "undefined": [line.strip() for line in imports.splitlines() if "(undefined)" in line],
         },
     }

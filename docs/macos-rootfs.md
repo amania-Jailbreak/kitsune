@@ -61,3 +61,17 @@ fixture, not a shell**. On QEMU the positive image must pass the eight
 `RFS-*` checks and exit 0. The negative image changes only the /etc target
 and must fail that check and exit 91. The host-sentinel file is intentionally
 outside both trees: its bytes must not appear in either kernel image.
+
+## Reference zsh pointer formats (metadata only)
+
+On the same reference Mac, run
+`python3 scripts/macho_fixup_shape.py /bin/zsh` and share the JSON after review.
+The script reads Mach-O structural metadata locally, reports all AArch64
+slices with their CPU subtype and UUID (when present), and summarizes chain
+formats and counts by approved segment name, bind/rebase and authentication
+key/address-diversity class. It does not report pointer values, live
+addresses, symbol names, raw chain words, instructions or file bytes.
+An unknown format is explicitly unobserved. Pair this result with the OS
+build and SHA from the earlier collector so different zsh builds are not
+combined. The expanded `collect-macos-zsh-metadata.py` includes the same
+summary when both scripts are present.

@@ -4,6 +4,7 @@
 //! Register / encoding names follow `arm64_mmu_exceptions.jsonl`.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 // ---- Named system-register accessors (typed, so `asm!` accepts them) ----
 
@@ -445,11 +446,8 @@ pub fn cpa_implemented() -> bool {
     CryptoFeatures::field(isar3, ISAR3_CPA_SHIFT) != 0
 }
 
-// Fixed key material for the five 128-bit keys. The architecture only requires
-// that a key is not all zero (an all-zero key makes the signature of a pointer
-// whose modifier is also zero predictable); a real kernel draws them from a
-// boot entropy source, which this kernel does not have yet, so distinct
-// compile-time constants are used and the choice is reported at boot.
+// Fixed, published test material. All tasks on this boot CPU share it.
+// This supports native instruction behavior, not security or key isolation.
 const APIA_KEY_LO: u64 = 0x4b69_7473_756e_6541;
 const APIA_KEY_HI: u64 = 0x1f2e_3d4c_5b6a_7980;
 const APIB_KEY_LO: u64 = 0x4b69_7473_756e_6542;
@@ -461,15 +459,18 @@ const APDB_KEY_HI: u64 = 0x4f5e_6d7c_8b9a_0123;
 const APGA_KEY_LO: u64 = 0x4b69_7473_756e_6547;
 const APGA_KEY_HI: u64 = 0x5f6e_7d8c_9ba0_1234;
 
-/// Program the five 128-bit keys.
+static ADDRESS_PAUTH_INITIALIZED: AtomicBool = AtomicBool::new(false);
+const ADDRESS_PAUTH_CONTROLS: [u64; 4] = [SCTLR_ENIA, SCTLR_ENIB, SCTLR_ENDA, SCTLR_ENDB];
+
+/// Program the four address keys, and the generic key only when present.
 ///
 /// The registers are written through their `S3_0_C2_C1_x` / `S3_0_C2_C2_x` /
-/// `S3_0_C2_C3_x` encodings rather than the `APIAKeyLo_EL1`-style aliases, so
-/// the source does not depend on how recently the assembler learned the names.
+/// `S3_0_C2_C3_x` encodings for assembler portability.
 ///
 /// # Safety
-/// Writes EL1 system registers; requires `FEAT_PAuth` to be implemented.
-unsafe fn write_pauth_keys() {
+/// EL1 only; address-key support must be present. `generic` additionally
+/// requires generic-key support.
+unsafe fn write_pauth_keys(generic: bool) {
     asm!("msr S3_0_C2_C1_0, {}", in(reg) APIA_KEY_LO, options(nomem, nostack));
     asm!("msr S3_0_C2_C1_1, {}", in(reg) APIA_KEY_HI, options(nomem, nostack));
     asm!("msr S3_0_C2_C1_2, {}", in(reg) APIB_KEY_LO, options(nomem, nostack));
@@ -478,28 +479,38 @@ unsafe fn write_pauth_keys() {
     asm!("msr S3_0_C2_C2_1, {}", in(reg) APDA_KEY_HI, options(nomem, nostack));
     asm!("msr S3_0_C2_C2_2, {}", in(reg) APDB_KEY_LO, options(nomem, nostack));
     asm!("msr S3_0_C2_C2_3, {}", in(reg) APDB_KEY_HI, options(nomem, nostack));
-    asm!("msr S3_0_C2_C3_0, {}", in(reg) APGA_KEY_LO, options(nomem, nostack));
-    asm!("msr S3_0_C2_C3_1, {}", in(reg) APGA_KEY_HI, options(nomem, nostack));
+    if generic {
+        asm!("msr S3_0_C2_C3_0, {}", in(reg) APGA_KEY_LO, options(nomem, nostack));
+        asm!("msr S3_0_C2_C3_1, {}", in(reg) APGA_KEY_HI, options(nomem, nostack));
+    }
 }
 
-/// Enable pointer authentication for EL0 and EL1 when the CPU implements it.
-///
-/// Writes the five keys and sets `SCTLR_EL1.EnIA|EnIB|EnDA|EnDB`; `SCTLR_EL1`
-/// is read-modify-written so the MMU/cache bits the kernel relies on survive.
-/// Returns `true` when the feature was detected and enabled.
+/// Enable address authentication for EL0 and EL1 on the boot CPU.
 ///
 /// # Safety
-/// Writes system registers; call once during boot, before any user context and
-/// before `enable_mmu` sets the bits it owns from the value it reads.
+/// Call once at EL1, before entering userspace.
 pub unsafe fn enable_pointer_auth(f: &CryptoFeatures) -> bool {
-    if !f.pauth() {
+    if !f.address_keys() {
         return false;
     }
-    write_pauth_keys();
-    let sctlr = read_sctlr_el1() | SCTLR_ENIA | SCTLR_ENIB | SCTLR_ENDA | SCTLR_ENDB;
+    write_pauth_keys(f.generic_key());
+    let sctlr = read_sctlr_el1() | ADDRESS_PAUTH_CONTROLS.into_iter().fold(0, |a, b| a | b);
     asm!("msr sctlr_el1, {}", in(reg) sctlr, options(nomem, nostack));
     asm!("isb", options(nomem, nostack));
-    true
+    ADDRESS_PAUTH_INITIALIZED.store(true, Ordering::Relaxed);
+    address_pauth_mask() == 0xf
+}
+
+/// Local launch capability, ordered IA, IB, DA, DB. The enable bits are
+/// re-read at the point of launch; a feature ID alone is not sufficient.
+pub fn address_pauth_mask() -> u8 {
+    if !ADDRESS_PAUTH_INITIALIZED.load(Ordering::Relaxed) || !crypto_features().address_keys() {
+        return 0;
+    }
+    let controls = read_sctlr_el1();
+    ADDRESS_PAUTH_CONTROLS.iter().enumerate().fold(0, |mask, (i, control)| {
+        mask | (u8::from(controls & control != 0) << i)
+    })
 }
 
 /// Enable branch target identification at EL0 when the CPU implements it.

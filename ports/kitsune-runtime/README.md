@@ -85,9 +85,10 @@ each negative control. Do not track generated outputs.
 The separate build admits a main image with chained fixups and up to four
 absolute, independent staged dylibs. Positive library ordinals select one
 declared dependency, with no global symbol search. Chain words must describe
-an ordinary, unauthenticated pointer. The loader validates and plans the
-whole image's fixups before storing any of them. It rejects authenticated
-words outright: it does not erase PAC metadata or synthesize a signature.
+an ordinary pointer or an authenticated pointer with native PAC. The loader
+plans the whole image's fixups before storing any of them. Without native
+capability it rejects authenticated words outright, rather than clearing the
+authentication fields or accepting an unsigned pointer.
 
     sh ports/kitsune-runtime/build-chains.sh kernel/target/chains
     cc -shared -fPIC ports/kitsune-runtime/src/chained.c -o kernel/target/chains/libchains.so
@@ -105,12 +106,13 @@ binary from `variants/`. No Apple code or SDK is needed.
 | --- | ---: | --- |
 | Ordinary 64, 64-offset, synthetic USERLAND and USERLAND24 | 42 | chained bindings committed and ordinals and rebase PASS |
 | Malformed page or import ordinal | 74 | invalid chained fixup or unresolved import, no commit or probe marker |
-| Authenticated pointer | 76 | authenticated chained pointer unsupported, no commit or probe marker |
+| Authenticated pointer without native PAC | 76 | native PAC required; no commit or probe marker |
 | Either leaf dependency deleted | 71 | dependency unavailable, no commit or probe marker |
 
 The synthesized USERLAND variants exercise the pointer representation in
 an otherwise baseline arm64 program; they do not validate arm64e execution,
 authenticated fixups, real Apple binaries, dylib chains or graph loading.
+Use the separate authenticated fixture below for real PAC coverage.
 See [chains.json](spec/chains.json) for format and scope details.
 
 ## Original libc core
@@ -122,3 +124,41 @@ backed by real anonymous mappings. See [libc-core.json](spec/libc-core.json)
 for the public contracts, import set and negative controls. It is not a
 complete allocator ABI or general Apple heap behavior, and does not implement
 stdio, locale, pthreads, or an original macOS shell's full dependencies.
+
+### Authenticated chains (controlled fixture)
+
+The original loader can sign authenticated USERLAND and USERLAND24 slots
+using native address keys. It accepts a single valid `kitsune_pauth=0xMASK`
+entry in the kernel-supplied Apple vector and requires the relevant IA, IB,
+DA or DB bit before executing its hardware signing instruction. It does not
+strip authentication, emulate PAC, or commit ordinary pointer fallbacks.
+Earlier `auth-rejected` variants are denial tests for a CPU without native
+PAC, not valid consumer programs on a CPU with native PAC.
+
+    sh ports/kitsune-runtime/build-auth-chains.sh kernel/target/auth-chains
+
+Boot the resulting rootfs with `KITSUNE_PAYLOAD_MAIN=/usr/bin/auth-chain-probe`.
+The default executable is the USERLAND24 fixture. For USERLAND, replace
+that executable with `variants/auth-userland` in a separate copy of the
+rootfs. The source compiler targets baseline arm64; the build script rewrites
+only chained pointer records and deliberately executes native PAC
+instructions on a capable core. This is not a test of Apple binaries,
+arm64e function-ABI compatibility or production key handling.
+
+| Condition | Expected exit | Expected transcript |
+| --- | ---: | --- |
+| Native PAC and valid USERLAND or USERLAND24 fixture | 42 | `kitsune auth chains: IA/IB/DA/DB bind and rebase PASS` |
+| Native PAC off or unavailable, same fixture | 76 | native PAC required; no commit/probe marker or undefined PAC instruction |
+| Native PAC and `variants/auth-reserved-invalid` | 74 | invalid chained fixup; no commit/probe marker |
+| Native PAC and `variants/auth-wrong-modifier` | `PAC_FAIL` on a faulting-auth profile, or controlled exit 96 when AUT returns a bad pointer | The consumer never dereferences the mismatched data pointer or prints PASS |
+
+The guest fixture independently authenticates two bound functions and two
+rebased data pointers using all four architectural keys, two with address
+diversity and two without. See [auth-chains.json](spec/auth-chains.json).
+
+For supervised verification, stage the same root under the project's
+original launchd and select `/usr/bin/auth-chain-probe` as the startup job.
+The fixture intentionally exits 42 after the positive marker; launchd reaps
+it and treats that nonzero result as a boot-job failure (init exit 93).
+The boot CPU still uses fixed test keys shared by tasks, so these results
+show native instruction behavior, not per-process PAC security.
