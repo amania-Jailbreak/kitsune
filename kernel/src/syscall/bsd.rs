@@ -116,12 +116,7 @@ fn console_write(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
         if got == 0 {
             break;
         }
-        for &b in &tmp[..got] {
-            if b == b'\n' {
-                uart::console().write_str_raw(b'\r');
-            }
-            uart::console().write_str_raw(b);
-        }
+        super::tty::write(&tmp[..got]);
         written += got as u64;
     }
     uart::flush();
@@ -139,34 +134,10 @@ fn h_read(args: &[u64; 8]) -> SyscallResult {
     // a directory is refused there with `EISDIR`
     // (`descriptor_contract/directory_descriptor.read_on_a_directory`). Every
     // other descriptor keeps the console path below.
-    if crate::vfs::is_open(fd) {
+    if fd >= crate::vfs::FIRST_FD && crate::vfs::is_open(fd) {
         return crate::vfs::ops::read_file(fd, buf, nbyte);
     }
-    // A number that is not open answers 9, and the console is the three standard
-    // descriptors (`descriptor_contract/directory_descriptor.lifetime.after_close`).
-    if !matches!(fd, 0 | 1 | 2) {
-        return SyscallResult::err(errno::EBADF);
-    }
-    if buf == 0 {
-        return SyscallResult::err(errno::EFAULT);
-    }
-    if !uaccess::validate_user_buffer(buf, nbyte.min(1)) {
-        return SyscallResult::err(errno::EFAULT);
-    }
-    let mut got = 0u64;
-    while got < nbyte {
-        match uart::getc() {
-            Some(b) => {
-                if !uaccess::validate_user_buffer(buf + got, 1) {
-                    break;
-                }
-                unsafe { core::ptr::write_volatile((buf + got) as *mut u8, b) };
-                got += 1;
-            }
-            None => break,
-        }
-    }
-    SyscallResult::ok(got)
+    super::tty::read(fd, buf, nbyte)
 }
 
 /// exit(rval) — end the process with a status its parent can read.
@@ -538,6 +509,7 @@ fn h_mprotect(args: &[u64; 8]) -> SyscallResult {
 /// layer.
 pub(crate) const CALLS: &[Binding] = &[
     Binding { number: crate::abi::contract::exit_entry::NUMBER as u32, handler: h_exit }, // exit (1)
+    Binding { number: 54, handler: super::tty::ioctl }, // ioctl (serial tty subset)
     Binding { number: 3, handler: h_read }, // read
     Binding { number: write_entry::NUMBER as u32, handler: h_write }, // write (4)
     Binding { number: 7, handler: h_wait4 }, // wait4, the observing side

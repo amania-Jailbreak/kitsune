@@ -49,6 +49,7 @@ pub mod mach_vm;
 pub mod ports;
 pub mod proc;
 pub mod report_contract;
+mod tty;
 pub mod trace;
 pub mod vm_contract;
 

@@ -677,12 +677,24 @@ pub unsafe fn protect(addr: u64, len: u64, prot: i32) -> Result<(), VmError> {
     }
 
     let attrs = attrs_from_prot(prot);
+    let executable = prot & PROT_EXEC != 0;
     let mut va = addr;
     while va < end {
+        if executable {
+            // A loader may have just copied RX code into a writable anonymous
+            // staging mapping. Clean through the kernel's physical alias
+            // before granting execution and invalidate instruction lines
+            // before resuming EL0.
+            let pa = translate(va).ok_or_else(|| VmError::new(crate::abi::errno::ENOMEM))?;
+            crate::arch::cpu::clean_dcache_range(pa, PAGE_SIZE as u64);
+        }
         if !update_user_page_attrs(va, attrs) {
             return Err(VmError::new(crate::abi::errno::ENOMEM));
         }
         va += PAGE_SIZE as u64;
+    }
+    if executable {
+        crate::arch::cpu::invalidate_icache_all();
     }
     vma::set_prot(addr, end, prot);
     Ok(())

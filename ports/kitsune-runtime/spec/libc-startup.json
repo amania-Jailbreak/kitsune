@@ -1,0 +1,14 @@
+{
+  "license": "MIT OR Apache-2.0",
+  "scope": "Original single-context runtime environment, not an Apple libc implementation.",
+  "provenance": [
+    "https://pubs.opengroup.org/onlinepubs/9799919799/functions/getenv.html",
+    "https://pubs.opengroup.org/onlinepubs/9799919799/functions/setenv.html",
+    "https://pubs.opengroup.org/onlinepubs/9799919799/functions/putenv.html",
+    "Kitsune existing kernel-built argv and envp startup vectors"
+  ],
+  "objects": "The runtime exports the writable Mach-O data symbol _environ. The original loader's optional private _kitsune_libc_startup hook receives the guest envp after relocation but before entry. The symbol is not an Apple startup interface.",
+  "behavior": "getenv matches complete names; setenv copies caller data and respects overwrite; putenv borrows the caller string and reflects subsequent edits; unsetenv removes all matching bindings. Successful operations preserve errno. Invalid inputs or allocation failure do not publish partial environment changes.",
+  "limits": "At most 64 entries, each bounded by a 4 KiB scan. No threads, locale, login database, dynamically growing environment or replacement of environ by callers for mutation. Caller-assigned environ is readable through a bounded lookup, but mutations reject external vectors explicitly.",
+  "console": "Original wrappers for isatty, ioctl (five known console requests), tcgetattr and tcsetattr. Probe uses guest BSD #54 and checks 24x80 plus ENOTTY for a staged regular file."
+}
