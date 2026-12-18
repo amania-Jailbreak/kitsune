@@ -65,15 +65,10 @@ pub fn parent_pid() -> i32 {
     }
 }
 
-// Keep the values the assembled kernel already exposed after installing the
-// dynamic bootstrap handlers. No per-task credential or permission model yet.
-pub fn uid() -> u64 {
-    0
-}
-
-pub fn gid() -> u64 {
-    0
-}
+pub fn uid() -> u64 { super::credentials::current().user.real.into() }
+pub fn gid() -> u64 { super::credentials::current().group.real.into() }
+pub fn euid() -> u64 { super::credentials::current().user.effective.into() }
+pub fn egid() -> u64 { super::credentials::current().group.effective.into() }
 
 /// Install the init role only for the actual EL0 execution window.
 pub fn begin_system_initialization() {

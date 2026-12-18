@@ -35,6 +35,7 @@ fn staged_image(path: &str, filetype: u32) -> Result<Image, i32> {
     if obj.kind != vfs::Kind::File {
         return Err(errno::EACCES);
     }
+    if filetype == MH_EXECUTE { vfs::ops::check_exec(obj)?; }
     let bytes = vfs::tree::data(obj.loc).ok_or(errno::ENOTSUP)?;
     let selected = fat::select_arm64_image(bytes).map_err(|_| errno::ENOEXEC)?;
     let parsed = MachOImage::parse(selected.bytes).map_err(|_| errno::ENOEXEC)?;

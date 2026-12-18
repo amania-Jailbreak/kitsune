@@ -354,6 +354,9 @@ fn copyout(addr: u64, bytes: &[u8]) -> SyscallResult {
 pub(super) fn ioctl(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     let [_, request, addr, ..] = *args;
+    if crate::vfs::udp_endpoint(fd).is_some() {
+        return crate::drivers::virtio_net::admin::ioctl(request, addr);
+    }
     if !crate::vfs::is_tty(fd) {
         return SyscallResult::err(if crate::vfs::is_open(fd) {
             errno::ENOTTY

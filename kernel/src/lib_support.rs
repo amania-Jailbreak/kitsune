@@ -138,6 +138,8 @@ pub extern "C" fn kernel_main() -> ! {
     // statements are refused by the build if they stop being true
     // (`src/vfs/ops.rs`, `const _`; `build.rs`, `verify_call_ownership`).
     vfs::ops::install();
+    crate::drivers::virtio_net::udp::install();
+    crate::drivers::virtio_net::tcp::install();
     syscall::selftest();
     syscall::dispatch_selftest();
 
@@ -343,6 +345,8 @@ pub extern "C" fn kernel_main() -> ! {
     //     with the traced syscall surface. Without the variable this does
     //     nothing at all.
     println!();
+    crate::drivers::virtio_rng::init_boot();
+    crate::drivers::virtio_net::prepare_admin();
     let payload_status = unsafe { crate::exec::payload_run::run() };
     uart::flush();
     let _ = payload_status;
@@ -364,6 +368,7 @@ pub extern "C" fn kernel_main() -> ! {
 
     syscall::clock::selftest();
     crate::drivers::virtio_blk::selftest();
+    crate::drivers::virtio_net::selftest();
 
     // 13. Exercise the EL1 exception vector table + register-frame dump.
     crate::exception::trigger_breakpoint_selftest();

@@ -588,20 +588,22 @@ fn h_sysctlbyname(args: &[u64; 8]) -> SyscallResult {
     }
     let old = args[2];
     let oldlenp = args[3];
-    if args[4] != 0 || args[5] != 0 {
-        return SyscallResult::err(errno::EPERM);
-    }
     let mut buf = [0u8; MAX_PATH];
-    for i in 0..namelen {
-        if !uaccess::validate_user_buffer(args[0] + i as u64, 1) {
-            return SyscallResult::err(errno::EFAULT);
-        }
-        buf[i] = unsafe { core::ptr::read_volatile((args[0] + i as u64) as *const u8) };
+    if !uaccess::range_has(args[0], namelen as u64, uaccess::Access::Read)
+        || unsafe { vm::read_user(args[0], &mut buf[..namelen]) } != Some(namelen)
+    {
+        return SyscallResult::err(errno::EFAULT);
     }
     let name = match core::str::from_utf8(&buf[..namelen]) {
         Ok(n) => n,
         Err(_) => return SyscallResult::err(errno::ENOENT),
     };
+    if let Some(r) = crate::drivers::virtio_net::admin::sysctl(name, args) {
+        return r;
+    }
+    if args[4] != 0 || args[5] != 0 {
+        return SyscallResult::err(errno::EPERM);
+    }
     if let Some(r) = auto_value(name, old, oldlenp) {
         crate::println!("[sysctl] name=\"{}\" -> served", name);
         return r;
@@ -861,43 +863,25 @@ fn h_getattrlist(args: &[u64; 8]) -> SyscallResult {
 }
 
 fn h_getentropy(args: &[u64; 8]) -> SyscallResult {
-    let buf = args[0];
-    let len = args[1];
-    if len == 0 {
-        return SyscallResult::ok(0);
-    }
-    if buf == 0 || !uaccess::validate_user_buffer(buf, len) {
+    let [addr, len, ..] = *args;
+    if len == 0 { return SyscallResult::ok(0); }
+    use crate::drivers::virtio_rng::{self, Failure};
+    if len > virtio_rng::MAX as u64 { return SyscallResult::err(errno::EIO); }
+    if !uaccess::range_has(addr, len, uaccess::Access::ReadWrite) {
         return SyscallResult::err(errno::EFAULT);
     }
-    let mut seed = crate::arch::cpu::cntpct_el0() ^ 0x9e37_79b9_7f4a_7c15;
-    let mut written = 0u64;
-    let mut chunk = [0u8; 32];
-    while written < len {
-        let n = core::cmp::min(chunk.len() as u64, len - written) as usize;
-        for b in chunk[..n].iter_mut() {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            *b = seed as u8;
-        }
-        if unsafe { vm::write_user(buf + written, &chunk[..n]) }.is_none() {
-            return SyscallResult::err(errno::EFAULT);
-        }
-        written += n as u64;
-    }
-    SyscallResult::ok(0)
+    let mut data = [0; virtio_rng::MAX];
+    let want = &mut data[..len as usize];
+    let status = match virtio_rng::fill_exact(want) {
+        Ok(()) if unsafe { vm::write_user(addr, want) } == Some(want.len()) => SyscallResult::ok(0),
+        Ok(()) => SyscallResult::err(errno::EFAULT),
+        Err(Failure::Unavailable) => SyscallResult::err(errno::ENODEV),
+        Err(Failure::Io) => SyscallResult::err(errno::EIO),
+    };
+    virtio_rng::erase(want);
+    status
 }
 
-// ---------------------------------------------------------------------------
-// Mach traps (`mach_traps.jsonl` numbers, `mach_ipc_vm.jsonl` results)
-// ---------------------------------------------------------------------------
-// The five port-returning traps hand their work to `syscall::ports`, which owns
-// the name table. Each of them reports *failure* as `0` in `x0` and a *success*
-// as a non-zero name, and never a status value
-// (`mach_trap_return/trap_return_convention.value_rules`,
-// `mach_trap_descriptor/trap_table_entry_semantics.returns_port_failure`).
-
-/// `mach_reply_port` — index 26.
 fn h_mach_reply_port(_args: &[u64; 8]) -> u64 {
     ports::reply_port() as u64
 }
