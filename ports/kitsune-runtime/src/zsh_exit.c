@@ -44,3 +44,8 @@ _Noreturn void exit(int status) {
     (void)fflush(0);
     _Exit(status);
 }
+
+/* Private LC_MAIN C startup contract; only Kitsune's libc supplies this. */
+_Noreturn void kitsune_libc_main_return(int status) {
+    exit(status);
+}

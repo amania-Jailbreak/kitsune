@@ -178,6 +178,44 @@ static Word mach_value(long index, Word argument) {
     return x0;
 }
 
+// Convert a bounded POSIX seconds value to an absolute-timer interval,
+// rounding forward so successful sleep never ends early.
+static int sleep_ticks(unsigned seconds, Timebase rate, Word *ticks) {
+    const Word ns = (Word)seconds * 1000000000UL;
+    const Word n = rate.numerator, d = rate.denominator;
+    const Word whole = ns / n;
+    const Word tail = ((ns % n) * d + n - 1) / n;
+    if (whole > ((~0UL) - tail) / d) return 0;
+    *ticks = whole * d + tail;
+    return 1;
+}
+
+unsigned sleep(unsigned seconds) {
+    if (!seconds) return 0;
+    Timebase rate = {0, 0};
+    if (mach_value(-89, (Word)&rate) || !rate.numerator || !rate.denominator)
+        return seconds;
+    Word interval;
+    if (!sleep_ticks(seconds, rate, &interval)) return seconds;
+    const Word now = mach_value(-3, 0);
+    if (interval > (~0UL) - now) return seconds;
+    const Word deadline = now + interval;
+    (void)mach_value(-90, deadline);
+    const Word end = mach_value(-3, 0);
+    if (end >= deadline) return 0;
+    if (end <= now) return seconds;
+    // A signal may wake the Mach wait before its deadline. Return the
+    // rounded-up remaining seconds, never a fabricated full success.
+    unsigned low = 1, high = seconds;
+    while (low < high) {
+        const unsigned mid = low + (high - low) / 2;
+        Word span;
+        if (!sleep_ticks(mid, rate, &span) || span >= deadline - end) high = mid;
+        else low = mid + 1;
+    }
+    return low;
+}
+
 static int monotonic(ClockTime *result, long trap) {
     const Word billion = 1000000000UL;
     const Word limit = (~0UL) >> 1;
