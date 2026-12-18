@@ -79,3 +79,46 @@ pass there. The I/O profile can run without the wait feature.
 The guest status is the status printed by the payload launcher; stopping
 QEMU after idle is not a guest failure. Use a separate output image for
 each negative control. Do not track generated outputs.
+
+## Experimental chained binding profile
+
+The separate build admits a main image with chained fixups and up to four
+absolute, independent staged dylibs. Positive library ordinals select one
+declared dependency, with no global symbol search. Chain words must describe
+an ordinary, unauthenticated pointer. The loader validates and plans the
+whole image's fixups before storing any of them. It rejects authenticated
+words outright: it does not erase PAC metadata or synthesize a signature.
+
+    sh ports/kitsune-runtime/build-chains.sh kernel/target/chains
+    cc -shared -fPIC ports/kitsune-runtime/src/chained.c -o kernel/target/chains/libchains.so
+    python3 ports/kitsune-runtime/check_chains_host.py \
+      kernel/target/chains/libchains.so kernel/target/chains
+
+The host check tests the actual decoder with two positive ordinals, a rebase,
+and untouched output on malformed or authenticated input. Before claiming a
+guest result, build separately for each fixture with `KITSUNE_PAYLOAD_DIR`
+and `KITSUNE_PAYLOAD_MAIN=/usr/bin/chain-probe`. For a variant, copy the
+profile rootfs and replace its `usr/bin/chain-probe` with the corresponding
+binary from `variants/`. No Apple code or SDK is needed.
+
+| Fixture | Expected exit | Expected transcript |
+| --- | ---: | --- |
+| Ordinary 64, 64-offset, synthetic USERLAND and USERLAND24 | 42 | chained bindings committed and ordinals and rebase PASS |
+| Malformed page or import ordinal | 74 | invalid chained fixup or unresolved import, no commit or probe marker |
+| Authenticated pointer | 76 | authenticated chained pointer unsupported, no commit or probe marker |
+| Either leaf dependency deleted | 71 | dependency unavailable, no commit or probe marker |
+
+The synthesized USERLAND variants exercise the pointer representation in
+an otherwise baseline arm64 program; they do not validate arm64e execution,
+authenticated fixups, real Apple binaries, dylib chains or graph loading.
+See [chains.json](spec/chains.json) for format and scope details.
+
+## Original libc core
+
+`sh ports/kitsune-runtime/build-libc.sh NEW_OUTPUT_DIRECTORY` builds an optional
+`/usr/bin/libc-core-probe` and independently written `libSystem.B.dylib`.
+It adds memory and string primitives and a bounded, single-context allocator
+backed by real anonymous mappings. See [libc-core.json](spec/libc-core.json)
+for the public contracts, import set and negative controls. It is not a
+complete allocator ABI or general Apple heap behavior, and does not implement
+stdio, locale, pthreads, or an original macOS shell's full dependencies.

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // An intentionally small, fail-closed loader for the SDK-free hello fixture.
 #include "abi.h"
+#ifdef KITSUNE_CHAINS
+#include "chained.h"
+#endif
 typedef unsigned char byte;
 typedef unsigned int u32;
 typedef unsigned long u64;
@@ -10,10 +13,12 @@ enum {
     MH_MAGIC64 = 0xfeedfacfU, CPU_ARM64 = 0x0100000c,
     MAIN = 2, DYLIB = 6, SEGMENT = 0x19, SYMTAB = 2,
     LOAD_DYLIB = 0xc, DYLD_INFO = 0x80000022U, ENTRY = 0x80000028U,
+    WEAK_DYLIB = 0x80000018U, REEXPORT_DYLIB = 0x8000001fU,
+    LAZY_DYLIB = 0x20, UPWARD_DYLIB = 0x80000023U,
     CHAINED = 0x80000034U, R = 1, W = 2, X = 4, PRIVATE_MAP = 2,
     SYS_EXIT = 1, SYS_WRITE = 4, SYS_OPEN = 5, SYS_CLOSE = 6,
     SYS_MMAP = 197, SYS_SEEK = 199, SEEK_END = 2,
-    PAGE = 16384, MAX_VECTOR = 16, MAX_COMMANDS = 128, MAX_SEGMENTS = 12, MAX_LIBRARY = 1048576,
+    PAGE = 16384, MAX_VECTOR = 16, MAX_LIBS = 4, MAX_COMMANDS = 128, MAX_SEGMENTS = 12, MAX_LIBRARY = 1048576,
 };
 
 typedef struct { const byte *at; u64 len; } Span;
@@ -21,8 +26,9 @@ typedef struct { u64 vm, mem, off, len; u32 prot; } Segment;
 typedef struct {
     Segment seg[MAX_SEGMENTS];
     unsigned count, libs;
-    Span path;
+    Span paths[MAX_LIBS];
     u64 entry, text_vm, symoff, nsyms, stroff, strsize, bindoff, bindsize;
+    u64 chainoff, chainsize;
 } Image;
 
 extern i64 ksys(u64, u64, u64, u64, u64, u64, u64);
@@ -91,9 +97,15 @@ static int parse(Span bytes, u32 type, Image *m) {
             if (len<24 || m->entry) return 0;
             m->entry=wide(p+8);
         } else if (tag==LOAD_DYLIB) {
-            if (len<24 || ++m->libs != 1 || word(p+8)<24) return 0;
-            m->path=string_at((Span){p,len},word(p+8));
-            if (!m->path.len || m->path.at[0]!='/') return 0;
+            if (len<24 || m->libs == MAX_LIBS || word(p+8)<24) return 0;
+            Span path=string_at((Span){p,len},word(p+8));
+            if (!path.len || path.len>255 || path.at[0]!='/') return 0;
+            m->paths[m->libs++]=path;
+        } else if (tag==WEAK_DYLIB || tag==REEXPORT_DYLIB
+                   || tag==LAZY_DYLIB || tag==UPWARD_DYLIB) {
+            // These commands participate in ordinal numbering. Ignoring one
+            // would bind a later ordinal against the wrong installed image.
+            return 0;
         } else if (tag==SYMTAB) {
             if (len<24 || m->nsyms) return 0;
             m->symoff=word(p+8); m->nsyms=word(p+12);
@@ -101,7 +113,15 @@ static int parse(Span bytes, u32 type, Image *m) {
         } else if (tag==DYLD_INFO) {
             if (len<48 || m->bindsize || word(p+12) || word(p+28) || word(p+36)) return 0;
             m->bindoff=word(p+16); m->bindsize=word(p+20);
-        } else if (tag==CHAINED) return 0;
+        } else if (tag==CHAINED) {
+#ifdef KITSUNE_CHAINS
+            if (len!=16 || m->chainsize || type!=MAIN) return 0;
+            m->chainoff=word(p+8); m->chainsize=word(p+12);
+            if (!m->chainsize) return 0;
+#else
+            return 0;
+#endif
+        }
         off+=len;
     }
     return off==sz && m->count!=0;
@@ -200,38 +220,28 @@ static int bind(const byte *base, const Image *m, Span file, const Image *d,
     return 0;
 }
 
-__attribute__((noreturn))
-void bootstrap(const byte *base, unsigned argc, char **argv) {
-    // The Kitsune launch ABI stores 32-bit argc in the word after the
-    // Mach header, followed by contiguous NUL-terminated pointer vectors.
-    if (argc > MAX_VECTOR || argv[argc])
-        STOP(70,"invalid startup arguments");
-    for (unsigned i=0; i<argc; i++)
-        if (!argv[i]) STOP(70,"invalid argument vector");
-    char **envp = argv + argc + 1;
-    unsigned envc = 0;
-    while (envc < MAX_VECTOR && envp[envc]) envc++;
-    if (envp[envc]) STOP(70,"invalid environment vector");
-    char **apple = envp + envc + 1;
-    Image m={0}, d={0};
-    if (!parse((Span){base,PAGE},MAIN,&m) || m.libs!=1 || !m.entry)
-        STOP(70,"unsupported main image");
-    const byte *entry=in_main(base,&m,m.entry,4,R|X);
-    if (!entry) STOP(70,"missing main entry");
-    i64 fd=sc(SYS_OPEN,(u64)m.path.at,0,0);
+typedef struct {
+    Span file;
+    Image image;
+    const Segment *text;
+} Library;
+
+static void load_library(Span path, Library *out) {
+    i64 fd=sc(SYS_OPEN,(u64)path.at,0,0);
     if (fd<0) STOP(71,"dependency unavailable");
     i64 len=sc(SYS_SEEK,(u64)fd,0,SEEK_END);
     if (len<32 || len>MAX_LIBRARY) STOP(72,"unsupported library size");
     i64 file_addr=ksys(0,(u64)len,R,PRIVATE_MAP,(u64)fd,0,SYS_MMAP);
     if (file_addr<0) STOP(73,"cannot read dependency");
     Span file={(const byte *)file_addr,(u64)len};
-    if (!parse(file,DYLIB,&d) || d.libs || d.bindsize) STOP(72,"unsupported library");
+    Image *d=&out->image;
+    if (!parse(file,DYLIB,d) || d->libs || d->bindsize || d->chainsize) STOP(72,"unsupported library");
     // This profile accepts PIC segments with identical file/VM offsets.
     // Map the library once, then give text RX and data RW without ever using W+X.
     const Segment *text=0;
     u64 previous_end=0;
-    for (unsigned i=0; i<d.count; i++) {
-        const Segment *segment=&d.seg[i];
+    for (unsigned i=0; i<d->count; i++) {
+        const Segment *segment=&d->seg[i];
         if (segment->vm!=segment->off || segment->off<previous_end ||
             segment->prot & ~(R|W|X) || !(segment->prot&R) ||
             (segment->prot&(W|X))==(W|X) || segment->mem!=segment->len ||
@@ -250,9 +260,82 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
         }
     }
     if (!text) STOP(72,"missing library code");
-    const u64 rx=(u64)file_addr;
     if (sc(SYS_CLOSE,(u64)fd,0,0)<0) STOP(73,"cannot close dependency");
-    if (!bind(base,&m,file,&d,text,(u64)rx)) STOP(74,"unsupported or unresolved imports");
+    out->file=file;
+    out->text=text;
+}
+
+#ifdef KITSUNE_CHAINS
+static u64 chain_export(void *libraries, unsigned ordinal, const byte *name, u64 len, i64 addend) {
+    const Library *lib=(const Library *)libraries + ordinal-1;
+    u64 rx=(u64)lib->file.at;
+    u64 v=exported(lib->file,&lib->image,lib->text,rx,(Span){name,len});
+    u64 to;
+    if (!v) return 0;
+    if (addend<0) {
+        u64 magnitude=0-(u64)addend;
+        if (v<magnitude) return 0;
+        to=v-magnitude;
+    } else if (__builtin_add_overflow(v,(u64)addend,&to)) {
+        return 0;
+    }
+    return to>=rx && fits(lib->text->len,to-rx,1) ? to : 0;
+}
+
+static int bind_chains(const byte *base, const Image *m, Library *libraries) {
+    const byte *blob=in_main(base,m,m->chainoff,m->chainsize,R);
+    if (!blob) return CHAIN_INVALID;
+    ChainSegment segments[MAX_SEGMENTS]={0};
+    for (unsigned i=0;i<m->count;++i) {
+        const Segment *s=&m->seg[i];
+        if (!s->prot) continue;
+        if (s->vm<m->text_vm || s->vm-m->text_vm>67108864
+            || s->mem>67108864 || s->prot&~7U || (s->prot&(W|X))==(W|X))
+            return CHAIN_INVALID;
+        segments[i]=(ChainSegment){s->vm-m->text_vm,s->len,s->mem,s->prot};
+    }
+    ChainInput chain={
+        .blob=blob,.length=m->chainsize,.base=(byte *)base,.preferred_base=m->text_vm,
+        .segments=segments,.segment_count=m->count,.libraries=m->libs,
+        .opaque=libraries,.resolve=chain_export
+    };
+    return chain_apply(&chain);
+}
+#endif
+
+__attribute__((noreturn))
+void bootstrap(const byte *base, unsigned argc, char **argv) {
+    // The Kitsune launch ABI stores 32-bit argc in the word after the
+    // Mach header, followed by contiguous NUL-terminated pointer vectors.
+    if (argc > MAX_VECTOR || argv[argc])
+        STOP(70,"invalid startup arguments");
+    for (unsigned i=0; i<argc; i++)
+        if (!argv[i]) STOP(70,"invalid argument vector");
+    char **envp = argv + argc + 1;
+    unsigned envc = 0;
+    while (envc < MAX_VECTOR && envp[envc]) envc++;
+    if (envp[envc]) STOP(70,"invalid environment vector");
+    char **apple = envp + envc + 1;
+    Image m={0};
+    if (!parse((Span){base,PAGE},MAIN,&m) || !m.entry)
+        STOP(70,"unsupported main image");
+    const byte *entry=in_main(base,&m,m.entry,4,R|X);
+    if (!entry) STOP(70,"missing main entry");
+    Library libraries[MAX_LIBS]={0};
+    if (!m.chainsize && m.libs!=1) STOP(70,"unsupported classic dependency count");
+    if (m.chainsize && m.bindsize) STOP(70,"ambiguous fixup mechanism");
+    for (unsigned i=0;i<m.libs;++i) load_library(m.paths[i],&libraries[i]);
+#ifdef KITSUNE_CHAINS
+    if (m.chainsize) {
+        int result=bind_chains(base,&m,libraries);
+        if (result==CHAIN_AUTH) STOP(76,"authenticated chained pointer unsupported");
+        if (result!=CHAIN_OK) STOP(74,"invalid chained fixup or unresolved import");
+        const char marker[]="kitsune bootstrap: chained bindings committed\n";
+        (void)sc(SYS_WRITE,1,(u64)marker,sizeof(marker)-1);
+    } else
+#endif
+    if (!bind(base,&m,libraries[0].file,&libraries[0].image,libraries[0].text,
+              (u64)libraries[0].file.at)) STOP(74,"unsupported or unresolved imports");
     ((void (*)(int, char **, char **, char **))entry)((int)argc, argv, envp, apple);
     STOP(75,"main returned without exit");
 }

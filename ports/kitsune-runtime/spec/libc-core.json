@@ -1,0 +1,37 @@
+{
+  "license": "MIT OR Apache-2.0",
+  "slice": "single-context-libc-core-v1",
+  "provenance": [
+    "POSIX.1 Issue 8 public C contracts: https://pubs.opengroup.org/onlinepubs/9799919799/functions/memmove.html and https://pubs.opengroup.org/onlinepubs/9799919799/functions/realloc.html",
+    "Apple developer documentation, public additional allocation type argument: https://developer.apple.com/documentation/xcode/adopting-type-aware-memory-allocation",
+    "Kitsune specs/10_syscall_abi.jsonl, specs/11_errno_convention.jsonl and specs/bsd_syscalls_extended.jsonl for raw AArch64 mapping ABI"
+  ],
+  "values": {
+    "RT_SYS_EXIT": 1,
+    "RT_SYS_READ": 3,
+    "RT_SYS_WRITE": 4,
+    "RT_SYS_OPEN": 5,
+    "RT_SYS_CLOSE": 6,
+    "RT_SYS_MPROTECT": 74,
+    "RT_SYS_MUNMAP": 73,
+    "RT_SYS_MMAP": 197,
+    "RT_ENOMEM": 12,
+    "RT_EINVAL": 22,
+    "RT_PROT_RW": 3,
+    "RT_MAP_ANON_PRIVATE": 4098,
+    "RT_MAX_ALLOC": 262144
+  },
+  "contract": {
+    "memory": "memcpy copies a non-overlapping range; memmove also permits overlap. memset stores the low byte, bzero clears. memchr returns first matching byte or NULL; memcmp compares bytes unsigned and promises only the result sign.",
+    "strings": "Byte-based C strings: length excludes terminator; bounded length does not cross n; strcmp/strncmp compare bytes as unsigned; strchr/strrchr may search for the terminator; strncpy pads zero, and bounded copies never promise a terminator if source length is at least n. strlcpy and strlcat return attempted lengths.",
+    "allocation": "Single-context, one anonymous private writable mapping per allocation, maximum 262144 requested bytes; return 16-byte aligned storage. No allocator state shared across address spaces. malloc(0) may return a freeable non-NULL object, and this profile does so when possible. Typed wrappers accept but do not honor type tags.",
+    "reallocation": "NULL reallocates as malloc; resize to zero with a non-NULL input frees and returns NULL (local policy, not a portable C23 claim). Resize allocates first, preserves min(old,new) bytes, and only then releases old. Failed resize leaves old memory intact and reports ENOMEM.",
+    "out_of_scope": "Concurrent allocator or errno TLS, invalid pointers, signal reentrancy, allocator hardening, typed placement, locale, FILE/stdio, full dyld, complete zsh",
+    "unobserved": "These are public and local design contracts, not observations of a particular macOS libSystem binary."
+  },
+  "tests": {
+    "MEM": "Bounded copy, unsigned comparison, first matching byte, and both overlapping directions with guarded neighbors; wrong-move intentionally copies forward for every move.",
+    "STR": "Bounded length, unsigned ordering, first/last occurrence and NUL search, padded copies, strlcpy truncation and strlcat lengths.",
+    "ALLOC": "Anonymous allocation alignment, independent storage and zeroed calloc, resize growth/shrink preservation, ENOMEM preserves old storage, and repeated map/unmap; wrong-realloc intentionally loses the old prefix."
+  }
+}

@@ -37,6 +37,7 @@ def main():
     parser.add_argument("--program", default="/usr/libexec/kitsune-boot-service",
                         help="absolute path in the guest; overlay non-default binaries separately")
     parser.add_argument("--retries", type=int, choices=range(4), default=0)
+    parser.add_argument("--background", action="store_true", help="include a cooperating resident background job")
     parser.add_argument("--job-test", choices=("fail-first", "always-fail"))
     args = parser.parse_args()
     if re.fullmatch(r"/[A-Za-z0-9._/\-]{1,62}", args.program) is None:
@@ -56,12 +57,17 @@ def main():
     config = root / "private/etc/kitsune/launchd.conf"
     config.write_bytes(b"KITSUNE-LAUNCHD/1\nperiod_ms=" +
                        (b"0" if args.fault == "config" else b"50") +
-                       f"\nprogram={args.program}\nretries={args.retries}\n".encode("ascii"))
+                       f"\nprogram={args.program}\nretries={args.retries}\n".encode("ascii") +
+                       (b"background=/usr/libexec/kitsune-background\n" if args.background else b""))
     image = compile_static(out, "launchd", "_launchd")
     if args.fault != "missing-job" and args.program == "/usr/libexec/kitsune-boot-service":
         flags = {"fail-first": ("-DFAIL_FIRST",), "always-fail": ("-DALWAYS_FAIL",)}.get(args.job_test, ())
         job = compile_static(out, "boot_service", "_boot_service", flags)
         shutil.copyfile(job, root / "usr/libexec/kitsune-boot-service")
+
+    if args.background:
+        background = compile_static(out, "background_service", "_background_service")
+        shutil.copyfile(background, root / "usr/libexec/kitsune-background")
 
     if args.fault in ("missing-init", "bad-init"):
         # Distinct path so a wrong fallback would be observable in the trace.

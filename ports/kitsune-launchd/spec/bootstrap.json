@@ -11,6 +11,7 @@
     "After kernel diagnostics and successful binary mapping, the kernel installs PID 1 with parent PID 0 and real/effective UID and GID 0, then enters EL0.",
     "The process validates its identity and verifies that no child is available; ECHILD leaves the supplied status cell unchanged.",
     "The process opens and reads its project-owned boot configuration through /etc, validates the version, timer period and selected job path.",
+    "When configured, create a separate background job first. A background that is no longer live before readiness or during monitoring causes explicit init failure; do not confuse its wait status with the startup job.",
     "Start one configured static service via posix_spawn entry 244; blocking wait4 observes and reaps its real completion. Report readiness only if the child exits normally with code zero.",
     "Optional local retry policy restarts a reaped unsuccessful job after a hardware-backed delay; no overlapping instances. At most retries additional attempts, and never retry success.",
     "Readiness is printed only after a successful observed deadline. A second observed deadline demonstrates liveness; the process remains resident and waits without a userspace spin loop."
@@ -21,10 +22,13 @@
     "format": "KITSUNE-LAUNCHD/1\\nperiod_ms=<decimal>\\nprogram=<absolute guest path>\\n",
     "minimum_period_ms": 20,
     "maximum_period_ms": 1000,
-    "maximum_bytes": 128,
+    "maximum_bytes": 192,
     "maximum_program_bytes": 63,
-    "optional_final_line": "retries=<single digit 0 to 3>\\n (default zero)",
-    "status_restart_policy": "retry a nonzero completed wait word only, not failing spawn/wait; child argv unchanged, env gets KITSUNE_ATTEMPT=<1-based decimal>"
+    "status_restart_policy": "retry a nonzero completed wait word only, not failing spawn/wait; child argv unchanged, env gets KITSUNE_ATTEMPT=<1-based decimal>",
+    "optional_fields": [
+      "retries=<single digit 0 to 3>\\n (default zero)",
+      "background=<absolute guest path>\\n (default none)"
+    ]
   },
   "failures": {
     "missing_init": "build refuses the missing selected node; no fallback",
@@ -32,7 +36,8 @@
     "identity": "guest exit 90 without readiness",
     "config": "guest exit 91 without readiness",
     "timer": "guest exit 92 without readiness on first wait failure",
-    "job": "guest exit 93 if the configured service cannot be started or does not exit normally with code zero"
+    "job": "guest exit 93 if the configured service cannot be started or does not exit normally with code zero",
+    "background": "guest exit 94 if the background job cannot start or stops early"
   },
   "unobserved": [
     "Apple launchd process internals, job format and compatibility behavior",
