@@ -1,25 +1,57 @@
-<img src="assets/kitsune-logo.png" alt="Kitsune logo" width="128">
+<p align="center">
+  <img src="assets/kitsune-logo.png" alt="Kitsune logo" width="160">
+</p>
 
-# Kitsune
+<h1 align="center">Kitsune</h1>
 
-Kitsune is a clean-room AArch64 kernel written in Rust that runs Mach-O binaries
-and aims for Darwin userland compatibility.
+<p align="center">
+  An experimental Rust kernel for running Darwin userland on AArch64.
+</p>
+
+<p align="center">
+  <a href="#project-status">Project status</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="kernel/README.md">Kernel docs</a> ·
+  <a href="#clean-room-boundary">Clean-room design</a>
+</p>
 
 > [!IMPORTANT]
-> Kitsune is an experimental project.
+> Kitsune is an experimental project. It runs selected Mach-O binaries, but it
+> does not yet provide a complete macOS environment.
 
-It loads universal and arm64e images, provides the dynamic-linker launch ABI,
-and emulates selected instructions not supported by the host CPU. See
-[the kernel documentation](kernel/README.md) for implementation status and QEMU
-instructions.
+## Project status
 
-## License
+Kitsune is an independent, clean-room kernel written in Rust. It aims to run
+Darwin userland programs by implementing the interfaces they expect from the
+kernel.
 
-**License for future releases: TBD.** See [NOTICE](NOTICE) for project provenance
-and trademark information.
+- **Mach-O execution:** Loads AArch64 executables in user mode (EL0), including
+  images packaged as universal binaries and arm64e images.
+- **Darwin interfaces:** Implements parts of the BSD syscall and Mach trap
+  interfaces, fixed user-space pages, and the dynamic-linker launch ABI.
+- **CPU compatibility:** Emulates selected instructions that the host CPU does
+  not support.
 
-Clean-room boundary
--------------------
+See the [kernel documentation](kernel/README.md) for implemented milestones,
+test results, and known limits.
+
+## Quick start
+
+Install Rust with the `aarch64-unknown-none` target and QEMU with
+`qemu-system-aarch64`. From the repository root:
+
+```sh
+rustup target add aarch64-unknown-none
+cd kernel
+cargo build --release
+qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
+  -kernel target/aarch64-unknown-none/release/kitsune-kernel
+```
+
+The default build runs embedded tests and reports the results on the serial
+console. See the [QEMU notes](kernel/README.md#run) for details.
+
+## Clean-room boundary
 
 `specs/` holds the objective specification the kernel is built from: encodings,
 layouts, constants, ordering rules and return conventions, each marked with its
@@ -30,21 +62,19 @@ Components that carry their own licence — a dynamic linker, a C library, a
 service manager — are built in a separate repository and are not part of this
 tree. An image that combines them must carry their notices separately.
 
-`scripts/license_guard.sh` fails the tree if third-party notice or licence
-boilerplate appears in a tracked file, or if a vendor reference tree becomes
-tracked. Run it from the repository root:
+See [`scripts/license_guard.sh`](scripts/license_guard.sh) for the repository's
+license-notice and reference-tree checks.
 
-    sh scripts/license_guard.sh
+## Repository layout
 
-Layout
-------
+| Path | Contents |
+| --- | --- |
+| [`kernel/`](kernel/) | Kernel source, build configuration, and implementation notes |
+| [`specs/`](specs/) | Interface specifications and provenance |
+| [`scripts/`](scripts/) | Repository checks |
+| [`mcp/`](mcp/), [`prompts/`](prompts/) | Development tooling |
 
-| path | contents |
-|---|---|
-| `kernel/` | the kernel (`cargo build --release` for `aarch64-unknown-none`) |
-| `specs/` | the specification the kernel is generated and checked against |
-| `scripts/` | repository checks |
-| `mcp/`, `prompts/` | tooling for the development pipeline |
+## License
 
-`kernel/README.md` describes what is implemented, how to build it and how to run
-it under QEMU.
+**License for future releases: TBD.** See [NOTICE](NOTICE) for project provenance
+and trademark information.
