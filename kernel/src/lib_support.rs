@@ -403,6 +403,7 @@ fn idle_loop() -> ! {
 
 #[panic_handler]
 pub fn panic_handler_impl(info: &PanicInfo) -> ! {
+    crate::drivers::uart::set_kernel_logs(true);
     // Best-effort console output; interrupts are already off in the kernel.
     let mut w = uart::console();
     let _ = writeln!(w);

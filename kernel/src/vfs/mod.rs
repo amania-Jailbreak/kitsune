@@ -319,24 +319,30 @@ fn set_pipe_status(fd: i32, flags: u64) -> Result<(), i32> {
     Ok(())
 }
 
-// The parked reader's fd cannot close or change identity while its sole
+// The parked caller's fd cannot close or change identity while its sole
 // context is saved. Its reference keeps the FIFO slot from being recycled.
 #[derive(Clone, Copy)]
-pub(crate) struct ParkedPipeRead(usize);
+pub(crate) struct ParkedPipe(pipe::End);
 
-impl ParkedPipeRead {
-    pub(crate) fn for_fd(fd: i32) -> Option<Self> {
+impl ParkedPipe {
+    pub(crate) fn for_fd(fd: i32, write: bool) -> Option<Self> {
         let end = table()[index_of(fd)?].pipe?;
-        (!end.writer).then_some(Self(end.slot))
+        (end.writer == write).then_some(Self(end))
     }
 
-    pub(crate) fn ready(self) -> bool { pipe::readable(self.0) }
+    pub(crate) fn ready(self, len: u64) -> bool {
+        let end = self.0;
+        if end.writer { pipe::writable(end.slot, len) } else { pipe::readable(end.slot) }
+    }
 
-    pub(crate) fn has_writer_in(self, slot: usize) -> bool {
+    pub(crate) fn writing(self) -> bool { self.0.writer }
+
+    pub(crate) fn has_peer_in(self, slot: usize) -> bool {
         let entries = unsafe { &(*core::ptr::addr_of!(FDS))[slot] };
         let files = table();
         entries.iter().filter_map(|d| d.description)
-            .any(|id| files[id].pipe.is_some_and(|end| end.slot == self.0 && end.writer))
+            .any(|id| files[id].pipe.is_some_and(|end|
+                end.slot == self.0.slot && end.writer != self.0.writer))
     }
 }
 

@@ -12,9 +12,10 @@ use crate::exec::{process_image, space};
 use crate::mm::{uaccess::{self, Access}, vm};
 
 use super::{apply_result, proc, SyscallResult};
+use super::rusage::{self, Usage};
 
-const MAX_VECTOR: usize = 8;
-const MAX_ARG: usize = 128;
+const MAX_VECTOR: usize = crate::exec::stack::MAX_VEC;
+const ARG_BYTES: usize = crate::exec::stack::EXEC_ARG_BYTES;
 
 #[derive(Clone, Copy)]
 struct Context {
@@ -28,6 +29,7 @@ struct Context {
 struct Wait {
     selector: i32,
     status: u64,
+    rusage: u64,
 }
 impl Wait {
     fn matches(self, pid: i32) -> bool { self.selector == -1 || self.selector == pid }
@@ -38,25 +40,39 @@ enum Phase {
     Empty,
     Runnable(Context),
     Sleeping(Context, u64),
+    Pipe(Context, PipeIo),
     Running,
     Exited(u32),
 }
 
 #[derive(Clone, Copy)]
-struct Job { pid: i32, phase: Phase }
-const EMPTY: Job = Job { pid: 0, phase: Phase::Empty };
-const CHILDREN: usize = space::LAST_CHILD - space::FIRST_CHILD + 1;
+struct Job { pid: i32, phase: Phase, usage: Usage, pgid: i32, execed: bool }
+const EMPTY: Job = Job { pid: 0, phase: Phase::Empty, usage: Usage::ZERO, pgid: 0, execed: false };
+pub(super) const CHILDREN: usize = space::LAST_CHILD - space::FIRST_CHILD + 1;
 fn slot(index: usize) -> usize { index + space::FIRST_CHILD }
 
 #[derive(Clone, Copy)]
 enum Continuation {
     Wait(Wait),
+    Signal,
     Clock(u64),
-    PipeRead(PipeRead),
+    Pipe(PipeIo),
 }
 
 #[derive(Clone, Copy)]
-struct PipeRead { pipe: crate::vfs::ParkedPipeRead, fd: i32, addr: u64, len: u64 }
+struct PipeIo { pipe: crate::vfs::ParkedPipe, fd: i32, addr: u64, len: u64 }
+
+impl PipeIo {
+    fn ready(self) -> bool { self.pipe.ready(self.len) }
+
+    fn finish(self) -> SyscallResult {
+        if self.pipe.writing() {
+            crate::vfs::ops::write_file(self.fd, self.addr, self.len)
+        } else {
+            crate::vfs::ops::read_file(self.fd, self.addr, self.len)
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Parent {
@@ -68,9 +84,20 @@ struct Parent {
 enum Request {
     Parent(Continuation),
     ChildSleep(u64),
+    ChildPipe(PipeIo),
+}
+
+#[derive(Clone, Copy)]
+struct Owner { pid: i32, ordinary: bool }
+
+enum Meter {
+    Off,
+    User { at: usize, start: u64 },
+    Kernel { at: usize, since: Option<u64> },
 }
 
 struct State {
+    owner: Option<Owner>,
     jobs: [Job; CHILDREN],
     active: Option<usize>,
     parent: Option<Parent>,
@@ -80,9 +107,12 @@ struct State {
     fork_return: Option<(usize, i32)>,
     exec_return: Option<ArmSavedState64>,
     end: Option<u32>,
+    meter: Meter,
+    collected: Usage,
 }
 
 static mut STATE: State = State {
+    owner: None,
     jobs: [EMPTY; CHILDREN],
     active: None,
     parent: None,
@@ -92,6 +122,8 @@ static mut STATE: State = State {
     fork_return: None,
     exec_return: None,
     end: None,
+    meter: Meter::Off,
+    collected: Usage::ZERO,
 };
 
 // Single boot CPU. IRQs can acknowledge the timer while we sleep but cannot
@@ -101,12 +133,184 @@ fn state() -> &'static mut State {
 }
 
 pub(super) fn deferred_wait() -> bool {
-    matches!(state().request, Some(Request::Parent(Continuation::Wait(_) | Continuation::PipeRead(_))))
+    matches!(state().request, Some(Request::Parent(Continuation::Wait(_) | Continuation::Pipe(_) | Continuation::Signal) | Request::ChildPipe(_)))
+}
+pub(super) fn park_for_signal() -> bool {
+    let st = state();
+    if st.active.is_some() || st.owner.is_none()
+        || !st.jobs.iter().any(|j| matches!(j.phase, Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Pipe(_, _)))
+    { return false; }
+    st.request = Some(Request::Parent(Continuation::Signal));
+    true
+}
+
+pub(crate) fn supervising() -> bool { state().owner.is_some() }
+
+pub(super) fn owner_pid() -> Option<i32> { state().owner.map(|o| o.pid) }
+
+pub(super) fn has_child(pid: i32) -> bool {
+    pid > 0 && state().owner.is_some()
+        && state().jobs.iter().any(|j| j.pid == pid && !matches!(j.phase, Phase::Empty))
+}
+
+/// The loader owns this lifetime, and calls it only in root slot zero.
+pub(crate) unsafe fn begin_session(pid: i32, ordinary: bool) {
+    assert!(!supervising() && space::current() == 0 && pid > 0);
+    let st = state();
+    st.owner = Some(Owner { pid, ordinary });
+    st.next_pid = pid.checked_add(1).expect("supervisor PID exhausted");
 }
 
 pub(super) fn running_pid() -> Option<i32> {
     let st = state();
     st.active.map(|at| st.jobs[at].pid)
+}
+pub(super) fn ordinary_signal_slot() -> Option<usize> {
+    let st = state();
+    if st.owner.is_some_and(|o| o.ordinary) { st.active } else { None }
+}
+
+fn live_job(j: &Job) -> bool { !matches!(j.phase, Phase::Empty | Phase::Exited(_)) }
+
+pub(super) fn ordinary_group() -> Option<i32> {
+    let st = state();
+    let owner = st.owner.filter(|o| o.ordinary)?;
+    Some(st.active.map_or(owner.pid, |i| st.jobs[i].pgid))
+}
+pub(super) fn ordinary_session() -> Option<i32> {
+    state().owner.filter(|o| o.ordinary).map(|o| o.pid)
+}
+pub(super) fn ordinary_group_exists(group: i32) -> bool {
+    let st = state();
+    st.owner.is_some_and(|o| o.ordinary && (o.pid == group
+        || st.jobs.iter().any(|j| live_job(j) && j.pgid == group)))
+}
+
+/// Input from the controlling serial device, not a user-supplied PID.
+pub(super) fn interrupt_foreground(sid: i32, group: i32) -> bool {
+    if ordinary_session() != Some(sid) { return false; }
+    let caller = state().active;
+    let mut interrupt_read = false;
+    if sid == group {
+        if caller.is_none() { interrupt_read = super::signals::terminal_interrupt(); }
+        else { super::signals::terminal_interrupt_owner(); }
+    }
+    for at in 0..CHILDREN {
+        let j = state().jobs[at];
+        if j.pgid != group || !live_job(&j) { continue; }
+        let (ready, terminates) = super::signals::terminal_interrupt_child(at);
+        if caller == Some(at) {
+            interrupt_read = ready;
+        } else if terminates {
+            unsafe { assert!(space::retire_child(slot(at)), "foreground child address space lost"); }
+            state().jobs[at].phase = Phase::Exited(status_word::signalled(2));
+            super::signals::child_exited();
+        }
+    }
+    interrupt_read
+}
+
+pub(super) fn set_ordinary_group(pid: i32, group: i32) -> Result<(), i32> {
+    let st = state();
+    let root = st.owner.filter(|o| o.ordinary).ok_or(errno::ENOTSUP)?.pid;
+    let current = st.active.map_or(root, |i| st.jobs[i].pid);
+    let pid = if pid == 0 { current } else { pid };
+    if group < 0 { return Err(errno::EINVAL); }
+    if pid == root { return Err(if current == root { errno::EPERM } else { errno::ESRCH }); }
+    if current != root && pid != current { return Err(errno::ESRCH); }
+    let at = st.jobs.iter().position(|j| j.pid == pid && live_job(j)).ok_or(errno::ESRCH)?;
+    if current != pid && st.jobs[at].execed { return Err(errno::EACCES); }
+    let group = if group == 0 { pid } else { group };
+    if group != root && group != pid
+        && !st.jobs.iter().any(|j| live_job(j) && j.pgid == group)
+    { return Err(errno::EPERM); }
+    st.jobs[at].pgid = group;
+    Ok(())
+}
+
+/// The ordinary supervisor may send unmaskable SIGKILL to its own group
+/// members. Signal zero checks live membership without mutating it.
+pub(super) fn kill_ordinary_group(selector: i32, signal: i32) -> SyscallResult {
+    let Some(caller_group) = ordinary_group() else { return SyscallResult::err(errno::ENOTSUP); };
+    if !(0..=31).contains(&signal) { return SyscallResult::err(errno::EINVAL); }
+    if selector == -1 { return SyscallResult::err(errno::ENOTSUP); }
+    let Some(group) = (if selector == 0 { Some(caller_group) } else { selector.checked_neg() }) else {
+        return SyscallResult::err(errno::ESRCH);
+    };
+    let st = state();
+    let root = st.owner.unwrap().pid;
+    let hits: [bool; CHILDREN] = core::array::from_fn(|at| {
+        let j = &st.jobs[at];
+        live_job(j) && j.pgid == group
+    });
+    if group != root && !hits.iter().any(|&hit| hit) { return SyscallResult::err(errno::ESRCH); }
+    if signal == 0 { return SyscallResult::ok(0); }
+    if st.active.is_some() || signal != 9 { return SyscallResult::err(errno::ENOTSUP); }
+    for (at, hit) in hits.into_iter().enumerate() {
+        if !hit { continue; }
+        unsafe { assert!(space::retire_child(slot(at)), "group signalled child root lost"); }
+        state().jobs[at].phase = Phase::Exited(status_word::signalled(signal));
+        super::signals::child_exited();
+    }
+    if group == root { return super::signals::raise(root, signal); }
+    SyscallResult::ok(0)
+}
+pub(crate) fn has_running_child() -> bool { running_pid().is_some() }
+
+pub(super) fn collected_usage() -> Option<Usage> {
+    let st = state();
+    (st.owner.is_some() && st.active.is_none() && !crate::thread::active()).then_some(st.collected)
+}
+
+/// Read the selected child's CPU totals with elapsed syscall time included.
+pub(super) fn running_usage() -> Option<Usage> {
+    let st = state();
+    let at = st.active?;
+    let mut usage = st.jobs[at].usage;
+    if let Meter::Kernel { at: tracked, since: Some(start) } = st.meter {
+        debug_assert_eq!(at, tracked);
+        usage.system = usage.system.saturating_add(cpu::cntpct_el0().saturating_sub(start));
+    }
+    Some(usage)
+}
+
+/// Stopwatch boundaries of the selected child, always called IRQ-masked on
+/// lower-EL exceptions. Scheduler work and parked waits are outside both spans.
+pub(crate) fn usage_enter_kernel() {
+    let st = state();
+    let Meter::User { at, start } = st.meter else { return; };
+    let now = cpu::cntpct_el0();
+    debug_assert_eq!(st.active, Some(at));
+    st.jobs[at].usage.user = st.jobs[at].usage.user.saturating_add(now.saturating_sub(start));
+    st.meter = Meter::Kernel { at, since: Some(now) };
+}
+
+pub(crate) fn usage_leave_kernel() {
+    usage_pause_kernel();
+    state().meter = Meter::Off;
+}
+
+pub(crate) fn usage_resume_user() {
+    let st = state();
+    st.meter = match st.active {
+        Some(at) => Meter::User { at, start: cpu::cntpct_el0() },
+        None => Meter::Off,
+    };
+}
+
+pub(super) fn usage_pause_kernel() {
+    let st = state();
+    let Meter::Kernel { at, since: Some(start) } = st.meter else { return; };
+    let now = cpu::cntpct_el0();
+    st.jobs[at].usage.system = st.jobs[at].usage.system.saturating_add(now.saturating_sub(start));
+    st.meter = Meter::Kernel { at, since: None };
+}
+
+pub(super) fn usage_unpause_kernel() {
+    let st = state();
+    if let Meter::Kernel { at, since: None } = st.meter {
+        st.meter = Meter::Kernel { at, since: Some(cpu::cntpct_el0()) };
+    }
 }
 
 pub(super) fn record_child_end(word: u32) -> bool {
@@ -123,45 +327,55 @@ pub(super) fn park_for_deadline(deadline: u64) -> bool {
         st.request = Some(Request::ChildSleep(deadline));
         return true;
     }
-    if st.jobs.iter().any(|j| matches!(j.phase, Phase::Runnable(_) | Phase::Sleeping(_, _))) {
+    if st.jobs.iter().any(|j| matches!(j.phase, Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Pipe(_, _))) {
         st.request = Some(Request::Parent(Continuation::Clock(deadline)));
         return true;
     }
     false
 }
 
-fn has_pipe_writer(pipe: crate::vfs::ParkedPipeRead) -> bool {
-    state().jobs.iter().enumerate().any(|(i, job)| {
-        matches!(job.phase, Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Running)
-            && pipe.has_writer_in(slot(i))
-    })
+fn has_pipe_peer(pipe: crate::vfs::ParkedPipe, caller: Option<usize>) -> bool {
+    (caller.is_some() && pipe.has_peer_in(0))
+        || state().jobs.iter().enumerate().any(|(at, job)| {
+            Some(at) != caller
+                && matches!(job.phase, Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Pipe(_, _) | Phase::Running)
+                && pipe.has_peer_in(slot(at))
+        })
 }
 
-pub(super) fn park_pipe_read(pipe: crate::vfs::ParkedPipeRead, fd: i32, addr: u64, len: u64) -> bool {
-    if !proc::is_system_initialization() || state().active.is_some() || crate::thread::active()
-        || !has_pipe_writer(pipe)
-    {
+pub(super) fn park_pipe(pipe: crate::vfs::ParkedPipe, fd: i32, addr: u64, len: u64) -> bool {
+    let caller = state().active;
+    if !supervising() || crate::thread::active() || !has_pipe_peer(pipe, caller) {
         return false;
     }
-    state().request = Some(Request::Parent(Continuation::PipeRead(PipeRead { pipe, fd, addr, len })));
+    let io = PipeIo { pipe, fd, addr, len };
+    state().request = Some(if caller.is_some() { Request::ChildPipe(io) }
+        else { Request::Parent(Continuation::Pipe(io)) });
     true
 }
 
 fn vacant() -> Result<(usize, i32), i32> {
     let st = state();
-    if st.next_pid == i32::MAX { return Err(errno::EAGAIN); }
+    let owner = st.owner.ok_or(errno::ENOTSUP)?;
+    // Preserve the owner kind for domains that carry ordinary signal state.
+    debug_assert_eq!(owner.ordinary, owner.pid == proc::SELF_PID);
+    if st.next_pid == i32::MAX {
+        return Err(errno::EAGAIN);
+    }
     st.jobs.iter().position(|j| matches!(j.phase, Phase::Empty))
         .map(|at| (at, st.next_pid)).ok_or(errno::EAGAIN)
 }
 
-/// Discard a still-owned job when PID 1 itself returns to the kernel.
+/// Discard still-owned children before their root owner is torn down.
 pub(crate) unsafe fn clear_session() {
+    assert!(supervising() && space::current() == 0 && state().active.is_none());
     for at in 0..CHILDREN {
-        if matches!(state().jobs[at].phase, Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Running) {
+        if matches!(state().jobs[at].phase, Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Pipe(_, _) | Phase::Running) {
             assert!(space::retire_child(slot(at)), "owned child address space lost");
         }
     }
     let st = state();
+    st.owner = None;
     st.jobs = [EMPTY; CHILDREN];
     st.active = None;
     st.parent = None;
@@ -171,6 +385,8 @@ pub(crate) unsafe fn clear_session() {
     st.fork_return = None;
     st.exec_return = None;
     st.end = None;
+    st.meter = Meter::Off;
+    st.collected = Usage::ZERO;
 }
 
 fn c_string(addr: u64, out: &mut [u8], too_long: i32) -> Result<usize, i32> {
@@ -189,14 +405,16 @@ fn c_string(addr: u64, out: &mut [u8], too_long: i32) -> Result<usize, i32> {
 }
 
 struct Vector {
-    data: [[u8; MAX_ARG]; MAX_VECTOR],
-    lengths: [usize; MAX_VECTOR],
+    data: [u8; ARG_BYTES],
+    ranges: [(u16, u16); MAX_VECTOR],
+    used: usize,
     count: usize,
 }
 
 impl Vector {
-    fn read(addr: u64) -> Result<Self, i32> {
-        let mut result = Self { data: [[0; MAX_ARG]; MAX_VECTOR], lengths: [0; MAX_VECTOR], count: 0 };
+    fn read(addr: u64, budget: usize) -> Result<Self, i32> {
+        debug_assert!(budget <= ARG_BYTES);
+        let mut result = Self { data: [0; ARG_BYTES], ranges: [(0, 0); MAX_VECTOR], used: 0, count: 0 };
         if addr == 0 {
             return Err(errno::EFAULT);
         }
@@ -215,16 +433,22 @@ impl Vector {
             if i == MAX_VECTOR {
                 return Err(errno::E2BIG);
             }
-            result.lengths[i] = c_string(text, &mut result.data[i], errno::E2BIG)?;
-            core::str::from_utf8(&result.data[i][..result.lengths[i]])
-                .map_err(|_| errno::EINVAL)?;
+            let start = result.used;
+            let length = c_string(text, &mut result.data[start..budget], errno::E2BIG)?;
+            let end = start + length;
+            core::str::from_utf8(&result.data[start..end]).map_err(|_| errno::EINVAL)?;
+            result.ranges[i] = (start as u16, end as u16);
+            result.used = end + 1;
             result.count += 1;
         }
         unreachable!()
     }
 
     fn strings(&self) -> [&str; MAX_VECTOR] {
-        core::array::from_fn(|i| core::str::from_utf8(&self.data[i][..self.lengths[i]]).unwrap())
+        core::array::from_fn(|i| {
+            let (start, end) = self.ranges[i];
+            core::str::from_utf8(&self.data[start as usize..end as usize]).unwrap()
+        })
     }
 }
 
@@ -250,8 +474,8 @@ fn spawn_one(args: &[u64; 8]) -> Result<(), i32> {
     let mut path = [0; crate::vfs::spec::PATH_MAX];
     let name = executable_path(path_addr, &mut path)?;
     let executable = process_image::resolve(name)?;
-    let av = Vector::read(argv)?;
-    let ev = Vector::read(envp)?;
+    let av = Vector::read(argv, ARG_BYTES)?;
+    let ev = Vector::read(envp, ARG_BYTES - av.used)?;
     if av.count == 0 {
         return Err(errno::EINVAL);
     }
@@ -280,7 +504,7 @@ fn spawn_one(args: &[u64; 8]) -> Result<(), i32> {
     };
     let st = state();
     st.next_pid = pid + 1;
-    st.jobs[at] = Job { pid, phase: Phase::Runnable(initial) };
+    st.jobs[at] = Job { pid, phase: Phase::Runnable(initial), usage: Usage::ZERO, pgid: st.owner.unwrap().pid, execed: true };
     Ok(())
 }
 
@@ -305,9 +529,10 @@ fn executable_path(addr: u64, out: &mut [u8]) -> Result<&str, i32> {
 /// Raw Darwin ARM64 fork: successful trap returns PID in x0 in both images,
 /// and x1 differentiates parent (0) and child (1). The libc API is separate.
 pub(super) fn fork(_args: &[u64; 8]) -> SyscallResult {
-    if !proc::is_system_initialization() || running_pid().is_some() || crate::thread::active() {
+    if !supervising() || running_pid().is_some() || crate::thread::active() {
         return SyscallResult::err(errno::ENOTSUP);
     }
+    if super::signals::in_handler() { return SyscallResult::err(errno::ENOTSUP); }
     let (at, pid) = match vacant() {
         Ok(pair) => pair,
         Err(e) => return SyscallResult::err(e),
@@ -328,8 +553,8 @@ fn replace_image(args: &[u64; 8]) -> Result<(), i32> {
     let mut path = [0; crate::vfs::spec::PATH_MAX];
     let name = executable_path(args[0], &mut path)?;
     let executable = process_image::resolve(name)?;
-    let av = Vector::read(args[1])?;
-    let ev = Vector::read(args[2])?;
+    let av = Vector::read(args[1], ARG_BYTES)?;
+    let ev = Vector::read(args[2], ARG_BYTES - av.used)?;
     if av.count == 0 {
         return Err(errno::EINVAL);
     }
@@ -360,12 +585,13 @@ pub(super) fn kill(pid: i32, signal: i32) -> SyscallResult {
     const SIGTERM: i32 = 15;
     const SIGKILL: i32 = 9;
     let owned_termination = signal == SIGTERM || signal == SIGKILL;
+    let owner = owner_pid().expect("kill dispatched outside supervisor");
     if let Some(running) = running_pid() {
-        if pid == 1 && signal == 0 {
+        if pid == owner && signal == 0 {
             return SyscallResult::ok(0);
         }
         if pid != running {
-            return SyscallResult::err(if pid == 1 { errno::ENOTSUP } else { errno::ESRCH });
+            return SyscallResult::err(if pid == owner { errno::ENOTSUP } else { errno::ESRCH });
         }
         if signal == 0 {
             return SyscallResult::ok(0);
@@ -377,19 +603,20 @@ pub(super) fn kill(pid: i32, signal: i32) -> SyscallResult {
         }
         return SyscallResult::err(errno::ENOTSUP);
     }
-    if pid == 1 {
+    if pid == owner {
         return if signal == 0 { SyscallResult::ok(0) } else { SyscallResult::err(errno::ENOTSUP) };
     }
     let Some(at) = state().jobs.iter().position(|j| j.pid == pid) else {
         return SyscallResult::err(errno::ESRCH);
     };
     match state().jobs[at].phase {
-        Phase::Runnable(_) | Phase::Sleeping(_, _) => {
+        Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Pipe(_, _) => {
             if signal == 0 { return SyscallResult::ok(0); }
             if !owned_termination { return SyscallResult::err(errno::ENOTSUP); }
             unsafe { assert!(space::retire_child(slot(at)), "signalled child root lost"); }
             let word = status_word::signalled(signal);
             state().jobs[at].phase = Phase::Exited(word);
+            super::signals::child_exited();
             crate::println!("[child] pid={} terminated: status={:#06x}", pid, word);
             SyscallResult::ok(0)
         }
@@ -398,14 +625,27 @@ pub(super) fn kill(pid: i32, signal: i32) -> SyscallResult {
     }
 }
 
-fn complete_wait(status: u64, at: usize, word: u32) -> SyscallResult {
-    if !write_word(status, word) {
+fn complete_wait(wait: Wait, at: usize, word: u32) -> SyscallResult {
+    let job = state().jobs[at];
+    if (wait.status != 0 && !uaccess::range_has(wait.status, 4, Access::ReadWrite))
+        || (wait.rusage != 0 && !uaccess::range_has(wait.rusage, rusage::SIZE as u64, Access::ReadWrite))
+    {
         return SyscallResult::err(errno::EFAULT);
     }
+    let bytes = if wait.rusage == 0 { None } else {
+        match job.usage.encode() {
+            Some(b) => Some(b),
+            None => return SyscallResult::err(errno::ENOTSUP),
+        }
+    };
+    // No process can run or update mappings between preflight and both copies.
+    if !write_word(wait.status, word)
+        || bytes.is_some_and(|b| unsafe { vm::write_user(wait.rusage, &b) } != Some(b.len()))
+    { return SyscallResult::err(errno::EFAULT); }
     let st = state();
-    let pid = st.jobs[at].pid;
+    st.collected.merge(job.usage);
     st.jobs[at] = EMPTY;
-    SyscallResult::ok(pid as u64)
+    SyscallResult::ok(job.pid as u64)
 }
 
 fn completed(wait: Wait) -> Option<(usize, u32)> {
@@ -416,21 +656,23 @@ fn completed(wait: Wait) -> Option<(usize, u32)> {
 }
 
 fn has_live(wait: Wait) -> bool {
-    state().jobs.iter().any(|job| matches!(job.phase, Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Running) && wait.matches(job.pid))
+    state().jobs.iter().any(|job| matches!(job.phase, Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Pipe(_, _) | Phase::Running) && wait.matches(job.pid))
 }
 
-/// POSIX no-hang and exact ownership for the initial PID 1 process.
+/// No-hang and exact ownership in the current root supervisor domain.
 pub(super) fn wait4(args: &[u64; 8]) -> SyscallResult {
     if running_pid().is_some() { return SyscallResult::err(errno::ECHILD); }
     if crate::thread::active() { return SyscallResult::err(errno::ENOTSUP); }
     let selector = args[0] as i32;
     let options = args[2] as u32;
-    if (selector < 1 && selector != -1) || options & !1 != 0 || args[3] != 0 {
+    // WUNTRACED/WCONTINUED are filters: this scheduler never stops/continues a
+    // child by signal and therefore never manufactures those event statuses.
+    if (selector < 1 && selector != -1) || options & !(1 | 2 | 0x10) != 0 {
         return SyscallResult::err(errno::ENOTSUP);
     }
-    let wait = Wait { selector, status: args[1] };
+    let wait = Wait { selector, status: args[1], rusage: args[3] };
     if let Some((at, word)) = completed(wait) {
-        return complete_wait(wait.status, at, word);
+        return complete_wait(wait, at, word);
     }
     if !has_live(wait) { return SyscallResult::err(errno::ECHILD); }
     if options & 1 == 0 {
@@ -464,7 +706,7 @@ unsafe fn resume_parent(parent: Parent, result: SyscallResult, frame: &mut ArmSa
     state().parent = None;
     restore(parent.context, frame, simd);
     match parent.continuation {
-        Continuation::Wait(_) | Continuation::PipeRead(_) => {
+        Continuation::Wait(_) | Continuation::Pipe(_) | Continuation::Signal => {
             log_wait(frame, result);
             apply_result(frame, result);
         }
@@ -478,15 +720,30 @@ unsafe fn schedule(frame: &mut ArmSavedState64, simd: &mut SimdState) {
         let parent = state().parent.expect("scheduler must have a parked parent");
         let now = cpu::cntpct_el0();
         match parent.continuation {
+            Continuation::Signal => {
+                if super::signals::suspend_ready() {
+                    resume_parent(parent, SyscallResult::err(errno::EINTR), frame, simd);
+                    return;
+                }
+                if !has_live(Wait { selector: -1, status: 0, rusage: 0 }) {
+                    super::signals::cancel_suspend();
+                    resume_parent(parent, SyscallResult::err(errno::ENOTSUP), frame, simd);
+                    return;
+                }
+            }
             Continuation::Wait(wait) => {
                 if let Some((at, word)) = completed(wait) {
                     assert!(space::switch_to(0), "parent address space lost");
-                    let result = complete_wait(wait.status, at, word);
+                    let result = complete_wait(wait, at, word);
                     resume_parent(parent, result, frame, simd);
                     return;
                 }
                 if !has_live(wait) {
                     resume_parent(parent, SyscallResult::err(errno::ECHILD), frame, simd);
+                    return;
+                }
+                if super::signals::child_notice_ready() {
+                    resume_parent(parent, SyscallResult::err(errno::EINTR), frame, simd);
                     return;
                 }
             }
@@ -495,14 +752,18 @@ unsafe fn schedule(frame: &mut ArmSavedState64, simd: &mut SimdState) {
                 return;
             }
             Continuation::Clock(_) => {}
-            Continuation::PipeRead(read) => {
-                if read.pipe.ready() {
+            Continuation::Pipe(read) => {
+                if read.ready() {
                     assert!(space::switch_to(0), "parent address space lost");
-                    let result = crate::vfs::ops::read_file(read.fd, read.addr, read.len);
+                    let result = read.finish();
                     resume_parent(parent, result, frame, simd);
                     return;
                 }
-                if !has_pipe_writer(read.pipe) {
+                if super::signals::child_notice_ready() {
+                    resume_parent(parent, SyscallResult::err(errno::EINTR), frame, simd);
+                    return;
+                }
+                if !has_pipe_peer(read.pipe, None) {
                     resume_parent(parent, SyscallResult::err(errno::ENOTSUP), frame, simd);
                     return;
                 }
@@ -511,7 +772,7 @@ unsafe fn schedule(frame: &mut ArmSavedState64, simd: &mut SimdState) {
 
         let mut earliest = match parent.continuation {
             Continuation::Clock(deadline) => Some(deadline),
-            Continuation::Wait(_) | Continuation::PipeRead(_) => None,
+            Continuation::Wait(_) | Continuation::Pipe(_) | Continuation::Signal => None,
         };
         for at in 0..CHILDREN {
             if let Phase::Sleeping(context, deadline) = state().jobs[at].phase {
@@ -525,20 +786,36 @@ unsafe fn schedule(frame: &mut ArmSavedState64, simd: &mut SimdState) {
 
         for offset in 0..CHILDREN {
             let at = (state().cursor + offset) % CHILDREN;
-            if let Phase::Runnable(context) = state().jobs[at].phase {
-                assert!(space::switch_to(slot(at)), "runnable child address space lost");
-                let st = state();
-                st.active = Some(at);
-                st.jobs[at].phase = Phase::Running;
-                st.cursor = (at + 1) % CHILDREN;
-                restore(context, frame, simd);
-                return;
+            let (context, operation) = match state().jobs[at].phase {
+                Phase::Runnable(context) => (context, None),
+                Phase::Pipe(context, io) if io.ready() => (context, Some((io, true))),
+                Phase::Pipe(context, io) if !has_pipe_peer(io.pipe, Some(at)) => (context, Some((io, false))),
+                _ => continue,
+            };
+            assert!(space::switch_to(slot(at)), "runnable child address space lost");
+            restore(context, frame, simd);
+            if let Some((io, ready)) = operation {
+                let start = cpu::cntpct_el0();
+                let result = if ready { io.finish() } else { SyscallResult::err(errno::ENOTSUP) };
+                let child = &mut state().jobs[at];
+                child.usage.system = child.usage.system.saturating_add(cpu::cntpct_el0().saturating_sub(start));
+                log_wait(frame, result);
+                apply_result(frame, result);
             }
+            let st = state();
+            st.active = Some(at);
+            st.jobs[at].phase = Phase::Running;
+            st.cursor = (at + 1) % CHILDREN;
+            return;
         }
         if !earliest.is_some_and(crate::drivers::virt_irq::wait_until) {
+            if matches!(parent.continuation, Continuation::Signal) { super::signals::cancel_suspend(); }
             let result = match parent.continuation {
                 Continuation::Clock(_) => SyscallResult::ok(crate::ipc::KERN_FAILURE as u64),
-                Continuation::Wait(_) | Continuation::PipeRead(_) => SyscallResult::err(errno::EIO),
+                Continuation::Wait(_) | Continuation::Pipe(_) | Continuation::Signal => {
+                    let blocked = state().jobs.iter().any(|j| matches!(j.phase, Phase::Pipe(_, _)));
+                    SyscallResult::err(if blocked { errno::ENOTSUP } else { errno::EIO })
+                }
             };
             resume_parent(parent, result, frame, simd);
             return;
@@ -558,21 +835,28 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
             let st = state();
             st.active = None;
             st.jobs[at].phase = Phase::Exited(word);
+            super::signals::child_exited();
             crate::println!("[child] pid={} completed status={:#06x}", pid, word);
             schedule(frame, simd);
         }
         return;
     }
     if let Some(initial) = state().exec_return.take() {
+        let st = state();
+        if let Some(at) = st.active { st.jobs[at].execed = true; }
+        super::signals::exec_child();
         restore(Context { frame: initial, simd: SimdState::zeroed(), read_only_tls: 0, writable_tls: 0 }, frame, simd);
-        return;
+        // Close-on-exec can make the parked owner ready. Preserve the new
+        // child's entry frame if we hand control back immediately.
     }
     if let Some((at, pid)) = state().fork_return.take() {
+        super::signals::fork_child(at);
         frame.x[1] = 0;
         let mut initial = capture(frame, simd);
         initial.frame.x[0] = pid as u64;
         initial.frame.x[1] = 1;
-        state().jobs[at] = Job { pid, phase: Phase::Runnable(initial) };
+        let st = state();
+        st.jobs[at] = Job { pid, phase: Phase::Runnable(initial), usage: Usage::ZERO, pgid: st.owner.unwrap().pid, execed: false };
         return;
     }
     match state().request.take() {
@@ -583,9 +867,13 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
             let at = state().active.take().expect("parked child must be active");
             state().jobs[at].phase = Phase::Sleeping(capture(frame, simd), deadline);
         }
+        Some(Request::ChildPipe(io)) => {
+            let at = state().active.take().expect("parked child must be active");
+            state().jobs[at].phase = Phase::Pipe(capture(frame, simd), io);
+        }
         None => {
-            let Some(Parent { continuation: Continuation::PipeRead(read), .. }) = state().parent else { return; };
-            if !read.pipe.ready() && has_pipe_writer(read.pipe) { return; }
+            let Some(Parent { continuation: Continuation::Pipe(read), .. }) = state().parent else { return; };
+            if !read.ready() && has_pipe_peer(read.pipe, None) { return; }
             let at = state().active.take().expect("pipe waiter must have an active child");
             state().jobs[at].phase = Phase::Runnable(capture(frame, simd));
         }
@@ -596,5 +884,8 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
 /// Until IDs, descriptor inheritance and Mach namespaces are fully modeled,
 /// no child operation may reach a global task object of another process.
 pub(super) fn allows_bsd(number: u32) -> bool {
-    matches!(number, 1 | 3..=7 | 12 | 13 | 20 | 24 | 25 | 37 | 39 | 41 | 42 | 43 | 47 | 54 | 58 | 59 | 73 | 74 | 90 | 92 | 188..=190 | super::limits::GETRLIMIT | 196 | 197 | 199 | 202 | 400)
+    if ordinary_signal_slot().is_some() && matches!(number, 46 | 48 | 52 | 81 | 82 | 117 | 184) {
+        return true;
+    }
+    matches!(number, 1 | 3..=7 | 12 | 13 | 20 | 24 | 25 | 33 | 37 | 39 | 41 | 42 | 43 | 47 | 54 | 58 | 59 | 73 | 74 | 90 | 92 | 188..=190 | super::limits::GETRLIMIT | 196 | 197 | 199 | 202 | 400)
 }

@@ -39,7 +39,9 @@ use crate::mm::vma::{self, Vma, VmaKind};
 pub const USRSTACK64: u64 = 0x0000_0001_6fe0_0000;
 
 /// Maximum number of argv/envp/apple entries the builder accepts.
-pub const MAX_VEC: usize = 16;
+pub const MAX_VEC: usize = 48;
+/// Combined exec argv and environment string budget, with terminating NULs.
+pub const EXEC_ARG_BYTES: usize = 4096;
 /// Pages of initial stack used when the image requests none.
 ///
 /// `macho_loader.jsonl/struct/entry_point_command.stacksize_rule` leaves the size
@@ -194,6 +196,12 @@ unsafe fn put_u64(va: u64, v: u64) -> Result<(), StackError> {
 /// Must run at EL1 with the MMU up; the caller owns the address space (call
 /// [`crate::mm::vma::reset`] first for a fresh window).
 pub unsafe fn build(req: &StackRequest) -> Result<StackLayout, StackError> {
+    let argc = req.argv.len();
+    let envc = req.envp.len();
+    let applec = req.apple.len();
+    if argc > MAX_VEC || envc > MAX_VEC || applec >= MAX_VEC {
+        return Err(StackError::Overflow);
+    }
     let (base, top) = geometry(req.stack_pages);
     let pages = ((top - base) / PAGE_SIZE as u64) as usize;
 
@@ -211,9 +219,6 @@ pub unsafe fn build(req: &StackRequest) -> Result<StackLayout, StackError> {
 
     // 2. Size the string area: keyed path first, then padding to a pointer
     //    boundary, then argv strings, env strings and the remaining apple keys.
-    let argc = req.argv.len().min(MAX_VEC);
-    let envc = req.envp.len().min(MAX_VEC);
-    let applec = req.apple.len().min(MAX_VEC - 1);
     let apple_total = applec + 1; // apple[0] is the keyed executable path
 
     let exec_area = EXECUTABLE_PATH_KEY.len() as u64 + cstr_len(req.exec_path.as_bytes());

@@ -4556,6 +4556,16 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
         assert!(staged.iter().any(|node| node.kind == KIND_FILE && node.path == "/sbin/launchd"),
             "{INIT_ENV} requires a staged regular file at /sbin/launchd");
     }
+    const SUPERVISOR_ENV: &str = "KITSUNE_ORDINARY_SUPERVISOR";
+    println!("cargo:rerun-if-env-changed={SUPERVISOR_ENV}");
+    let ordinary_supervisor = match env::var_os(SUPERVISOR_ENV).as_deref() {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(_) => panic!("{SUPERVISOR_ENV}, if specified, must be 1"),
+    };
+    assert!(!ordinary_supervisor || (!boot_init && main.is_some()),
+        "{SUPERVISOR_ENV} requires {MAIN_ENV} and cannot be combined with {INIT_ENV}");
+    out.push_str(&format!("pub const ORDINARY_SUPERVISOR: bool = {ordinary_supervisor};\n"));
     out.push_str(&format!("pub const BOOT_INIT: bool = {boot_init};\n"));
     if let Some(path) = &main {
         assert!(staged.iter().any(|node| node.kind == KIND_FILE && node.path == *path),

@@ -234,3 +234,12 @@ int getrusage(int who,void *output) {
     const Reply r=call(117,(Word)(long)who,(Word)output,0,0);
     return r.failed ? (int)error((int)r.result) : (int)r.result;
 }
+
+// Real BSD wait4 return convention for the standard waiting veneers.
+int wait4(int pid,int *status,int options,void *usage) {
+    Reply r=call(7,(Word)(long)pid,(Word)status,(Word)(unsigned)options,(Word)usage);
+    return r.failed ? (int)error((int)r.result) : (int)r.result;
+}
+int wait3(int *status,int options,void *usage) { return wait4(-1,status,options,usage); }
+int waitpid(int pid,int *status,int options) { return wait4(pid,status,options,0); }
+int wait(int *status) { return wait4(-1,status,0,0); }

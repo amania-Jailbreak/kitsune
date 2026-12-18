@@ -16,6 +16,9 @@ path = "src/main.rs"
 
 [dependencies]
 
+[features]
+quiet-payload = []
+
 [profile.dev]
 panic = "abort"
 

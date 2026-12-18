@@ -119,6 +119,7 @@ pub unsafe extern "C" fn rust_exception_handler(
 ) {
     EXCEPTION_COUNT += 1;
     let lower = origin_is_lower(ExceptionOrigin::from_idx(origin as usize));
+    if lower { crate::syscall::child::usage_enter_kernel(); }
     if matches!(ExceptionKind::from_idx(kind as usize), ExceptionKind::Irq) {
         // The asynchronous path does not interpret ESR or enter the scheduler.
         // Only ordinary lower-EL alarm delivery can replace the saved frame.
@@ -128,15 +129,18 @@ pub unsafe extern "C" fn rust_exception_handler(
             crate::syscall::itimer::poll();
             crate::syscall::signals::on_return(&mut *frame, &mut *simd);
             if !crate::arch::exit_requested() { crate::syscall::itimer::arm_el0(); }
+            crate::syscall::child::usage_leave_kernel();
+            if !crate::arch::exit_requested() { crate::syscall::child::usage_resume_user(); }
         }
         return;
     }
     if lower { crate::syscall::itimer::suspend_el0(); }
     let f = &mut *frame;
     handle_exception(f, kind, origin);
+    if lower { crate::syscall::child::usage_leave_kernel(); }
 
     let origin = ExceptionOrigin::from_idx(origin as usize);
-    if origin_is_lower(origin) && crate::syscall::proc::is_system_initialization() {
+    if lower && crate::syscall::child::supervising() {
         crate::syscall::child::on_exception_return(f, &mut *simd);
     }
     // If no process continuation handled the exit, return to the boot launcher.
@@ -146,6 +150,12 @@ pub unsafe extern "C" fn rust_exception_handler(
     if lower {
         crate::syscall::itimer::poll();
         crate::syscall::signals::on_return(f, &mut *simd);
+        if crate::arch::exit_requested() && crate::syscall::child::has_running_child() {
+            crate::syscall::child::on_exception_return(f, &mut *simd);
+            if !crate::arch::exit_requested() {
+                crate::syscall::signals::on_return(f, &mut *simd);
+            }
+        }
         if !crate::arch::exit_requested() { crate::syscall::itimer::arm_el0(); }
     }
     // A switch is a lower-EL (EL0) event here: the frame of an interrupted kernel
@@ -153,6 +163,7 @@ pub unsafe extern "C" fn rust_exception_handler(
     if origin_is_lower(origin) && crate::thread::active() {
         crate::thread::on_exception_return(f, &mut *simd);
     }
+    if lower && !crate::arch::exit_requested() { crate::syscall::child::usage_resume_user(); }
 }
 
 /// The body of one exception, before the frame goes back to its context.

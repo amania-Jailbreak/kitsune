@@ -57,7 +57,9 @@ fn h_wait(args: &[u64; 8]) -> u64 {
         }
         return KERN_FAILURE as u64;
     }
-    if crate::syscall::proc::is_system_initialization() && super::child::park_for_deadline(deadline) {
+    if (crate::syscall::proc::is_system_initialization() || super::child::running_pid().is_some())
+        && super::child::park_for_deadline(deadline)
+    {
         return KERN_SUCCESS as u64;
     }
     if virt_irq::wait_until(deadline) { KERN_SUCCESS as u64 } else { KERN_FAILURE as u64 }

@@ -60,3 +60,10 @@ unsigned alarm(unsigned seconds) {
     Word remain=(Word)previous.remaining.seconds+(previous.remaining.microseconds!=0);
     return remain>(unsigned)-1 ? (unsigned)-1 : (unsigned)remain;
 }
+
+// The libc veneer takes a pointer; raw #111 receives the 32-bit mask by
+// value. The kernel owns the wait and restoration of the original mask.
+int sigsuspend(const Mask *temporary) {
+    if (!temporary) { *__error()=14; return -1; }
+    return request(111,(Word)*temporary,0,0);
+}

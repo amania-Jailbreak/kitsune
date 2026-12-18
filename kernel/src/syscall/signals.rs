@@ -154,17 +154,49 @@ struct Saved {
 }
 struct Runtime {
     enabled: bool, state: Signals, actions: [Action;32], saved: Option<Saved>, sequence: u64,
+    suspend_restore: Option<u32>,
 }
 impl Runtime {
     const fn new(enabled: bool) -> Self {
-        Self { enabled, state: Signals::new(UNMASKABLE), actions: [EMPTY;32], saved: None, sequence: 0 }
+        Self { enabled, state: Signals::new(UNMASKABLE), actions: [EMPTY;32], saved: None, sequence: 0, suspend_restore: None }
     }
 }
 static mut RUNTIME: Runtime = Runtime::new(false);
+static mut CHILD_RUNTIME: [Runtime; super::child::CHILDREN] =
+    [const { Runtime::new(false) }; super::child::CHILDREN];
 
-fn runtime() -> &'static mut Runtime {
-    // The supported ordinary execution scope runs one user context on one CPU.
+fn owner_runtime() -> &'static mut Runtime {
     unsafe { &mut *core::ptr::addr_of_mut!(RUNTIME) }
+}
+fn child_runtime(at: usize) -> &'static mut Runtime {
+    unsafe { &mut *core::ptr::addr_of_mut!(CHILD_RUNTIME).cast::<Runtime>().add(at) }
+}
+fn runtime() -> &'static mut Runtime {
+    match super::child::ordinary_signal_slot() {
+        Some(at) => child_runtime(at),
+        None => owner_runtime(),
+    }
+}
+pub(super) fn in_handler() -> bool { owner_runtime().saved.is_some() }
+pub(super) fn fork_child(at: usize) {
+    let parent = owner_runtime();
+    let child = child_runtime(at);
+    *child = Runtime::new(parent.enabled);
+    child.state.dispositions = parent.state.dispositions;
+    child.state.blocked = parent.state.blocked;
+    child.actions = parent.actions;
+}
+pub(super) fn exec_child() {
+    let Some(at) = super::child::ordinary_signal_slot() else { return; };
+    let rt = child_runtime(at);
+    for sig in 1..32 {
+        if matches!(rt.state.dispositions[sig], Disposition::Handler { .. }) {
+            rt.state.dispositions[sig] = Disposition::Default;
+            rt.actions[sig] = EMPTY;
+        }
+    }
+    rt.saved = None;
+    rt.suspend_restore = None;
 }
 pub(crate) fn begin_ordinary() {
     *runtime() = Runtime::new(true);
@@ -178,9 +210,13 @@ pub(crate) fn end_ordinary() {
 }
 pub(super) fn active() -> bool {
     runtime().enabled && !proc::is_system_initialization() && !crate::thread::active()
+        && super::child::running_pid().is_none()
 }
 fn allowed() -> Result<(), i32> {
-    if active() { Ok(()) } else { Err(errno::EOPNOTSUPP) }
+    if signal_active() { Ok(()) } else { Err(errno::EOPNOTSUPP) }
+}
+fn signal_active() -> bool {
+    active() || (super::child::ordinary_signal_slot().is_some() && runtime().enabled && !crate::thread::active())
 }
 fn result(r: Result<(), i32>) -> SyscallResult {
     match r { Ok(()) => SyscallResult::ok(0), Err(e) => SyscallResult::err(e) }
@@ -205,6 +241,38 @@ fn executable(p:u64)->bool {
 }
 fn no_job_control(s:u32)->bool { matches!(s,17..=19|21|22) }
 fn default_ignore(s:u32)->bool { matches!(s,16|20|23|28|29) }
+/// Called by the owning scheduler after publishing a completed child. This is
+/// the ordinary parent's runtime even when the child was just executing.
+pub(super) fn child_exited() {
+    let rt = owner_runtime();
+    if !rt.enabled || proc::is_system_initialization() { return; }
+    if matches!(rt.state.disposition(20), Some(Disposition::Handler { .. })) {
+        rt.state.queue(20);
+    }
+}
+pub(super) fn child_notice_ready() -> bool {
+    let rt = owner_runtime();
+    rt.enabled && !proc::is_system_initialization() && rt.saved.is_none()
+        && rt.state.pending & !rt.state.mask() & (1 << 19) != 0
+}
+pub(super) fn suspend_ready() -> bool { owner_runtime().state.ready().is_some() }
+pub(super) fn cancel_suspend() {
+    let rt = owner_runtime();
+    if let Some(old) = rt.suspend_restore.take() {
+        rt.state.change_mask(MaskOp::Replace, old);
+    }
+}
+fn suspend(a: &[u64; 8]) -> SyscallResult {
+    if !active() || !super::child::supervising() || runtime().saved.is_some() {
+        return SyscallResult::err(errno::ENOTSUP);
+    }
+    let rt = runtime();
+    rt.suspend_restore = Some(rt.state.change_mask(MaskOp::Replace, a[0] as u32));
+    if suspend_ready() { return SyscallResult::err(errno::EINTR); }
+    if super::child::park_for_signal() { return SyscallResult::ok(0); }
+    cancel_suspend();
+    SyscallResult::err(errno::ENOTSUP)
+}
 pub(super) fn raise(pid:i32,s:i32)->SyscallResult {
     if pid!=proc::current_pid() { return SyscallResult::err(errno::ESRCH) }
     if s==0 { return SyscallResult::ok(0) }
@@ -219,6 +287,22 @@ pub(super) fn raise(pid:i32,s:i32)->SyscallResult {
 /// Queue a terminal interrupt for the verified ordinary foreground task.
 pub(super) fn terminal_interrupt() -> bool {
     queue_interrupting(2)
+}
+pub(super) fn terminal_interrupt_owner() {
+    let rt = owner_runtime();
+    if rt.enabled { rt.state.queue(2); }
+}
+pub(super) fn terminal_interrupt_child(at: usize) -> (bool, bool) {
+    let rt = child_runtime(at);
+    const BIT: u32 = 1 << 1;
+    let disposition = rt.state.disposition(2);
+    if !rt.enabled || disposition == Some(Disposition::Ignore) { return (false, false); }
+    let ready = rt.state.mask() & BIT == 0 && rt.saved.is_none();
+    rt.state.queue(2);
+    (ready, ready && disposition == Some(Disposition::Default))
+}
+pub(super) fn terminal_ttou_blocked() -> bool {
+    runtime().state.mask() & (1 << 21) != 0
 }
 pub(super) fn alarm_expired() -> bool {
     queue_interrupting(14)
@@ -293,13 +377,14 @@ fn sigreturn(a:&[u64;8])->SyscallResult {
 pub(super) const CALLS: &[Binding]=&[
     Binding{number:46,handler:action},Binding{number:48,handler:mask},
     Binding{number:52,handler:pending},Binding{number:184,handler:sigreturn},
+    Binding{number:111,handler:suspend},
 ];
 fn terminate(s:u32) {
     let word=proc::record_signal(s as i32);
     unsafe { crate::arch::request_user_exit(word as i32); }
 }
 pub(crate) fn on_return(f:&mut ArmSavedState64,v:&mut SimdState) {
-    if !active() {return}
+    if !signal_active() {return}
     let rt=runtime();
     if rt.saved.as_ref().is_some_and(|s|s.returning) {
         let s=rt.saved.take().unwrap();
@@ -325,10 +410,11 @@ pub(crate) fn on_return(f:&mut ArmSavedState64,v:&mut SimdState) {
             if !executable(entry)||!executable(a.trampoline) {terminate(11);return}
             let mut b=[0;FRAME_LEN];
             let stack_mask=rt.state.mask();
+            let resume_mask=rt.suspend_restore.take().unwrap_or(stack_mask);
             // siginfo (104), ucontext (56), machine context (816).
             put32(&mut b,0,s); put32(&mut b,12,proc::current_pid() as u32);
             put32(&mut b,16,proc::uid() as u32);
-            put32(&mut b,108,stack_mask); put64(&mut b,144,816); put64(&mut b,152,addr+160);
+            put32(&mut b,108,resume_mask); put64(&mut b,144,816); put64(&mut b,152,addr+160);
             for i in 0..29 {put64(&mut b,176+8*i,f.x[i]);}
             for (i,w) in [f.fp,f.lr,f.sp,f.pc].into_iter().enumerate(){put64(&mut b,408+8*i,w);}
             put32(&mut b,440,f.cpsr);
@@ -338,7 +424,7 @@ pub(crate) fn on_return(f:&mut ArmSavedState64,v:&mut SimdState) {
             rt.sequence=rt.sequence.wrapping_add(1);
             let token=rt.sequence ^ crate::arch::cpu::cntpct_el0().rotate_left(17) ^ addr;
             let style=1;
-            rt.saved=Some(Saved{frame:*f,simd:*v,addr,token,mask:stack_mask,style,returning:false,bytes:b});
+            rt.saved=Some(Saved{frame:*f,simd:*v,addr,token,mask:resume_mask,style,returning:false,bytes:b});
             rt.state.consume(s);
             if a.flags&RESET!=0 {rt.state.set(s,Disposition::Default);rt.actions[s as usize]=EMPTY;}
             rt.state.change_mask(MaskOp::Block,mask | (1 << (s-1)));

@@ -41,12 +41,14 @@ cc -c "$src/src/zsh_heap.c" -o "$out/obj/zsh-heap.o"
 cc -c "$src/src/zsh_process.S" -o "$out/obj/zsh-process.o"
 cc -c "$src/src/zsh_stdlib.c" -o "$out/obj/zsh-stdlib.o"
 cc -c "$src/src/zsh_getcwd.c" -o "$out/obj/zsh-getcwd.o"
+cc -c "$src/src/zsh_dirent.c" -o "$out/obj/zsh-dirent.o"
 cc -c "$src/src/zsh_exit.c" -o "$out/obj/zsh-exit.o"
 cc -c "$src/src/zsh_passwd.c" -o "$out/obj/zsh-passwd.o"
 cc -c "$src/src/zsh_ttyname.c" -o "$out/obj/zsh-ttyname.o"
 cc -c "$src/src/zsh_signals.c" -o "$out/obj/zsh-signals.o"
 "$CLANG" --target=arm64-apple-macos11 -c "$src/src/zsh_sigtramp.s" -o "$out/obj/zsh-sigtramp.o"
 cc -c "$src/src/zsh_system.c" -o "$out/obj/zsh-system.o"
+cc -c "$src/src/zsh_errors.c" -o "$out/obj/zsh-errors.o"
 cc -c "$src/src/zsh_limits.c" -o "$out/obj/zsh-limits.o"
 cc -c "$src/src/zsh_random.c" -o "$out/obj/zsh-random.o"
 cc -c "$src/src/zsh_format.c" -o "$out/obj/zsh-format.o"
@@ -56,8 +58,8 @@ ld -dylib -install_name /usr/lib/libSystem.B.dylib -o "$out/rootfs/usr/lib/libSy
     "$out/obj/io.o" "$out/obj/libc_core.o" "$out/obj/startup.o" \
     "$out/obj/startup_stdio.o" "$out/obj/startup_terminal.o" \
     "$out/obj/zsh-process.o" "$out/obj/zsh-stdlib.o" "$out/obj/zsh-locale.o" \
-    "$out/obj/zsh-getcwd.o" "$out/obj/zsh-checked.o" "$out/obj/zsh-exit.o" "$out/obj/zsh-system.o" \
-    "$out/obj/zsh-passwd.o" "$out/obj/zsh-signals.o" "$out/obj/zsh-sigtramp.o" "$out/obj/zsh-ttyname.o" "$out/obj/zsh-random.o" "$out/obj/zsh-heap.o" "$out/obj/zsh-limits.o" "$out/obj/zsh-format.o"
+    "$out/obj/zsh-getcwd.o" "$out/obj/zsh-dirent.o" "$out/obj/zsh-checked.o" "$out/obj/zsh-exit.o" "$out/obj/zsh-system.o" \
+    "$out/obj/zsh-passwd.o" "$out/obj/zsh-signals.o" "$out/obj/zsh-sigtramp.o" "$out/obj/zsh-ttyname.o" "$out/obj/zsh-random.o" "$out/obj/zsh-heap.o" "$out/obj/zsh-limits.o" "$out/obj/zsh-format.o" "$out/obj/zsh-errors.o"
 rm "$out/rootfs/usr/bin/libc-startup-probe"
 mkdir -p "$out/rootfs/bin" "$out/rootfs/private/tmp" "$out/rootfs/private/etc" "$out/rootfs/private/var"
 cp -- "$external/bin/zsh" "$out/rootfs/bin/zsh"
