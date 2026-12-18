@@ -1,0 +1,43 @@
+Kitsune
+=======
+
+Copyright 2026 The Kitsune Authors
+
+This product is licensed under the MIT licence or the Apache License,
+Version 2.0, at your option. The full texts are LICENSE-MIT and
+LICENSE-APACHE in this repository.
+
+Clean-room statement
+--------------------
+
+Everything tracked in this repository was written for this project, or derived
+from published documentation under the provenance rules in `specs/README.md`.
+No file here is a copy of, or a translation of, source code from another
+operating system, and no licence text, copyright notice, comment or internal
+identifier from such a source is reproduced here.
+
+The specification files under `specs/` record values, layouts, rules and
+observable behaviour. Where a value was taken from a published interface
+definition it is marked `Defined`; where it came from architecture
+documentation it is marked `Architecture`; where it was measured it is marked
+`Measured`. No record transcribes code.
+
+Third-party components
+----------------------
+
+This repository contains no third-party source code and links against none at
+build time.
+
+Components that carry their own licences — for example a dynamic linker, a C
+library or a service manager ported from another project — are built in a
+separate repository and are not part of this tree. Any distributed image that
+combines this kernel with such components must carry their notices, and this
+file is not a substitute for them.
+
+Trademarks
+----------
+
+Apple, macOS and Darwin are trademarks of Apple Inc. This project is an
+independent implementation and is not affiliated with, endorsed by or
+sponsored by Apple Inc. Those names appear here only to describe what this
+software is compatible with.
