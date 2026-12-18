@@ -122,10 +122,18 @@ fn mount_is_read_only(index: u8) -> bool {
 
 /// The permission bits this backend reports. No row compares them; the record
 /// fixes only how the type is read, and every reader masks with `S_IFMT` first.
-fn permissions(kind: Kind) -> u16 {
-    match kind {
+fn permissions(obj: Obj) -> u16 {
+    match obj.kind {
         Kind::Dir => 0o755,
-        Kind::File => 0o444,
+        Kind::File => {
+            let bits = match obj.loc {
+                Loc::Placed(index) => spec::PLACED.get(index as usize)
+                    .and_then(|node| crate::exec::payload::entry(node.path))
+                    .map(|file| file.execute_bits).unwrap_or(0),
+                _ => 0,
+            };
+            0o444 | bits
+        },
         Kind::Char => 0o666,
         Kind::Link => 0o777,
     }
@@ -133,6 +141,15 @@ fn permissions(kind: Kind) -> u16 {
 
 /// Write the `stat64` of `obj` to `addr`.
 fn publish(addr: u64, obj: Obj) -> SyscallResult {
+    let size = if obj.kind == Kind::Dir { PAGE_SIZE as i64 } else { tree::content_size(obj.loc) as i64 };
+    let dev = if matches!(obj.loc, Loc::DiskRoot | Loc::DiskFile(_)) { 2 } else { 1 };
+    let rdev = if tree::is_tty(obj.loc) { 2 } else if obj.kind == Kind::Char { 1 } else { 0 };
+    publish_stat(addr, dev, obj.kind.file_type() | permissions(obj), tree::nlink(obj.loc),
+                 tree::identity(obj.loc), rdev, size)
+}
+
+fn publish_stat(addr: u64, dev: u32, mode: u16, links: u16, ino: u64, rdev: u32,
+                size: i64) -> SyscallResult {
     if addr == 0 {
         return SyscallResult::err(errno::EFAULT);
     }
@@ -143,21 +160,14 @@ fn publish(addr: u64, obj: Obj) -> SyscallResult {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // A directory's `st_size` is not a content size and must not read as
-    // "empty": this backend reports one page, and no row compares it with the
-    // enumeration.
-    let size: i64 = match obj.kind {
-        Kind::Dir => PAGE_SIZE as i64,
-        _ => tree::content_size(obj.loc) as i64,
-    };
     let st = Stat64 {
-        st_dev: if matches!(obj.loc, Loc::DiskRoot | Loc::DiskFile(_)) { 2 } else { 1 },
-        st_mode: obj.kind.file_type() | permissions(obj.kind),
-        st_nlink: tree::nlink(obj.loc),
-        st_ino: tree::identity(obj.loc),
+        st_dev: dev,
+        st_mode: mode,
+        st_nlink: links,
+        st_ino: ino,
         st_uid: 0,
         st_gid: 0,
-        st_rdev: if tree::is_tty(obj.loc) { 2 } else if obj.kind == Kind::Char { 1 } else { 0 },
+        st_rdev: rdev,
         _pad0: 0,
         // A system without a creation time leaves the field zero rather than
         // inventing one, and this backend reports no time at all.
@@ -267,7 +277,7 @@ fn h_access(args: &[u64; 8]) -> SyscallResult {
     if mode & 2 != 0 && obj.kind != Kind::Char {
         return refuses_change();
     }
-    if mode & 1 != 0 && permissions(obj.kind) & 0o111 == 0 {
+    if mode & 1 != 0 && permissions(obj) & 0o111 == 0 {
         return SyscallResult::err(errno::EACCES);
     }
     if mode != 0 && tree::is_tty(obj.loc) && !crate::drivers::uart::console_present() {
@@ -379,10 +389,10 @@ fn h_fcntl(args: &[u64; 8]) -> SyscallResult {
         if vfs::is_tty(fd) {
             path[..8].copy_from_slice(b"/dev/tty");
         } else {
-            if matches!(fd, 0 | 1 | 2) {
+            if vfs::is_console_endpoint(fd) {
                 return SyscallResult::err(errno::ENOTSUP);
             }
-            let Some(obj) = (if fd >= vfs::FIRST_FD { vfs::object(fd) } else { None }) else {
+            let Some(obj) = vfs::object(fd) else {
                 return SyscallResult::err(errno::EBADF);
             };
             if tree::is_tty(obj.loc) {
@@ -406,6 +416,7 @@ fn h_fcntl(args: &[u64; 8]) -> SyscallResult {
         1 => vfs::descriptor_flags(fd).map(u64::from),
         2 => vfs::set_descriptor_flags(fd, args[2] as u32).map(|()| 0),
         3 => vfs::status_flags(fd).map(u64::from),
+        4 => vfs::set_pipe_status(fd, args[2]).map(|()| 0),
         _ => match vfs::descriptor_flags(fd) {
             Ok(_) => Err(errno::ENOTSUP),
             Err(e) => Err(e),
@@ -705,7 +716,9 @@ fn h_lstat(args: &[u64; 8]) -> SyscallResult {
 }
 
 fn h_fstat(args: &[u64; 8]) -> SyscallResult {
-    if vfs::is_pipe(args[0] as i32) { return SyscallResult::err(errno::ENOTSUP); }
+    if let Some((ino, queued)) = vfs::pipe_metadata(args[0] as i32) {
+        return publish_stat(args[1], 3, spec::S_IFIFO | 0o600, 0, ino, 0, queued);
+    }
     match vfs::object(args[0] as i32) {
         Some(obj) => publish(args[1], obj),
         None => SyscallResult::err(errno::EBADF),
@@ -1116,7 +1129,7 @@ fn h_flush(_args: &[u64; 8]) -> SyscallResult {
 /// object has nothing to write back.
 fn h_fsync(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
-    if matches!(fd, 0 | 1 | 2) {
+    if vfs::is_console_endpoint(fd) {
         // The console descriptors have nothing to flush either.
         return SyscallResult::ok(0);
     }

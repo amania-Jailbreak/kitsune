@@ -4421,6 +4421,8 @@ struct StagedPayload {
     kind: u8,
     /// Generated file name for regular data only.
     staged: String,
+    /// Original regular-file executable mode bits only (the mount is read-only).
+    execute_bits: u16,
     /// Literal target for a symbolic link only.
     target: Vec<u8>,
 }
@@ -4479,7 +4481,16 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
                 let path = format!("/{}", file.strip_prefix(&root).unwrap().to_str().unwrap());
                 let mut name = String::new();
                 let mut target = Vec::new();
+                let mut execute_bits = 0;
                 if kind == KIND_FILE {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let metadata = fs::symlink_metadata(&file)
+                            .unwrap_or_else(|e| panic!("stat {}: {e}", file.display()));
+                        assert!(metadata.is_file(), "file kind changed while staging {}", file.display());
+                        execute_bits = (metadata.permissions().mode() & 0o111) as u16;
+                    }
                     let bytes = fs::read(&file)
                         .unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
                     name = format!("{index:04}.bin");
@@ -4491,7 +4502,7 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
                         .unwrap_or_else(|e| panic!("read payload link {}: {e}", file.display()))
                         .as_os_str().as_encoded_bytes().to_vec();
                 }
-                staged.push(StagedPayload { path, kind, staged: name, target });
+                staged.push(StagedPayload { path, kind, staged: name, execute_bits, target });
             }
         } else {
             println!(
@@ -4508,6 +4519,7 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
         "/// One file of the external payload tree, addressed by its virtual path.\n\
          pub struct PayloadFile {\n\
          \x20   pub path: &'static str,\n\
+         \x20   pub execute_bits: u16,\n\
          \x20   pub data: &'static [u8],\n\
          }\n\n",
     );
@@ -4520,8 +4532,8 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
         for file in staged.iter().filter(|node| node.kind == KIND_FILE) {
             let escaped = &file.path;
             out.push_str(&format!(
-                "    PayloadFile {{ path: {escaped:?}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/payload_bundle/{}\")) }},\n",
-                file.staged
+                "    PayloadFile {{ path: {escaped:?}, execute_bits: {}, data: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/payload_bundle/{}\")) }},\n",
+                file.execute_bits, file.staged
             ));
         }
         out.push_str("];\n");

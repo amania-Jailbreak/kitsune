@@ -50,18 +50,19 @@ pub const LINK_DEPTH: u32 = 32;
 /// One open object.
 #[derive(Clone, Copy)]
 struct Open {
-    refs: u8,
+    refs: u16,
     obj: Obj,
     pos: u64,
     index: u32,
     status: u32,
     pipe: Option<pipe::End>,
+    console: bool,
 }
 
 const VACANT: Open = Open {
     refs: 0,
     obj: Obj { kind: Kind::Dir, loc: tree::ROOT },
-    pos: 0, index: 0, status: 0, pipe: None,
+    pos: 0, index: 0, status: 0, pipe: None, console: false,
 };
 
 #[derive(Clone, Copy)]
@@ -74,19 +75,65 @@ const CLOSED: Descriptor = Descriptor { description: None, flags: 0 };
 use crate::exec::space;
 
 // The boot CPU accesses these per-process tables with IRQs masked.
-static mut FILES: [[Open; MAX_FDS]; space::COUNT] = [[VACANT; MAX_FDS]; space::COUNT];
-static mut FDS: [[Descriptor; MAX_FDS]; space::COUNT] = [[CLOSED; MAX_FDS]; space::COUNT];
+const FDS_PER_SPACE: usize = FIRST_FD as usize + MAX_FDS;
+const DESCRIPTIONS: usize = FDS_PER_SPACE * space::COUNT;
+const _: () = assert!(DESCRIPTIONS <= u16::MAX as usize);
+// Descriptor references survive process switching; flags and fd numbers are
+// still stored separately per address-space slot.
+static mut FILES: [Open; DESCRIPTIONS] = [VACANT; DESCRIPTIONS];
+static mut FDS: [[Descriptor; FDS_PER_SPACE]; space::COUNT] = [[CLOSED; FDS_PER_SPACE]; space::COUNT];
 static mut WORKING_DIRS: [Loc; space::COUNT] = [tree::ROOT; space::COUNT];
 
-fn table() -> &'static mut [Open; MAX_FDS] {
-    unsafe { &mut (*core::ptr::addr_of_mut!(FILES))[space::current()] }
+fn table() -> &'static mut [Open; DESCRIPTIONS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(FILES) }
 }
-fn fds() -> &'static mut [Descriptor; MAX_FDS] {
-    unsafe { &mut (*core::ptr::addr_of_mut!(FDS))[space::current()] }
+static mut FD_INITIALIZED: [bool; space::COUNT] = [false; space::COUNT];
+fn fds() -> &'static mut [Descriptor; FDS_PER_SPACE] {
+    let slot = space::current();
+    unsafe {
+        let initialized = &mut (*core::ptr::addr_of_mut!(FD_INITIALIZED))[slot];
+        let descriptors = &mut (*core::ptr::addr_of_mut!(FDS))[slot];
+        if !*initialized {
+            let files = table();
+            for (n, d) in descriptors.iter_mut().take(FIRST_FD as usize).enumerate() {
+                // Each supported descriptor slot corresponds to at most one
+                // live description; this unopened map leaves three vacancies.
+                let id = files.iter().position(|o| o.refs == 0).expect("console OFD capacity");
+                files[id] = Open { refs: 1, status: u32::from(n != 0), console: true, ..VACANT };
+                *d = Descriptor {
+                    description: Some(id), flags: crate::abi::contract::console::OPEN_FLAGS as u32,
+                };
+            }
+            *initialized = true;
+        }
+        descriptors
+    }
 }
 
-pub(crate) fn has_extra_descriptors() -> bool {
-    fds().iter().any(|slot| slot.description.is_some())
+/// A free VM slot must have no outstanding descriptor references.
+pub(crate) fn descriptor_slot_empty(slot: usize) -> bool {
+    unsafe { (*core::ptr::addr_of!(FDS))[slot].iter().all(|d| d.description.is_none()) }
+}
+
+/// Copy the parent fd map after memory cloning succeeds. No allocation is
+/// necessary: a child inherits open descriptions, not new copies of them.
+///
+/// # Safety
+/// Both slots must be valid and the destination must be empty. Boot CPU only.
+pub(crate) unsafe fn inherit_descriptors(from: usize, into: usize) {
+    assert!(from == space::current() && from != into && descriptor_slot_empty(into));
+    let _ = fds();
+    let fds = &mut *core::ptr::addr_of_mut!(FDS);
+    let copied = fds[from];
+    let files = table();
+    for descriptor in copied {
+        if let Some(id) = descriptor.description {
+            assert!(files[id].refs != 0);
+            files[id].refs += 1;
+        }
+    }
+    fds[into] = copied;
+    (*core::ptr::addr_of_mut!(FD_INITIALIZED))[into] = true;
 }
 
 pub(crate) unsafe fn copy_cwd(from: usize, into: usize) {
@@ -109,21 +156,24 @@ pub fn set_cwd(loc: Loc) {
 }
 
 fn fd_slot(fd: i32) -> Option<usize> {
-    let idx = fd.checked_sub(FIRST_FD)?;
-    (0..MAX_FDS as i32).contains(&idx).then_some(idx as usize)
+    (0..FDS_PER_SPACE as i32).contains(&fd).then_some(fd as usize)
 }
 
 fn index_of(fd: i32) -> Option<usize> {
     fds()[fd_slot(fd)?].description
 }
 
-fn number_of(i: usize) -> i32 { FIRST_FD + i as i32 }
+fn number_of(i: usize) -> i32 { i as i32 }
 
 pub fn is_open(fd: i32) -> bool { index_of(fd).is_some() }
 
 pub fn object(fd: i32) -> Option<Obj> { index_of(fd).and_then(|i| {
         let item = table()[i];
-        item.pipe.is_none().then_some(item.obj)
+        if item.console {
+            resolve(b"/dev/tty", true).ok()
+        } else {
+            item.pipe.is_none().then_some(item.obj)
+        }
     }) }
 
 pub fn open_obj(obj: Obj) -> Result<i32, i32> {
@@ -133,7 +183,7 @@ pub fn open_obj(obj: Obj) -> Result<i32, i32> {
 pub fn open_with_flags(obj: Obj, status: u32, flags: u32) -> Result<i32, i32> {
     let fd = fds().iter().position(|d| d.description.is_none()).ok_or(errno::EMFILE)?;
     let i = table().iter().position(|o| o.refs == 0).ok_or(errno::EMFILE)?;
-    table()[i] = Open { refs: 1, obj, pos: 0, index: 0, status, pipe: None };
+    table()[i] = Open { refs: 1, obj, pos: 0, index: 0, status, pipe: None, console: false };
     fds()[fd] = Descriptor { description: Some(i), flags };
     Ok(number_of(fd))
 }
@@ -152,22 +202,19 @@ pub fn close(fd: i32) -> Result<(), i32> {
 
 pub fn duplicate(fd: i32, minimum: i32) -> Result<i32, i32> {
     let i = checked_duplicate_source(fd)?;
-    if !(0..number_of(MAX_FDS)).contains(&minimum) { return Err(errno::EINVAL); }
-    let from = minimum.max(FIRST_FD) as usize - FIRST_FD as usize;
-    let at = (from..MAX_FDS).find(|&slot| fds()[slot].description.is_none()).ok_or(errno::EMFILE)?;
+    if !(0..number_of(FDS_PER_SPACE)).contains(&minimum) { return Err(errno::EINVAL); }
+    let from = minimum as usize;
+    let at = (from..FDS_PER_SPACE).find(|&slot| fds()[slot].description.is_none()).ok_or(errno::EMFILE)?;
     install_duplicate(at, i);
     Ok(number_of(at))
 }
 
 fn checked_duplicate_source(fd: i32) -> Result<usize, i32> {
-    if (0..FIRST_FD).contains(&fd) { return Err(errno::ENOTSUP); }
     index_of(fd).ok_or(errno::EBADF)
 }
 
 pub fn duplicate_to(fd: i32, target: i32) -> Result<i32, i32> {
-    if fd == target && (0..FIRST_FD).contains(&fd) { return Ok(fd); }
     let i = checked_duplicate_source(fd)?;
-    if (0..FIRST_FD).contains(&target) { return Err(errno::ENOTSUP); }
     let at = fd_slot(target).ok_or(errno::EBADF)?;
     if fd != target {
         if fds()[at].description.is_some() { close(target)?; }
@@ -182,17 +229,12 @@ fn install_duplicate(at: usize, i: usize) {
 }
 
 pub fn descriptor_flags(fd: i32) -> Result<u32, i32> {
-    if (0..3).contains(&fd) {
-        return Ok(crate::abi::contract::console::OPEN_FLAGS as u32);
-    }
     let at = fd_slot(fd).ok_or(errno::EBADF)?;
     let d = fds()[at];
     d.description.map(|_| d.flags).ok_or(errno::EBADF)
 }
 
 pub fn set_descriptor_flags(fd: i32, flags: u32) -> Result<(), i32> {
-    // Standard console descriptors are fixed and cannot be removed on exec.
-    if (0..3).contains(&fd) { return Err(errno::ENOTSUP); }
     let at = fd_slot(fd).ok_or(errno::EBADF)?;
     if fds()[at].description.is_none() { return Err(errno::EBADF); }
     if flags & !1 != 0 { return Err(errno::EINVAL); }
@@ -201,29 +243,34 @@ pub fn set_descriptor_flags(fd: i32, flags: u32) -> Result<(), i32> {
 }
 
 pub fn status_flags(fd: i32) -> Result<u32, i32> {
-    if (0..3).contains(&fd) { return Ok(u32::from(fd != 0)); }
     Ok(table()[index_of(fd).ok_or(errno::EBADF)?].status)
 }
 
-/// Endpoint selection uses the descriptor's object, not its numeric value,
-/// except for the three fixed bootstrap console descriptors.
+/// True for a console endpoint even without a connected sink (the bootstrap
+/// contract still accepts writes in that configuration).
+pub fn is_console_endpoint(fd: i32) -> bool {
+    index_of(fd).is_some_and(|id| {
+        let item = table()[id];
+        item.console || (item.pipe.is_none() && tree::is_tty(item.obj.loc))
+    })
+}
+
 pub fn is_tty(fd: i32) -> bool {
-    crate::drivers::uart::console_present()
-        && ((0..3).contains(&fd) || object(fd).is_some_and(|o| tree::is_tty(o.loc)))
+    crate::drivers::uart::console_present() && is_console_endpoint(fd)
 }
 
 pub fn tty_readable(fd: i32) -> bool {
-    is_tty(fd)
+    is_console_endpoint(fd)
         && status_flags(fd).is_ok_and(|status| status & spec::O_ACCMODE != spec::O_WRONLY)
 }
 
 pub fn tty_writable(fd: i32) -> bool {
-    is_tty(fd)
+    is_console_endpoint(fd)
         && status_flags(fd).is_ok_and(|status| status & spec::O_ACCMODE != spec::O_RDONLY)
 }
 
 pub fn close_on_exec() {
-    for at in 0..MAX_FDS {
+    for at in 0..FDS_PER_SPACE {
         if fds()[at].flags & 1 != 0 {
             let _ = close(number_of(at));
         }
@@ -231,20 +278,21 @@ pub fn close_on_exec() {
 }
 
 pub fn close_all() -> usize {
-    let n = fds().iter().filter(|d| d.description.is_some()).count();
-    *fds() = [CLOSED; MAX_FDS];
-    *table() = [VACANT; MAX_FDS];
-    pipe::reset();
+    let mut n = 0;
+    for slot in 0..FDS_PER_SPACE {
+        if close(number_of(slot)).is_ok() { n += 1; }
+    }
+    unsafe { (*core::ptr::addr_of_mut!(FD_INITIALIZED))[space::current()] = false; }
     set_cwd(tree::ROOT);
     n
 }
 
 /// Reserve both descriptors, both OFDs and the FIFO before publishing any FD.
 pub fn create_pipe() -> Result<(i32, i32), i32> {
-    let mut descriptors = (0..MAX_FDS).filter(|&at| fds()[at].description.is_none());
+    let mut descriptors = (0..FDS_PER_SPACE).filter(|&at| fds()[at].description.is_none());
     let read_at = descriptors.next().ok_or(errno::EMFILE)?;
     let write_at = descriptors.next().ok_or(errno::EMFILE)?;
-    let mut descriptions = (0..MAX_FDS).filter(|&at| table()[at].refs == 0);
+    let mut descriptions = (0..DESCRIPTIONS).filter(|&at| table()[at].refs == 0);
     let read_id = descriptions.next().ok_or(errno::EMFILE)?;
     let write_id = descriptions.next().ok_or(errno::EMFILE)?;
     let slot = pipe::allocate().ok_or(errno::ENFILE)?;
@@ -253,6 +301,43 @@ pub fn create_pipe() -> Result<(i32, i32), i32> {
         fds()[fd] = Descriptor { description: Some(id), flags: 0 };
     }
     Ok((number_of(read_at), number_of(write_at)))
+}
+
+const PIPE_NONBLOCK: u32 = crate::abi::constants::open_flags::O_NONBLOCK as u32;
+
+pub(crate) fn pipe_nonblocking(fd: i32) -> bool {
+    status_flags(fd).is_ok_and(|flags| flags & PIPE_NONBLOCK != 0)
+}
+
+fn set_pipe_status(fd: i32, flags: u64) -> Result<(), i32> {
+    let id = index_of(fd).ok_or(errno::EBADF)?;
+    let file = &mut table()[id];
+    if file.pipe.is_none() || flags & !u64::from(PIPE_NONBLOCK | spec::O_ACCMODE) != 0 {
+        return Err(errno::ENOTSUP);
+    }
+    file.status = (file.status & !PIPE_NONBLOCK) | (flags as u32 & PIPE_NONBLOCK);
+    Ok(())
+}
+
+// The parked reader's fd cannot close or change identity while its sole
+// context is saved. Its reference keeps the FIFO slot from being recycled.
+#[derive(Clone, Copy)]
+pub(crate) struct ParkedPipeRead(usize);
+
+impl ParkedPipeRead {
+    pub(crate) fn for_fd(fd: i32) -> Option<Self> {
+        let end = table()[index_of(fd)?].pipe?;
+        (!end.writer).then_some(Self(end.slot))
+    }
+
+    pub(crate) fn ready(self) -> bool { pipe::readable(self.0) }
+
+    pub(crate) fn has_writer_in(self, slot: usize) -> bool {
+        let entries = unsafe { &(*core::ptr::addr_of!(FDS))[slot] };
+        let files = table();
+        entries.iter().filter_map(|d| d.description)
+            .any(|id| files[id].pipe.is_some_and(|end| end.slot == self.0 && end.writer))
+    }
 }
 
 pub fn read_pipe(fd: i32, addr: u64, len: u64) -> Option<Result<u64, i32>> {
@@ -265,7 +350,12 @@ pub fn write_pipe(fd: i32, addr: u64, len: u64) -> Option<Result<u64, i32>> {
     Some(pipe::write(end, addr, len))
 }
 
-fn is_pipe(fd: i32) -> bool {
+pub fn pipe_metadata(fd: i32) -> Option<(u64, i64)> {
+    let end = table()[index_of(fd)?].pipe?;
+    Some(pipe::metadata(end))
+}
+
+pub(crate) fn is_pipe(fd: i32) -> bool {
     index_of(fd).is_some_and(|id| table()[id].pipe.is_some())
 }
 

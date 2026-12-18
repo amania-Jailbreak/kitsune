@@ -1,4 +1,5 @@
-//! Process-local anonymous pipes; cooperative reads/writes never block.
+//! Shared anonymous pipes. Raw FIFO transfers never block here; the
+//! supervisor may defer a BSD read until the FIFO can make progress.
 //! Licence: MIT OR Apache-2.0.
 use crate::abi::errno;
 use crate::exec::space;
@@ -20,15 +21,19 @@ struct Pipe {
     bytes: [u8; CAPACITY],
 }
 const EMPTY: Pipe = Pipe { reader: false, writer: false, head: 0, len: 0, bytes: [0; CAPACITY] };
-static mut PIPES: [[Pipe; SLOTS]; space::COUNT] = [const { [const { EMPTY }; SLOTS] }; space::COUNT];
+const TOTAL: usize = SLOTS * space::COUNT;
+static mut PIPES: [Pipe; TOTAL] = [const { EMPTY }; TOTAL];
 
-fn table() -> &'static mut [Pipe; SLOTS] {
+fn table() -> &'static mut [Pipe; TOTAL] {
     // One CPU; syscall data transfers execute with IRQs masked.
-    unsafe { &mut (*core::ptr::addr_of_mut!(PIPES))[space::current()] }
+    unsafe { &mut *core::ptr::addr_of_mut!(PIPES) }
 }
 
 pub(super) fn allocate() -> Option<usize> {
-    let at = table().iter().position(|p| !p.reader && !p.writer)?;
+    // Preserve the per-creator slot limit. An inherited endpoint may keep
+    // its creator's slot occupied after the creator has closed its own fd.
+    let start = space::current() * SLOTS;
+    let at = (start..start + SLOTS).find(|&i| !table()[i].reader && !table()[i].writer)?;
     let p = &mut table()[at];
     p.reader = true;
     p.writer = true;
@@ -43,13 +48,13 @@ pub(super) fn close(end: End) {
     if !p.reader && !p.writer { p.head = 0; p.len = 0; }
 }
 
-pub(super) fn reset() {
-    for p in table() {
-        p.reader = false;
-        p.writer = false;
-        p.len = 0;
-        p.head = 0;
-    }
+pub(super) fn metadata(end: End) -> (u64, i64) {
+    (end.slot as u64 + 1, table()[end.slot].len as i64)
+}
+
+pub(super) fn readable(slot: usize) -> bool {
+    let p = &table()[slot];
+    p.len != 0 || !p.writer
 }
 
 pub(super) fn read(end: End, addr: u64, count: u64) -> Result<u64, i32> {

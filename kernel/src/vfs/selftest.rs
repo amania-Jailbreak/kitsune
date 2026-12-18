@@ -466,7 +466,7 @@ unsafe fn root_and_relative_open(data: u64, dirbuf: u64) -> bool {
     // Pick D/F from the build's input, not from the syscall being tested.
     // F must be a direct child of D and absent from the root.
     let pair = spec::PLACED.iter().find_map(|node| {
-        if node.kind != spec::KIND_FILE {
+        if node.kind != spec::KIND_FILE || matches!(node.path, "/dev/null" | "/dev/tty") {
             return None;
         }
         let (dir, file) = node.path.strip_prefix('/')?.split_once('/')?;

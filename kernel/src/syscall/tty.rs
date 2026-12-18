@@ -340,7 +340,7 @@ pub(super) fn ioctl(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     let [_, request, addr, ..] = *args;
     if !crate::vfs::is_tty(fd) {
-        return SyscallResult::err(if (0..=2).contains(&fd) || crate::vfs::is_open(fd) {
+        return SyscallResult::err(if crate::vfs::is_open(fd) {
             errno::ENOTTY
         } else {
             errno::EBADF

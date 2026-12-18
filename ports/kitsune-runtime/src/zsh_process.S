@@ -77,6 +77,8 @@ _fcntl:
     b.eq Lfcntl_arg
     cmp w1, #2
     b.eq Lfcntl_arg
+    cmp w1, #4
+    b.eq Lfcntl_arg
     cmp w1, #50
     b.ne Lfcntl_call
 Lfcntl_arg:

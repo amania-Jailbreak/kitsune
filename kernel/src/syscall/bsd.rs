@@ -33,7 +33,6 @@ use crate::syscall::{install_table, ports, proc, repetitions, Binding, SyscallRe
 /// stdin / stdout / stderr, from `descriptor_contract/standard_descriptors`.
 const STDIN: i32 = write_entry::FD_STDIN;
 const STDOUT: i32 = write_entry::FD_STDOUT;
-const STDERR: i32 = write_entry::FD_STDERR;
 
 /// write(fd, cbuf, nbyte) — put the bytes of a user buffer on a stream.
 ///
@@ -64,17 +63,22 @@ const STDERR: i32 = write_entry::FD_STDERR;
 /// from a store that was never asked".
 fn h_write(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
-    if fd == STDIN || fd == STDOUT || fd == STDERR {
-        return console_write(fd, args[1], args[2]);
-    }
-    if crate::vfs::is_tty(fd) {
+    if !crate::vfs::is_open(fd) { return SyscallResult::err(errno::EBADF); }
+    if crate::vfs::is_console_endpoint(fd) {
         return if crate::vfs::tty_writable(fd) {
             console_write(STDOUT, args[1], args[2])
         } else {
             SyscallResult::err(errno::EBADF)
         };
     }
-    crate::vfs::ops::write_file(fd, args[1], args[2])
+    let result = crate::vfs::ops::write_file(fd, args[1], args[2]);
+    if result.error && result.value == errno::EAGAIN as u64
+        && crate::vfs::is_pipe(fd) && !crate::vfs::pipe_nonblocking(fd)
+    {
+        // This cooperative milestone does not yet park blocked writers.
+        return SyscallResult::err(errno::ENOTSUP);
+    }
+    result
 }
 
 /// Put `nbyte` bytes of the user buffer at `buf` on the console.
@@ -137,21 +141,25 @@ fn h_read(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     let buf = args[1];
     let nbyte = args[2];
-    // A descriptor of the filesystem layer is read from the object it names, and
-    // a directory is refused there with `EISDIR`
-    // (`descriptor_contract/directory_descriptor.read_on_a_directory`). Every
-    // other descriptor keeps the console path below.
-    if fd >= crate::vfs::FIRST_FD && crate::vfs::is_open(fd) {
-        if crate::vfs::is_tty(fd) {
-            return if crate::vfs::tty_readable(fd) {
-                super::tty::read(STDIN, buf, nbyte)
-            } else {
-                SyscallResult::err(errno::EBADF)
-            };
-        }
-        return crate::vfs::ops::read_file(fd, buf, nbyte);
+    if !crate::vfs::is_open(fd) { return SyscallResult::err(errno::EBADF); }
+    if crate::vfs::is_console_endpoint(fd) {
+        return if crate::vfs::tty_readable(fd) {
+            super::tty::read(STDIN, buf, nbyte)
+        } else {
+            SyscallResult::err(errno::EBADF)
+        };
     }
-    super::tty::read(fd, buf, nbyte)
+    let result = crate::vfs::ops::read_file(fd, buf, nbyte);
+    if result.error && result.value == errno::EAGAIN as u64 && !crate::vfs::pipe_nonblocking(fd) {
+        if let Some(pipe) = crate::vfs::ParkedPipeRead::for_fd(fd) {
+            if super::child::park_pipe_read(pipe, fd, buf, nbyte) {
+                // Dispatcher skips this placeholder; only resumed read is logged.
+                return SyscallResult::ok(0);
+            }
+            return SyscallResult::err(errno::ENOTSUP);
+        }
+    }
+    result
 }
 
 /// exit(rval) — end the process with a status its parent can read.

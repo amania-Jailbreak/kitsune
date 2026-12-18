@@ -52,7 +52,11 @@ fn slot(index: usize) -> usize { index + space::FIRST_CHILD }
 enum Continuation {
     Wait(Wait),
     Clock(u64),
+    PipeRead(PipeRead),
 }
+
+#[derive(Clone, Copy)]
+struct PipeRead { pipe: crate::vfs::ParkedPipeRead, fd: i32, addr: u64, len: u64 }
 
 #[derive(Clone, Copy)]
 struct Parent {
@@ -97,7 +101,7 @@ fn state() -> &'static mut State {
 }
 
 pub(super) fn deferred_wait() -> bool {
-    matches!(state().request, Some(Request::Parent(Continuation::Wait(_))))
+    matches!(state().request, Some(Request::Parent(Continuation::Wait(_) | Continuation::PipeRead(_))))
 }
 
 pub(super) fn running_pid() -> Option<i32> {
@@ -124,6 +128,23 @@ pub(super) fn park_for_deadline(deadline: u64) -> bool {
         return true;
     }
     false
+}
+
+fn has_pipe_writer(pipe: crate::vfs::ParkedPipeRead) -> bool {
+    state().jobs.iter().enumerate().any(|(i, job)| {
+        matches!(job.phase, Phase::Runnable(_) | Phase::Sleeping(_, _) | Phase::Running)
+            && pipe.has_writer_in(slot(i))
+    })
+}
+
+pub(super) fn park_pipe_read(pipe: crate::vfs::ParkedPipeRead, fd: i32, addr: u64, len: u64) -> bool {
+    if !proc::is_system_initialization() || state().active.is_some() || crate::thread::active()
+        || !has_pipe_writer(pipe)
+    {
+        return false;
+    }
+    state().request = Some(Request::Parent(Continuation::PipeRead(PipeRead { pipe, fd, addr, len })));
+    true
 }
 
 fn vacant() -> Result<(usize, i32), i32> {
@@ -291,9 +312,6 @@ pub(super) fn fork(_args: &[u64; 8]) -> SyscallResult {
         Ok(pair) => pair,
         Err(e) => return SyscallResult::err(e),
     };
-    if crate::vfs::has_extra_descriptors() {
-        return SyscallResult::err(errno::ENOTSUP);
-    }
     if !unsafe { space::fork_child(slot(at)) } {
         return SyscallResult::err(errno::ENOMEM);
     }
@@ -446,7 +464,7 @@ unsafe fn resume_parent(parent: Parent, result: SyscallResult, frame: &mut ArmSa
     state().parent = None;
     restore(parent.context, frame, simd);
     match parent.continuation {
-        Continuation::Wait(_) => {
+        Continuation::Wait(_) | Continuation::PipeRead(_) => {
             log_wait(frame, result);
             apply_result(frame, result);
         }
@@ -477,11 +495,23 @@ unsafe fn schedule(frame: &mut ArmSavedState64, simd: &mut SimdState) {
                 return;
             }
             Continuation::Clock(_) => {}
+            Continuation::PipeRead(read) => {
+                if read.pipe.ready() {
+                    assert!(space::switch_to(0), "parent address space lost");
+                    let result = crate::vfs::ops::read_file(read.fd, read.addr, read.len);
+                    resume_parent(parent, result, frame, simd);
+                    return;
+                }
+                if !has_pipe_writer(read.pipe) {
+                    resume_parent(parent, SyscallResult::err(errno::ENOTSUP), frame, simd);
+                    return;
+                }
+            }
         }
 
         let mut earliest = match parent.continuation {
             Continuation::Clock(deadline) => Some(deadline),
-            Continuation::Wait(_) => None,
+            Continuation::Wait(_) | Continuation::PipeRead(_) => None,
         };
         for at in 0..CHILDREN {
             if let Phase::Sleeping(context, deadline) = state().jobs[at].phase {
@@ -508,7 +538,7 @@ unsafe fn schedule(frame: &mut ArmSavedState64, simd: &mut SimdState) {
         if !earliest.is_some_and(crate::drivers::virt_irq::wait_until) {
             let result = match parent.continuation {
                 Continuation::Clock(_) => SyscallResult::ok(crate::ipc::KERN_FAILURE as u64),
-                Continuation::Wait(_) => SyscallResult::err(errno::EIO),
+                Continuation::Wait(_) | Continuation::PipeRead(_) => SyscallResult::err(errno::EIO),
             };
             resume_parent(parent, result, frame, simd);
             return;
@@ -553,7 +583,12 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
             let at = state().active.take().expect("parked child must be active");
             state().jobs[at].phase = Phase::Sleeping(capture(frame, simd), deadline);
         }
-        None => return,
+        None => {
+            let Some(Parent { continuation: Continuation::PipeRead(read), .. }) = state().parent else { return; };
+            if !read.pipe.ready() && has_pipe_writer(read.pipe) { return; }
+            let at = state().active.take().expect("pipe waiter must have an active child");
+            state().jobs[at].phase = Phase::Runnable(capture(frame, simd));
+        }
     }
     schedule(frame, simd);
 }
