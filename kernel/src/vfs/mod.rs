@@ -71,11 +71,10 @@ const CLOSED: Open = Open {
     index: 0,
 };
 
-static mut FILES: [Open; MAX_FDS] = [CLOSED; MAX_FDS];
-static mut CWD: Obj = Obj {
-    kind: Kind::Dir,
-    loc: tree::ROOT,
-};
+use crate::exec::space;
+
+static mut FILES: [[Open; MAX_FDS]; space::COUNT] = [[CLOSED; MAX_FDS]; space::COUNT];
+static mut WORKING_DIRS: [Loc; space::COUNT] = [tree::ROOT; space::COUNT];
 
 /// The descriptor table.
 ///
@@ -85,20 +84,20 @@ static mut CWD: Obj = Obj {
 fn table() -> &'static mut [Open; MAX_FDS] {
     // SAFETY: single-core kernel; every access is from the syscall path with
     // interrupts masked, and no other context touches this table.
-    unsafe { &mut *core::ptr::addr_of_mut!(FILES) }
+    unsafe { &mut (*core::ptr::addr_of_mut!(FILES))[space::current()] }
 }
 
 /// The current directory (`path_grammar.current_directory`).
 pub fn cwd() -> Loc {
     // SAFETY: as `table`; this is a single word-sized copy of a `Copy` value.
-    unsafe { (*core::ptr::addr_of!(CWD)).loc }
+    unsafe { (*core::ptr::addr_of!(WORKING_DIRS))[space::current()] }
 }
 
 /// Set the current directory. The caller has checked that it is a directory.
 pub fn set_cwd(loc: Loc) {
     // SAFETY: as `table`.
     unsafe {
-        *core::ptr::addr_of_mut!(CWD) = Obj::at(loc);
+        (*core::ptr::addr_of_mut!(WORKING_DIRS))[space::current()] = loc;
     }
 }
 
@@ -173,13 +172,7 @@ pub fn close_all() -> usize {
             n += 1;
         }
     }
-    // SAFETY: as `table`.
-    unsafe {
-        *core::ptr::addr_of_mut!(CWD) = Obj {
-            kind: Kind::Dir,
-            loc: tree::ROOT,
-        };
-    }
+    set_cwd(tree::ROOT);
     n
 }
 

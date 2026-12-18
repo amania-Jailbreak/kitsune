@@ -44,6 +44,9 @@ pub fn is_system_initialization() -> bool {
 }
 
 pub fn current_pid() -> i32 {
+    if let Some(pid) = super::child::running_pid() {
+        return pid;
+    }
     if is_system_initialization() {
         process_identity::SYSTEM_INITIALIZATION_PID
     } else {
@@ -52,6 +55,9 @@ pub fn current_pid() -> i32 {
 }
 
 pub fn parent_pid() -> i32 {
+    if super::child::running_pid().is_some() {
+        return process_identity::SYSTEM_INITIALIZATION_PID;
+    }
     if is_system_initialization() {
         process_identity::KERNEL_OR_SELECTOR_PID
     } else {
@@ -181,6 +187,9 @@ pub fn record_signal(signal: i32) -> u32 {
 }
 
 fn record(word: u32) {
+    if super::child::record_child_end(word) {
+        return;
+    }
     let st = state();
     st.last = End {
         pid: current_pid(),

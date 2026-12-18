@@ -186,10 +186,11 @@ fn h_exit(args: &[u64; 8]) -> SyscallResult {
     let word = proc::record_exit(rval);
     let code = status_word::exit_code(word);
     crate::println!(
-        "[syscall] exit(rval={}) -> status word {:#06x} (exit code {}, signal 0) — returning to kernel.",
+        "[syscall] exit(rval={}) -> status word {:#06x} (exit code {}, signal 0), pid={}.",
         rval,
         word,
-        code
+        code,
+        proc::current_pid()
     );
     unsafe {
         crate::arch::request_user_exit(code);
@@ -209,6 +210,9 @@ fn h_exit(args: &[u64; 8]) -> SyscallResult {
 /// EL0 context the kernel itself started. A caller with nothing to collect is
 /// told `ECHILD` rather than being given a word that means nothing.
 fn h_wait4(args: &[u64; 8]) -> SyscallResult {
+    if proc::is_system_initialization() {
+        return super::child::wait4(args);
+    }
     let pid = args[0] as i32;
     let status_ptr = args[1];
     // 0x1 no-hang, 0x2 also report a stopped child: this kernel can neither hang
@@ -534,6 +538,8 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 3, handler: h_read }, // read
     Binding { number: write_entry::NUMBER as u32, handler: h_write }, // write (4)
     Binding { number: 7, handler: h_wait4 }, // wait4, the observing side
+    Binding { number: 244, handler: super::child::spawn }, // posix_spawn, static bootstrap subset
+    Binding { number: 400, handler: h_wait4 }, // wait4_nocancel (no cancellation state)
     Binding { number: 37, handler: h_kill }, // kill
     Binding { number: 328, handler: h_pthread_kill }, // __pthread_kill
     Binding {

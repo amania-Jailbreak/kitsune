@@ -123,15 +123,16 @@ pub enum State {
     },
 }
 
-static mut STATE: State = State::NotConfigured;
+static mut STATES: [State; crate::exec::space::COUNT] =
+    [State::NotConfigured; crate::exec::space::COUNT];
 
 /// The state the query answers from.
 pub fn state() -> State {
-    unsafe { *core::ptr::addr_of!(STATE) }
+    unsafe { (*core::ptr::addr_of!(STATES))[crate::exec::space::current()] }
 }
 
 fn set_state(s: State) {
-    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(STATE), s) }
+    unsafe { (*core::ptr::addr_of_mut!(STATES))[crate::exec::space::current()] = s }
 }
 
 /// The reported base, when there is one.

@@ -424,6 +424,89 @@ unsafe fn release_level(pa: u64, level: usize, base: u64) -> usize {
     freed
 }
 
+/// Clone the kernel portion of the currently active root. Every table, not
+/// just the L0 descriptor, is owned by the new root; the only shared objects
+/// are the existing EL1 kernel/MMIO leaves below USER_BASE.
+pub(crate) unsafe fn clone_kernel_root() -> Option<u64> {
+    let source = ttbr0_root_pa();
+    if source == 0 {
+        return None;
+    }
+    let target = alloc_table()?;
+    if !clone_low_entries(source, target, 0, 0) {
+        destroy_table_tree(target, 0);
+        return None;
+    }
+    Some(target)
+}
+
+unsafe fn clone_low_entries(source: u64, target: u64, level: usize, base: u64) -> bool {
+    let span = region_bytes(level);
+    for i in 0..ENTRIES_PER_TABLE {
+        let va = base + i as u64 * span;
+        if va >= USER_BASE {
+            break;
+        }
+        let d = core::ptr::read_volatile((source as *const u64).add(i));
+        if !is_valid(d) {
+            continue;
+        }
+        let entry = (target as *mut u64).add(i);
+        if level == 3 || !is_table_or_block(d) {
+            // A block straddling USER_BASE must not be published. The
+            // current kernel maps its windows with 4 KiB leaves.
+            if va + span > USER_BASE {
+                return false;
+            }
+            core::ptr::write_volatile(entry, d);
+        } else {
+            let Some(child) = alloc_table() else { return false };
+            // Publish in the new, still inactive tree to enable rollback.
+            core::ptr::write_volatile(entry, (d & !OA_MASK_4K) | child);
+            if !clone_low_entries(table_target(d), child, level + 1, va) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Destroy an inactive root after its user frames have been released, or an
+/// incomplete kernel-only clone. The EL1 identity/MMIO leaves are never freed.
+pub(crate) unsafe fn destroy_kernel_root(root: u64) {
+    assert!(root != 0 && root != ttbr0_root_pa());
+    destroy_table_tree(root, 0);
+}
+
+unsafe fn destroy_table_tree(pa: u64, level: usize) {
+    if level < 3 {
+        for i in 0..ENTRIES_PER_TABLE {
+            let d = core::ptr::read_volatile((pa as *const u64).add(i));
+            if is_valid(d) && is_table_or_block(d) {
+                destroy_table_tree(table_target(d), level + 1);
+            }
+        }
+    }
+    assert!(free_table(pa));
+}
+
+/// Change the active TTBR0 root while EL1 executes under identical low kernel
+/// mappings. No retained translation is safe when reusing ASID zero.
+pub(crate) unsafe fn activate_root(root: u64) {
+    assert_ne!(root, 0);
+    asm!(
+        "dsb ishst",
+        "msr ttbr0_el1, {root}",
+        "isb",
+        "tlbi vmalle1is",
+        "dsb ish",
+        "isb",
+        root = in(reg) root,
+        options(nostack, preserves_flags)
+    );
+    (*core::ptr::addr_of_mut!(ALLOC)).ttbr0_root_pa = root;
+}
+
 // ---------------------------------------------------------------------------
 // System-register programming
 // ---------------------------------------------------------------------------
