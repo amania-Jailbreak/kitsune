@@ -216,6 +216,24 @@ All measured teardown counters return to `0/1024` frames and `14/128` tables.
 The dummy retains its expected second-page write permission fault. The VFS
 block adds 41 detail rows over eight vectors.
 
+**Round 14** (`wall_c_verification_round14.md`) verified the merged VFS fix
+(`4d4c59f`, fast-forwarded from `origin/main`) and reproduced the same baseline
+in all four configurations: 46 lines ending in `: PASS`, zero `FAIL`, zero
+`MISMATCH`, 41/41 VFS rows, every run reaching the idle loop, every teardown at
+`0/1024` frames and `14/128` tables. What changed is inside the filesystem:
+`map_file` now rounds a mapping up to the **file granule** (16 KiB) instead of
+stopping at the hardware page that holds the last byte, so the granule's tail
+reads as zero as the record requires, and the pages past the granule stay
+unmapped. The injections ran on copies of the tree, and each revised row turned
+red under the mistake it exists for: restoring the hardware-page rounding or
+copying one page fewer fails VF8-2 (`tail read false`, then the byte value),
+answering with the base directory fails VF1-4, resolving from the current
+directory fails VF1-5, resolving from the last visited directory fails VF1-6,
+writing a record a byte short or ending a non-empty batch with `EINVAL` fails
+VF2-3, and rounding `mmap`'s offset down fails VF8-5. The external payload's stop
+point did not move: the loader still names a library it cannot load, with zero
+EL0 faults.
+
 The external run no longer faults and no longer stops on the root directory. It
 now stops on a **library it cannot load**, and says so with the search paths it
 tried (`Library not loaded … Reason: tried: …`), ending through
@@ -288,15 +306,19 @@ abstract.
 
 ### P2 — correct behaviour with a checking or documentation gap
 
-* **O8 Three VFS rows do not follow their revised vectors.** One adds a step the
-  record does not have, one measures with a byte the call did not write, and one
-  never reads the tail it claims to. Requirement: a row measures the state the
-  record defines, adds no step, and a row that claims "the call wrote these
-  bytes" cannot be satisfied by the buffer's prior contents.
-* **O9 A descriptor-ignoring mistake is not caught.** Resolving from the wrong
-  origin leaves all 41 VFS rows green, because every name used also exists at
-  the origin the mistake falls back to. Requirement: measure it with a name that
-  exists only under the descriptor in question.
+* **F1 A refused mapping is not required to leave the space unchanged.** The
+  rows read the answer only, so a call that refuses and nevertheless leaves a
+  mapping behind stays green (observed: every row green under that edit).
+  Requirement: a row prints the frame and page-table counts, and the absence of
+  the mapping, for a call that failed.
+* **F2 The filesystem block has no accounting row.** Nothing prints the frame
+  and page-table counters on leaving the block, so debris left inside it is
+  invisible. Requirement: the block ends with a row comparing the counters with
+  the values read before the block started.
+* **Closed O8 and O9.** The three rows that did not follow their vectors now do,
+  and a descriptor-ignoring resolution is caught: VF1-5 opens a name that exists
+  only under the descriptor, and VF1-6 observes that no directory change
+  occurred. Both were shown red under their named injection in round 14.
 * **O10 The double-binding record names too few implementations.** Two call
   numbers involve three implementations and the record names fewer.
   Requirement: the record names them all and the check compares sets.
@@ -310,6 +332,16 @@ abstract.
 
 ### P3 — known gaps, none blocking
 
+* Pages past the end of a file granule must not be handed out even inside the
+  requested length; only one side of that pair is observed, so backing them
+  anyway stays green. The record's `unobserved` list says as much.
+* VF1-4's injection also turns VF1-5 red, so one row's failure does not name a
+  single procedure.
+* A stop reason is split across several lines because the trace of the
+  program's own `write` interleaves it.
+* The loop that unmaps past-the-granule pages cannot run for a length that
+  leaves it empty, so VF8-2 never exercises it; either observe it with a longer
+  request or state the invariant that keeps it empty.
 * A discriminator that cannot discriminate: the "synthetic write" probe returns
   the same value in a healthy and a broken tree. Measure a path by what it
   accepts instead.

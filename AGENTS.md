@@ -445,12 +445,23 @@ Last verified state of the arrival points, with what was actually observed:
   rejects a number registered from two modules, and the refusal table skips
   numbers another layer answers. Removing the console path again reproduces
   exactly those six failures, which is how the check is known to carry them.
+* **The VFS fix is verified as merged** (`4d4c59f`, fast-forwarded to
+  `ac102b0`). A file mapping now covers its whole 16 KiB file granule, so the
+  granule's tail reads as zero and the pages past it stay unmapped; the row that
+  measures it turns red when the old hardware-page rounding or a one-page-short
+  copy is restored. Six revised rows were each shown to carry their mistake: the
+  base directory instead of the named one, the current directory instead of the
+  supplied descriptor, the last visited directory instead of that one, a record
+  written a byte short, a non-empty batch ended with `EINVAL`, and an `mmap`
+  offset rounded down. The four configurations still print 46 lines ending in
+  `: PASS` with 41/41 filesystem rows, zero `FAIL` or `MISMATCH`, and clean
+  teardown counters.
 * **What is open next is not the filesystem.** The external payload passes the
   root open and stops on a library it cannot load, stating the search paths it
   tried; the identity answers of `getpid`-family calls are still chosen by
-  registration order rather than by one implementation, and three VFS rows and
-  one shared judgement do not yet measure what their records describe. The list
-  with priorities is in `HANDOVER.md` §5.
+  registration order rather than by one implementation, and a refused mapping
+  plus the filesystem block's own accounting have no row that would notice. The
+  list with priorities is in `HANDOVER.md` §5.
 
 Nothing in this repository has been measured on Apple hardware. Every
 observation behind the above comes from QEMU with an IMPDEF pointer
