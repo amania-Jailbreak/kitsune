@@ -238,12 +238,72 @@ static int add(u64 *number, u64 inc) {
     return 1;
 }
 
+static void report_missing(Span symbol, int lazy) {
+    static const char eager_prefix[]="kitsune bootstrap: unresolved import: ";
+    static const char lazy_prefix[]="kitsune bootstrap: unresolved lazy function: ";
+    const char *prefix=lazy?lazy_prefix:eager_prefix;
+    byte line[sizeof(lazy_prefix)+160];
+    u64 used=0;
+    while (prefix[used]) { line[used]=(byte)prefix[used]; used++; }
+    for (u64 i=0;i<symbol.len && i<160;i++) {
+        byte c=symbol.at[i];
+        line[used++]=(c>=0x21 && c<=0x7e)?c:'?';
+    }
+    line[used++]='\n';
+    (void)sc(SYS_WRITE,2,(u64)line,used);
+}
+
+#ifdef KITSUNE_DEFER_CLASSIC_FUNCTIONS
+enum { LAZY_MAX=1024 };
+typedef struct { u64 *destination; Span name; } LazyRecord;
+typedef struct { Library library; unsigned used; LazyRecord record[LAZY_MAX]; } LazyContext;
+typedef struct {
+    u32 instruction[4];
+    u64 context, dispatch;
+} LazyCode;
+_Static_assert(sizeof(LazyCode)==32, "AArch64 trampoline width");
+extern void kitsune_lazy_entry(void);
+
+u64 kitsune_lazy_resolve(const LazyContext *context, u64 index) {
+    if (index>=context->used || index>=LAZY_MAX) STOP(74,"invalid lazy index");
+    const LazyRecord *r=&context->record[index];
+    ExportAddress target;
+    enum ExportResult result=lookup_export(&context->library,r->name,&target);
+    if (result==EXPORT_MISSING) report_missing(r->name,1);
+    if (result!=EXPORT_FOUND || !(target.segment->prot&X) || target.address%4)
+        STOP(74,"unavailable lazy function");
+    // A release store publishes the resolved pointer; concurrent first calls
+    // independently compute the same target from immutable metadata.
+    __atomic_store_n(r->destination,target.address,__ATOMIC_RELEASE);
+    return target.address;
+}
+
+static u64 queue_lazy(LazyContext *context, LazyCode *code, Span name, u64 *destination) {
+    if (context->used>=LAZY_MAX) return 0;
+    const unsigned n=context->used++;
+    context->record[n]=(LazyRecord){destination,name};
+    code[n]=(LazyCode){
+        {0xd2800010U|(n<<5),    // movz x16, #n
+         0x58000071U,           // ldr x17, context literal at pc + 12
+         0x5800008fU,           // ldr x15, dispatch literal at pc + 16
+         0xd61f01e0U},          // br x15
+        (u64)context,(u64)kitsune_lazy_entry
+    };
+    return (u64)&code[n];
+}
+#endif
+
 /* Classic main-image pointer fixups. Store validated writes off-image;
  * the only permitted overlap is a lazy slot replacing its helper rebase. */
 enum { CLASSIC_SLOTS = 16384, CLASSIC_LIMIT = 8192, CLASSIC_PROBES = 64 };
 enum ClassicKind { FIX_REBASE=1, FIX_BIND, FIX_LAZY };
 typedef struct { u64 address, value; enum ClassicKind kind; } ClassicFix;
-typedef struct { ClassicFix *slot; u64 count; Span missing; } ClassicPlan;
+typedef struct {
+    ClassicFix *slot; u64 count; Span missing;
+#ifdef KITSUNE_DEFER_CLASSIC_FUNCTIONS
+    LazyContext *context; LazyCode *code;
+#endif
+} ClassicPlan;
 
 static int plan_pointer(ClassicPlan *plan, u64 address, u64 value, enum ClassicKind kind) {
     u64 index=((address>>3)*0x9e3779b97f4a7c15UL)>>50;
@@ -365,6 +425,16 @@ static int parse_binds(const byte *base, const Image *m, const Library *library,
         }
         if (ordinal!=1 || kind!=1 || !symbol.len || !count || count>CLASSIC_LIMIT
             || !add(&skip,8)) return 0;
+#ifdef KITSUNE_DEFER_CLASSIC_FUNCTIONS
+        if (lazy) {
+            const u64 location=classic_slot(base,m,segment,offset);
+            if (!location) return 0;
+            const u64 stub=queue_lazy(plan->context,plan->code,symbol,(u64 *)location);
+            if (!stub || !plan_pointer(plan,location,stub,FIX_LAZY)) return 0;
+            applied++; record++;
+            continue;
+        }
+#endif
         ExportAddress target;
         static const byte binder[]="dyld_stub_binder";
         if (!lazy && m->lazysize && same(symbol,(Span){binder,sizeof(binder)-1})) {
@@ -391,29 +461,48 @@ static void bind_classic(const byte *base, const Image *m, const Library *librar
     const u64 bytes=CLASSIC_SLOTS*sizeof(ClassicFix);
     i64 scratch=ksys(0,bytes,R|W,PRIVATE_MAP|ANON_MAP,(u64)-1,0,SYS_MMAP);
     if (scratch<=0) STOP(77,"classic workspace unavailable");
-    ClassicPlan plan={(ClassicFix *)(u64)scratch,0,{0}};
+    ClassicPlan plan={.slot=(ClassicFix *)(u64)scratch};
+#ifdef KITSUNE_DEFER_CLASSIC_FUNCTIONS
+    const u64 context_size=(sizeof(LazyContext)+PAGE-1)&~(u64)(PAGE-1);
+    const u64 code_size=(LAZY_MAX*sizeof(LazyCode)+PAGE-1)&~(u64)(PAGE-1);
+    if (m->lazysize) {
+        i64 context=ksys(0,context_size,R|W,PRIVATE_MAP|ANON_MAP,(u64)-1,0,SYS_MMAP);
+        i64 code=ksys(0,code_size,R|W,PRIVATE_MAP|ANON_MAP,(u64)-1,0,SYS_MMAP);
+        if (context<=0 || code<=0) STOP(77,"lazy workspace unavailable");
+        plan.context=(LazyContext *)(u64)context;
+        plan.code=(LazyCode *)(u64)code;
+        byte *dst=(byte *)&plan.context->library;
+        const byte *src=(const byte *)library;
+        for (u64 i=0;i<sizeof(*library);i++) dst[i]=src[i];
+    }
+#endif
     if (m->rebasesize && !parse_rebases(base,m,&plan))
         STOP(74,"invalid classic pointer rebase");
     if ((!m->bindsize && !m->lazysize)
         || (m->bindsize && !parse_binds(base,m,library,&plan,0))
         || (m->lazysize && !parse_binds(base,m,library,&plan,1))) {
-        if (plan.missing.at) {
-            static const char prefix[]="kitsune bootstrap: unresolved import: ";
-            byte line[sizeof(prefix)+160];
-            u64 used=0;
-            for (u64 i=0;i<sizeof(prefix)-1;i++) line[used++]=(byte)prefix[i];
-            for (u64 i=0;i<plan.missing.len && i<160;i++) {
-                byte c=plan.missing.at[i];
-                line[used++]=(c>=0x21 && c<=0x7e)?c:'?';
-            }
-            line[used++]='\n';
-            (void)sc(SYS_WRITE,2,(u64)line,used);
-        }
+        if (plan.missing.at) report_missing(plan.missing,0);
         STOP(74,"unsupported or unresolved imports");
     }
+#ifdef KITSUNE_DEFER_CLASSIC_FUNCTIONS
+    if (m->lazysize && (sc(RT_SYS_MPROTECT,(u64)plan.context,context_size,R)<0
+        || sc(RT_SYS_MPROTECT,(u64)plan.code,code_size,R|X)<0))
+        STOP(77,"cannot protect lazy resolver mapping");
+#endif
     for (u64 slot=0;slot<CLASSIC_SLOTS;slot++)
         if (plan.slot[slot].kind) *(u64 *)plan.slot[slot].address=plan.slot[slot].value;
     if (sc(SYS_MUNMAP,(u64)scratch,bytes,0)<0) STOP(77,"cannot release classic workspace");
+}
+
+static void rebase_leaf(const byte *base, const Image *m) {
+    const u64 bytes=CLASSIC_SLOTS*sizeof(ClassicFix);
+    i64 scratch=ksys(0,bytes,R|W,PRIVATE_MAP|ANON_MAP,(u64)-1,0,SYS_MMAP);
+    if (scratch<=0) STOP(77,"leaf rebase workspace unavailable");
+    ClassicPlan plan={.slot=(ClassicFix *)(u64)scratch};
+    if (!parse_rebases(base,m,&plan)) STOP(72,"invalid library pointer rebase");
+    for (u64 i=0;i<CLASSIC_SLOTS;i++)
+        if (plan.slot[i].kind) *(u64 *)plan.slot[i].address=plan.slot[i].value;
+    if (sc(SYS_MUNMAP,(u64)scratch,bytes,0)<0) STOP(77,"cannot release leaf rebase workspace");
 }
 
 static void load_library(Span path, Library *out) {
@@ -425,13 +514,13 @@ static void load_library(Span path, Library *out) {
     if (file_addr<0) STOP(73,"cannot read dependency");
     Span file={(const byte *)file_addr,(u64)len};
     Image *d=&out->image;
-    if (!parse(file,DYLIB,d) || d->libs || d->bindsize || d->rebasesize || d->lazysize || d->chainsize) STOP(72,"unsupported library");
+    if (!parse(file,DYLIB,d) || d->libs || d->bindsize || d->lazysize || d->chainsize) STOP(72,"unsupported library");
     if (d->has_exports && ((d->exportsize
         && !linkedit_range(d,d->exportoff,d->exportsize)) || (d->exportoff && !d->exportsize)))
         STOP(72,"invalid export trie extent");
     const Segment *text=0;
     u64 previous_vm=0, previous_file=0;
-    int direct=1;
+    int direct=!d->rebasesize;
     for (unsigned i=0;i<d->count;++i) {
         const Segment *segment=&d->seg[i];
         if (segment->vm<d->text_vm || !segment->mem || segment->mem>MAX_LIBRARY
@@ -464,6 +553,7 @@ static void load_library(Span path, Library *out) {
             // The anonymous mapping supplies zero-filled BSS before mprotect.
         }
     }
+    if (d->rebasesize) rebase_leaf((const byte *)mapped,d);
     u64 end=0;
     for (unsigned i=0;i<d->count;++i) {
         const Segment *segment=&d->seg[i];

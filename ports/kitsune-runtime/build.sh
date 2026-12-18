@@ -63,7 +63,18 @@ ld() {
 
 cc -c "$src/src/start.s" -o "$out/obj/start.o"
 cc -c "$src/src/$library.S" -o "$out/obj/io.o"
-cfile loader
+deferred=
+case "${KITSUNE_RUNTIME_LAZY:-0}" in
+    0) cfile loader ;;
+    1)
+        cc -DKITSUNE_DEFER_CLASSIC_FUNCTIONS -O2 -ffreestanding -fno-builtin \
+            -fno-stack-protector -fno-unwind-tables -Wall -Wextra -Werror \
+            -c "$src/src/loader.c" -o "$out/obj/loader.o"
+        cc -c "$src/src/lazy_entry.s" -o "$out/obj/lazy-entry.o"
+        deferred="$out/obj/lazy-entry.o"
+        ;;
+    *) echo "KITSUNE_RUNTIME_LAZY must be 0 or 1" >&2; exit 2 ;;
+esac
 cfile "$program"
 set -- "$out/obj/$program.o"
 if [ "$profile" = thread-errno ]; then
@@ -73,6 +84,8 @@ fi
 lib="$out/rootfs/usr/lib/libSystem.B.dylib"
 ld -dylib -install_name /usr/lib/libSystem.B.dylib -o "$lib" "$out/obj/io.o"
 ld -e _main -o "$out/rootfs/usr/bin/$command_name" "$@" "$lib"
-ld -pagezero_size 0 -e _start -o "$out/obj/loader.image" "$out/obj/start.o" "$out/obj/loader.o"
+set --
+if [ -n "$deferred" ]; then set -- "$deferred"; fi
+ld -pagezero_size 0 -e _start -o "$out/obj/loader.image" "$out/obj/start.o" "$out/obj/loader.o" "$@"
 python3 "$src/make_dylinker.py" "$out/obj/loader.image" "$out/rootfs/usr/lib/dyld"
 printf '%s' 'kitsune-io' > "$out/rootfs/usr/share/kitsune-runtime/fixture"
