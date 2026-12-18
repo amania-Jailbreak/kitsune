@@ -178,6 +178,9 @@ pub fn iter() -> impl Iterator<Item = Vma> {
 
 /// Insert a region, keeping the table sorted. Fails on overlap or when full.
 pub fn insert(v: Vma) -> bool {
+    if v.start >= v.end || v.end > USER_END {
+        return false;
+    }
     let v = Vma {
         start: floor_page(v.start),
         end: ceil_page(v.end),
@@ -192,9 +195,6 @@ pub fn insert(v: Vma) -> bool {
         return false;
     }
     let t = table();
-    if t.used >= MAX_VMAS {
-        return false;
-    }
     // A guard may be stated more than once, and the two statements describe one
     // property — reserved, not mapped. The address space reserves the page that
     // contains address 0 before any image is loaded
@@ -216,10 +216,28 @@ pub fn insert(v: Vma) -> bool {
         {
             return true;
         }
+    }
+    let absorbs = |s: &Vma| {
+        v.kind == VmaKind::Guard && s.kind == VmaKind::Guard
+            && v.start <= s.start && s.end <= v.end
+    };
+    // Check all conflicts and capacity before removing any existing guard.
+    // A rejected insertion must leave the previous reservations intact.
+    let mut absorbed = 0;
+    for s in &t.slots[..t.used] {
+        if absorbs(s) {
+            absorbed += 1;
+        } else if v.start < s.end && s.start < v.end {
+            return false;
+        }
+    }
+    if t.used - absorbed >= MAX_VMAS {
+        return false;
+    }
+    if absorbed != 0 {
         let mut i = 0usize;
         while i < t.used {
-            let s = t.slots[i];
-            if s.kind == VmaKind::Guard && v.start <= s.start && s.end <= v.end {
+            if absorbs(&t.slots[i]) {
                 let mut k = i;
                 while k + 1 < t.used {
                     t.slots[k] = t.slots[k + 1];
@@ -231,10 +249,6 @@ pub fn insert(v: Vma) -> bool {
             }
             i += 1;
         }
-    }
-    // Reject overlap.
-    if t.slots[..t.used].iter().any(|s| v.start < s.end && s.start < v.end) {
-        return false;
     }
     // Find the insertion point (ascending start).
     let mut at = t.used;
