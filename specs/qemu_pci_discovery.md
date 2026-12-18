@@ -1,0 +1,7 @@
+# Read-only QEMU virt PCI discovery
+
+Enable `pci-discovery` at kernel build time for the QEMU ARM64 virt low-ECAM profile only. The probe checks the generated flattened device tree in pre-kernel RAM and matches one root-level generic PCI ECAM host, 2-cell address/size, `0x3f000000 + 0x01000000` and buses 0–15. Unsupported headers/layouts return before an MMIO mapping. [QEMU virt hardware documentation](https://www.qemu.org/docs/master/system/arm/virt.html) describes the bare-metal DTB location; the helper explicitly places the generated blob at that location for ELF launchers that omit it. It trims only padding, not device properties, to avoid overlapping the loaded kernel.
+
+Only bus 0's 1 MiB configuration aperture is mapped, using EL1-only read-only device pages in the existing module mapper. The guest reads identification, class and header type and honors the multifunction bit. It unmaps before continuing boot. There are no config writes, BAR or interrupt probing, bus numbering changes, DMA, NIC traffic, or Linux driver/module imports/execution. This is not Linux driver compatibility.
+
+Run `python3 kernel/tests/check_pci_discovery_qemu.py QEMU KERNEL OUTPUT_DIR` after building with `--features pci-discovery`. The helper uses an unconnected emulated hub and no optional NIC ROM. It checks present/absent devices, high-ECAM refusal, no-DTB refusal and the VFS regression baseline on both CPUs.

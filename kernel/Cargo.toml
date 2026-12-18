@@ -18,6 +18,8 @@ path = "src/main.rs"
 
 [features]
 quiet-payload = []
+pci-discovery = []
+rtl8139-resource-probe = ["pci-discovery"]
 
 [profile.dev]
 panic = "abort"
