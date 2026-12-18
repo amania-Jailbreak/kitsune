@@ -79,6 +79,7 @@ pub enum LoadError {
     NoEntry,
     NoText,
     BadAddr,
+    GuardReservation,
     OutOfMemory,
     NotExecute,
     TooManySegments,
@@ -254,23 +255,26 @@ pub(crate) unsafe fn map_segments_at(
     mapped: &mut usize,
 ) -> Result<(), LoadError> {
     for (seg, data) in macho.iter_segments() {
+        if seg.vmsize == 0 {
+            continue;
+        }
         let is_guard = seg.filesize == 0 && seg.initprot == 0;
         if is_guard {
             let start = seg.vmaddr.wrapping_add(slide);
-            let end = start.wrapping_add(seg.vmsize);
-            // Reserve the range so the VM layer can never hand it out, without
-            // allocating a single frame: an access traps in EL0 as a
-            // translation fault.
-            vma::insert(Vma::new(start, end, 0, VmaKind::Guard, seg.name()));
+            let end = start.checked_add(seg.vmsize).ok_or(LoadError::BadAddr)?;
+            // The segment may not start execution without the reservation
+            // required by page_zero_contract/address_zero_inaccessible.
+            if !vma::insert(Vma::new(start, end, 0, VmaKind::Guard, seg.name())) {
+                crate::println!(
+                    "> exec: {:<14} guard reservation failed at 0x{:x}..0x{:x}",
+                    seg.name(), start, end
+                );
+                return Err(LoadError::GuardReservation);
+            }
             crate::println!(
                 "> exec: {:<14} vmaddr 0x{:x}..0x{:x} guard (reserved, no frame)",
-                seg.name(),
-                seg.vmaddr,
-                seg.vmaddr.wrapping_add(seg.vmsize)
+                seg.name(), start, end
             );
-            continue;
-        }
-        if seg.vmsize == 0 {
             continue;
         }
         let start = map_segment(&seg, data, slide, mapped)?;

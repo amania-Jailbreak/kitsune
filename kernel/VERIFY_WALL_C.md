@@ -293,54 +293,34 @@ qemu-system-aarch64 -machine virt -cpu max,pauth-impdef=on -nographic \
   -kernel target/aarch64-unknown-none/release/kitsune-kernel
 ```
 
-Required in the `[payload]` section: the same blocks PASS, no `FAIL` or
-`MISMATCH` anywhere, the teardown line reports `0/1024 frames` and `14/128`
-tables, and the traced linker shows
+Required: the same regression groups pass, no `FAIL` or `MISMATCH` appears,
+and the teardown reports `0/1024 frames` and `14/128 tables`.
 
-```
-[trace #20] mach -15 (_kernelrpc_mach_vm_map_trap) args=(0x0, <cell>, 0x1000, 0x3fff, 0x1, 0x3) -> 0x0
-[trace #21] mach -12 (_kernelrpc_mach_vm_deallocate_trap) args=(0x0, <base>, 0x1000, 0x3fff, 0x1, 0x3) -> 0x0
-```
+The current dummy linker obtains its non-zero task name from `task_self_trap`.
+Compare that name to the first argument of the map and deallocate calls; do
+not require a particular numerical name. On the verified max/IMPDEF run,
+`shared_region_check_np` reported errno 22 (not configured), the map at trace
+#20 succeeded, and trace #21 deallocated the address it returned. No shared
+cache is implied by that successful ordinary mapping. The separate
+invalid-target case still requires an all-zero task name to be rejected.
 
-`x3 = 0x3fff` is the alignment mask and `x5 = 3` the protection; the program
-itself checks that the base the kernel returned is 16 KiB aligned and exits 1 if
-it is not.
+The dummy deliberately writes to the read-only second commpage after those
+calls. The observed stop for the current fixture is:
 
-**Changed expectation — the target name `0x0`.** The trace above was recorded
-before `vm_target_name_acceptance/task_target_denotation` was implemented. A
-target of `0x0` is the all-zero name, which the record lists under
-`refused_names` ("carries no right") and which `a_caller_with_no_name` says a
-system "must not accept", so the map now answers the invalid-destination value:
-
-```
-[trace #20] mach -15 (_kernelrpc_mach_vm_map_trap) args=(0x0, <cell>, 0x1000, 0x3fff, 0x1, 0x3) -> 0x10000003
-```
-
-Two outcomes are possible and both must be recorded, with the observed value:
-
-* if the linker holds a name for its own task and passes *that* (a non-zero
-  value from `task_self_trap`), the trace is unchanged from the old expectation
-  except that the first argument is that name, and the run goes on to
-  `trace #21` as before — this is the outcome the record wants;
-* if the linker really passes `0x0`, its map is refused with `0x10000003`, which
-  is the record's rule and not a defect of this kernel. Wall-C must then report
-  where the payload stopped and the expectation above must be updated to the
-  observed value.
-
-The run then ends at its deliberate fault (unchanged):
-
-```
-[trace] EL0 fault DABORT_EL0 at dyld+0x13d8 (FAR_EL1=0x0000000fffff4000, …)
+```text
+[trace] EL0 fault DABORT_EL0 at dyld+0x13dc (FAR_EL1=0x0000000fffff4000, …)
 [trace]   fault record: address=0x0000000fffff4000 kind=permission direction=write width=not carried (ISV=0) call_in_progress=false ec=36
 > payload: /usr/lib/dyld stopped with status 139: 22 call(s) traced, 1 without a handler, 1 EL0 fault(s)
 ```
 
-The second line is new and is the observation `stop_point_classification` asks
-for: the write into the read-only second commpage page is a **permission** fault
-(not a translation fault), which is what `commpage_ro_rules/second_page_contract`
-requires and what tells it apart from the guard case of §2. The stop point itself
-must not move: a stop *before* `trace #20` would mean the mapping trap or the
-write path regressed.
+The payload also reports the translation and VMA state before teardown: the
+faulting leaf must be mapped and its VMA identified as the commpage. Judge
+the stop by the address, fault kind and direction, preceding calls and
+teardown; the linker-relative instruction offset is a diagnostic, not a
+stable ABI requirement. For an external payload, retain its load ranges,
+bootstrap query results, mapping and deallocation history, fault record, and
+pre-teardown mapping line. Do not use this dummy fault to infer what stopped
+an external payload.
 
 ## 4. Regression cases (one requirement broken at a time)
 

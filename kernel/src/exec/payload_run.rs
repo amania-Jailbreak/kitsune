@@ -368,7 +368,37 @@ unsafe fn execute(label: &str, launch: &Launch) -> i32 {
         calls.faults
     );
 
-    // ---- teardown: no frame and no page table may be left behind ----
+    // The faulting page can only be inspected while this address space exists.
+    let fault = trace::last_fault();
+    if let (Some(addr), Some(kind)) = (fault.address(), fault.kind()) {
+        if (kind.is_translation() || kind.is_permission()) && addr < paging::USER_END {
+            let leaf = match paging::user_page_bits(addr) {
+                Some(_) => "mapped",
+                None => "unmapped",
+            };
+            if let Some(region) = crate::mm::vma::find(addr) {
+                crate::println!(
+                    "> payload: fault mapping at {:#x}: leaf={}, vma={} [{:#x}..{:#x}) prot={:#x}",
+                    addr, leaf, region.kind.name(), region.start, region.end, region.prot
+                );
+            } else {
+                crate::println!(
+                    "> payload: fault mapping at {:#x}: leaf={}, vma=none",
+                    addr, leaf
+                );
+            }
+        }
+    }
+
+    teardown();
+    status
+}
+
+/// Report and release payload mappings after execution or a failed launch.
+///
+/// # Safety
+/// The MMU must be active; no user context may be running.
+unsafe fn teardown() {
     let (frames, tables) = exec::release_address_space();
     crate::println!(
         "> payload: teardown released {} frame(s), {} page table(s) -> {}/{} frames, {}/{} tables",
@@ -380,7 +410,6 @@ unsafe fn execute(label: &str, launch: &Launch) -> i32 {
         paging::tables_total()
     );
     crate::drivers::uart::flush();
-    status
 }
 
 /// Run the staged payload program at EL0 and report its exit status.
@@ -490,7 +519,11 @@ pub unsafe fn run() -> i32 {
     };
     let launch = match launch {
         Some(l) => l,
-        None => return 1,
+        None => {
+            // A failed launch may still have installed earlier image segments.
+            teardown();
+            return 1;
+        }
     };
 
     let label = if linker_bytes.is_some() {
