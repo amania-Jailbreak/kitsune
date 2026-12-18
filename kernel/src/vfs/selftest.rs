@@ -39,6 +39,7 @@ const SYS_RENAME: u32 = 128;
 const SYS_MKDIR: u32 = 136;
 const SYS_UNLINK: u32 = 10;
 const SYS_FSYNC: u32 = 95;
+const SYS_PREAD: u32 = 153;
 const SYS_STAT: u32 = 188;
 const SYS_FSTAT: u32 = 189;
 const SYS_LSTAT: u32 = 190;
@@ -1602,4 +1603,63 @@ pub unsafe fn run() -> bool {
         if ok { "PASS" } else { "FAIL" }
     );
     ok
+}
+
+/// Exercises the same BSD dispatcher as the embedded VFS fixture, with data
+/// served by a device request instead of by the linked-in byte slice.
+pub(crate) fn disk_volume() {
+    if super::disk::find(b"probe.txt").is_none() {
+        crate::println!("[disk-vfs] probe: not run (no probe.txt fixture)");
+        return;
+    }
+    // SAFETY: the preceding probe ended, and these data/dirent pages are ours.
+    unsafe {
+        let Some(base) = page("disk-vfs-test") else {
+            crate::println!("[disk-vfs] probe: FAIL cannot map buffers");
+            return;
+        };
+        let root = path_at(base, D_PATH_A, b"/Volumes/KitDisk");
+        let leaf = path_at(base, D_PATH_B, b"probe.txt");
+        let name = path_at(base, D_PATH_C, b"/Volumes/KitDisk/probe.txt");
+        let up = path_at(base, D_PATH_D, b"/Volumes/KitDisk/..");
+        let folder = call(SYS_OPEN, &[root]);
+        let fd = call(SYS_OPENAT, &[folder.value, leaf]);
+        let absolute = call(SYS_OPEN, &[name]);
+        let parent = call(SYS_OPEN, &[up]);
+        let disk_identity = vfs::resolve(b"/Volumes/KitDisk", true).ok().map(|o| o.loc);
+        Set::reset();
+        let listed = enumerate_count(folder.value as i32, base + 0xc00, base + D_CELL, 512);
+        let mut yes = true;
+        row!(yes, "DISK-1", folder.ok() && fd.ok() && absolute.ok() && parent.ok()
+             && disk_identity == Some(vfs::Loc::DiskRoot) && listed.error == 0
+             && Set::find(b"probe.txt") == Some((1, spec::DT_REG)),
+             "directory, openat, absolute open and enumeration");
+
+        let stat = call(SYS_FSTAT, &[fd.value, base + D_STAT]);
+        let size = call(SYS_LSEEK, &[fd.value, 0, spec::SEEK_END as u64]);
+        let seek = call(SYS_LSEEK, &[fd.value, 506, spec::SEEK_SET as u64]);
+        let mut bytes = [0; 12];
+        let read = call(SYS_READ, &[fd.value, base + D_READ, bytes.len() as u64]);
+        let data_matches = get(base + D_READ, &mut bytes)
+            && bytes.iter().enumerate().all(|(i, &x)| x == (((i + 506) * 17 + 9) & 255) as u8);
+        row!(yes, "DISK-2", stat.ok() && get_u16(base + D_STAT + 4) & spec::S_IFMT == spec::S_IFREG
+             && get_u64(base + D_STAT + 96) == 600 && size.ok() && size.value == 600
+             && seek.ok() && seek.value == 506 && read.ok() && read.value == 12 && data_matches,
+             "stat size=600 and bytes across sector boundary");
+
+        let at = call(SYS_PREAD, &[fd.value, base + D_READ, 12, 598]);
+        let pos = call(SYS_LSEEK, &[fd.value, 0, spec::SEEK_CUR as u64]);
+        let eof = call(SYS_PREAD, &[fd.value, base + D_READ, 12, 600]);
+        let ro = call(SYS_OPEN, &[name, 1]);
+        let map = call(SYS_MMAP, &[0, spec::MMAP_OFFSET_ALIGN, PROT_READ as u64, MAP_PRIVATE as u64, fd.value, 0]);
+        row!(yes, "DISK-3", at.ok() && at.value == 2 && pos.ok() && pos.value == 518
+             && eof.ok() && eof.value == 0 && ro.failed_with(errno::EROFS) && map.failed_with(errno::ENOTSUP),
+             "pread preserved position, EOF and read-only/unsupported mmap");
+
+        for desc in [folder, fd, absolute, parent] {
+            if desc.ok() { let _ = call(SYS_CLOSE, &[desc.value]); }
+        }
+        let _ = vm::unmap(base, PAGE_SIZE as u64);
+        crate::println!("[disk-vfs] probe: {}", if yes { "PASS" } else { "FAIL" });
+    }
 }

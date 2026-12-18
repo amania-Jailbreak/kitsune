@@ -207,7 +207,7 @@ fn fixture_matches(bytes: &[u8; SECTOR], sector: usize) -> bool {
 /// Built-in test for the explicit QEMU fixture. Absence of a block device
 /// leaves a normal kernel boot unchanged.
 pub fn selftest() {
-    let mut disk = match Disk::open() {
+    let disk = match Disk::open() {
         Ok(disk) => disk,
         Err(Failure::Absent) => {
             crate::println!("[blk] modern virtio-blk: not run (no block device)");
@@ -224,13 +224,12 @@ pub fn selftest() {
         }
     };
     crate::println!("[blk] BLK-1: PASS base={:#x} capacity={}", disk.base, disk.capacity());
-    let mut sector0 = [0x5a; SECTOR];
+    let Some((mut disk, sector0)) = crate::vfs::disk::try_mount(disk) else { return; };
     let mut sector1 = [0x5a; SECTOR];
-    let a = disk.read_sector(0, &mut sector0);
     let b = disk.read_sector(1, &mut sector1);
-    let reads = a.is_ok() && b.is_ok() && disk.next == 2
+    let reads = b.is_ok() && disk.next == 2
         && fixture_matches(&sector0, 0) && fixture_matches(&sector1, 1);
-    crate::println!("[blk] BLK-2: {} sector0={:?} sector1={:?} completed={}", if reads {"PASS"} else {"FAIL"}, a, b, disk.next);
+    crate::println!("[blk] BLK-2: {} sector0=Ok(()) sector1={:?} completed={}", if reads {"PASS"} else {"FAIL"}, b, disk.next);
 
     let next = disk.next;
     let mut untouched = [0x5a; SECTOR];

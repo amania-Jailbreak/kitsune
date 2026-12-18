@@ -22,6 +22,7 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
+pub(crate) mod disk;
 pub mod ops;
 pub mod selftest;
 pub mod tree;
@@ -191,7 +192,7 @@ pub fn size(fd: i32) -> Result<u64, i32> {
     let obj = object(fd).ok_or(errno::EBADF)?;
     match obj.kind {
         Kind::Dir => Err(errno::EISDIR),
-        Kind::File | Kind::Link => Ok(tree::data(obj.loc).map(|d| d.len() as u64).unwrap_or(0)),
+        Kind::File | Kind::Link => Ok(tree::content_size(obj.loc)),
     }
 }
 
@@ -201,14 +202,7 @@ pub fn read_at(fd: i32, off: u64, out: &mut [u8]) -> Result<usize, i32> {
     if obj.kind == Kind::Dir {
         return Err(errno::EISDIR);
     }
-    let data = tree::data(obj.loc).unwrap_or(&[]);
-    if off >= data.len() as u64 {
-        return Ok(0);
-    }
-    let start = off as usize;
-    let n = core::cmp::min(out.len(), data.len() - start);
-    out[..n].copy_from_slice(&data[start..start + n]);
-    Ok(n)
+    tree::read_content(obj.loc, off, out)
 }
 
 /// Read at the descriptor's position and advance it.
@@ -222,14 +216,8 @@ pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
     if obj.kind == Kind::Dir {
         return Err(errno::EISDIR);
     }
-    let data = tree::data(obj.loc).unwrap_or(&[]);
     let pos = table()[i].pos;
-    if pos >= data.len() as u64 {
-        return Ok(0);
-    }
-    let start = pos as usize;
-    let n = core::cmp::min(out.len(), data.len() - start);
-    out[..n].copy_from_slice(&data[start..start + n]);
+    let n = tree::read_content(obj.loc, pos, out)?;
     table()[i].pos = pos + n as u64;
     Ok(n)
 }
@@ -249,7 +237,7 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Result<u64, i32> {
         }
         return Err(errno::EINVAL);
     }
-    let len = tree::data(obj.loc).map(|d| d.len() as u64).unwrap_or(0) as i64;
+    let len = tree::content_size(obj.loc) as i64;
     let base = match whence {
         w if w == spec::SEEK_SET => 0,
         w if w == spec::SEEK_CUR => table()[i].pos as i64,
