@@ -55,6 +55,7 @@ pub mod report_contract;
 mod tty;
 pub mod trace;
 mod rusage;
+pub(crate) mod itimer;
 pub mod vm_contract;
 
 /// The trap table's index sets and routing vectors, generated from

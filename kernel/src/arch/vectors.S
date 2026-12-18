@@ -218,9 +218,6 @@ exc_common:
     ldr w0, [sp, #OFF_ORIGIN]
     cmp w0, #2
     b.lo resume_interrupted
-    ldr w0, [sp, #OFF_KIND]
-    cmp w0, #1
-    b.eq resume_interrupted
     ldr x0, =user_exit_requested
     ldr w0, [x0]
     cbnz w0, user_exit_path
