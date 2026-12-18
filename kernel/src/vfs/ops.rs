@@ -120,23 +120,40 @@ fn mount_is_read_only(index: u8) -> bool {
 // The type report (`type_report/stat_mode`)
 // ---------------------------------------------------------------------------
 
-/// The permission bits this backend reports. No row compares them; the record
-/// fixes only how the type is read, and every reader masks with `S_IFMT` first.
-fn permissions(obj: Obj) -> u16 {
-    match obj.kind {
+/// File ownership and discretionary mode exposed by the root backend.
+/// Never treat host ownership or set-ID bits as guest privileges.
+#[derive(Clone, Copy)]
+struct OwnerMode { uid: u32, gid: u32, bits: u16 }
+
+fn owner_mode(obj: Obj) -> OwnerMode {
+    let bits = match obj.kind {
         Kind::Dir => 0o755,
-        Kind::File => {
-            let bits = match obj.loc {
-                Loc::Placed(index) => spec::PLACED.get(index as usize)
-                    .and_then(|node| crate::exec::payload::entry(node.path))
-                    .map(|file| file.execute_bits).unwrap_or(0),
-                _ => 0,
-            };
-            0o444 | bits
+        Kind::File => match obj.loc {
+            Loc::Placed(index) => spec::PLACED.get(index as usize)
+                .and_then(|node| crate::exec::payload::entry(node.path))
+                .map_or(0o444, |file| file.permissions),
+            _ => 0o444,
         },
         Kind::Char => 0o666,
         Kind::Link => 0o777,
-    }
+    };
+    OwnerMode { uid: 0, gid: 0, bits }
+}
+
+fn may_access(obj: Obj, mode: u32, real: bool) -> bool {
+    let c = crate::syscall::credentials::current();
+    let uid = if real { c.user.real } else { c.user.effective };
+    let gid = if real { c.group.real } else { c.group.effective };
+    let OwnerMode { uid: owner, gid: group, bits } = owner_mode(obj);
+    let bits = u32::from(bits);
+    // A privileged caller still cannot execute a non-executable regular file.
+    if uid == 0 { return mode & 1 == 0 || obj.kind != Kind::File || bits & 0o111 != 0; }
+    let class = if uid == owner { bits >> 6 } else if gid == group { bits >> 3 } else { bits };
+    mode & !class == 0
+}
+
+pub(crate) fn check_exec(obj: Obj) -> Result<(), i32> {
+    if obj.kind == Kind::File && may_access(obj, 1, false) { Ok(()) } else { Err(errno::EACCES) }
 }
 
 /// Write the `stat64` of `obj` to `addr`.
@@ -144,11 +161,11 @@ fn publish(addr: u64, obj: Obj) -> SyscallResult {
     let size = if obj.kind == Kind::Dir { PAGE_SIZE as i64 } else { tree::content_size(obj.loc) as i64 };
     let dev = if matches!(obj.loc, Loc::DiskRoot | Loc::DiskFile(_)) { 2 } else { 1 };
     let rdev = if tree::is_tty(obj.loc) { 2 } else if obj.kind == Kind::Char { 1 } else { 0 };
-    publish_stat(addr, dev, obj.kind.file_type() | permissions(obj), tree::nlink(obj.loc),
+    publish_stat(addr, dev, obj.kind.file_type(), owner_mode(obj), tree::nlink(obj.loc),
                  tree::identity(obj.loc), rdev, size)
 }
 
-fn publish_stat(addr: u64, dev: u32, mode: u16, links: u16, ino: u64, rdev: u32,
+fn publish_stat(addr: u64, dev: u32, kind: u16, metadata: OwnerMode, links: u16, ino: u64, rdev: u32,
                 size: i64) -> SyscallResult {
     if addr == 0 {
         return SyscallResult::err(errno::EFAULT);
@@ -162,11 +179,11 @@ fn publish_stat(addr: u64, dev: u32, mode: u16, links: u16, ino: u64, rdev: u32,
     };
     let st = Stat64 {
         st_dev: dev,
-        st_mode: mode,
+        st_mode: kind | metadata.bits,
         st_nlink: links,
         st_ino: ino,
-        st_uid: 0,
-        st_gid: 0,
+        st_uid: metadata.uid,
+        st_gid: metadata.gid,
         st_rdev: rdev,
         _pad0: 0,
         // A system without a creation time leaves the field zero rather than
@@ -230,6 +247,11 @@ fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
     if flags & O_DIRECTORY != 0 && obj.kind != Kind::Dir {
         return SyscallResult::err(errno::ENOTDIR);
     }
+    let access = flags as u32 & spec::O_ACCMODE;
+    let need = if access == spec::O_WRONLY { 2 } else if access == spec::O_RDWR { 6 } else { 4 };
+    if !(wrote && obj.kind == Kind::Dir) && !may_access(obj, need, false) {
+        return SyscallResult::err(errno::EACCES);
+    }
     if obj.kind == Kind::Char {
         if tree::is_tty(obj.loc) && !crate::drivers::uart::console_present() {
             return SyscallResult::err(errno::ENXIO);
@@ -273,7 +295,7 @@ fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
 }
 
 /// Query the same directory tree, read-only policy and permission bits as
-/// open/stat. The current ordinary identity has uid/gid 0 and does not vary.
+/// open/stat, but select the permission class using real IDs.
 fn h_access(args: &[u64; 8]) -> SyscallResult {
     let mode = args[1] as u32;
     if mode & !7 != 0 {
@@ -291,7 +313,7 @@ fn h_access(args: &[u64; 8]) -> SyscallResult {
     if mode & 2 != 0 && obj.kind != Kind::Char {
         return refuses_change();
     }
-    if mode & 1 != 0 && permissions(obj) & 0o111 == 0 {
+    if !may_access(obj, mode, true) {
         return SyscallResult::err(errno::EACCES);
     }
     if mode != 0 && tree::is_tty(obj.loc) && !crate::drivers::uart::console_present() {
@@ -731,7 +753,7 @@ fn h_lstat(args: &[u64; 8]) -> SyscallResult {
 
 fn h_fstat(args: &[u64; 8]) -> SyscallResult {
     if let Some((ino, queued)) = vfs::pipe_metadata(args[0] as i32) {
-        return publish_stat(args[1], 3, spec::S_IFIFO | 0o600, 0, ino, 0, queued);
+        return publish_stat(args[1], 3, spec::S_IFIFO, OwnerMode { uid: 0, gid: 0, bits: 0o600 }, 0, ino, 0, queued);
     }
     match vfs::object(args[0] as i32) {
         Some(obj) => publish(args[1], obj),

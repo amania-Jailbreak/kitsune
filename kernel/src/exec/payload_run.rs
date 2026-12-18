@@ -369,6 +369,7 @@ pub(super) unsafe fn launch_static(
 unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> i32 {
     use crate::syscall::proc;
 
+    crate::syscall::credentials::reset_root();
     let quiet = cfg!(feature = "quiet-payload") && !system_initialization;
     if system_initialization {
         proc::begin_system_initialization();
@@ -471,6 +472,7 @@ unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> 
         crate::syscall::child::clear_session();
         proc::end_system_initialization();
     }
+    crate::syscall::credentials::reset_root();
     teardown();
     status
 }

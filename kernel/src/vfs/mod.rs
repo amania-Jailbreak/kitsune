@@ -56,13 +56,15 @@ struct Open {
     index: u32,
     status: u32,
     pipe: Option<pipe::End>,
+    udp: Option<u8>,
+    tcp: bool,
     console: bool,
 }
 
 const VACANT: Open = Open {
     refs: 0,
     obj: Obj { kind: Kind::Dir, loc: tree::ROOT },
-    pos: 0, index: 0, status: 0, pipe: None, console: false,
+    pos: 0, index: 0, status: 0, pipe: None, udp: None, tcp: false, console: false,
 };
 
 #[derive(Clone, Copy)]
@@ -172,7 +174,7 @@ pub fn object(fd: i32) -> Option<Obj> { index_of(fd).and_then(|i| {
         if item.console {
             resolve(b"/dev/tty", true).ok()
         } else {
-            item.pipe.is_none().then_some(item.obj)
+            (item.pipe.is_none() && item.udp.is_none() && !item.tcp).then_some(item.obj)
         }
     }) }
 
@@ -183,9 +185,32 @@ pub fn open_obj(obj: Obj) -> Result<i32, i32> {
 pub fn open_with_flags(obj: Obj, status: u32, flags: u32) -> Result<i32, i32> {
     let fd = fds().iter().position(|d| d.description.is_none()).ok_or(errno::EMFILE)?;
     let i = table().iter().position(|o| o.refs == 0).ok_or(errno::EMFILE)?;
-    table()[i] = Open { refs: 1, obj, pos: 0, index: 0, status, pipe: None, console: false };
+    table()[i] = Open { refs: 1, obj, pos: 0, index: 0, status, pipe: None, udp: None, tcp: false, console: false };
     fds()[fd] = Descriptor { description: Some(i), flags };
     Ok(number_of(fd))
+}
+
+pub(crate) fn open_udp(slot: u8) -> Result<i32, i32> {
+    let fd = fds().iter().position(|d| d.description.is_none()).ok_or(errno::EMFILE)?;
+    let i = table().iter().position(|o| o.refs == 0).ok_or(errno::EMFILE)?;
+    table()[i] = Open { refs: 1, status: 2, udp: Some(slot), ..VACANT };
+    fds()[fd] = Descriptor { description: Some(i), flags: 0 };
+    Ok(number_of(fd))
+}
+
+pub(crate) fn open_tcp() -> Result<i32, i32> {
+    let fd = fds().iter().position(|d| d.description.is_none()).ok_or(errno::EMFILE)?;
+    let i = table().iter().position(|o| o.refs == 0).ok_or(errno::EMFILE)?;
+    table()[i] = Open { refs: 1, status: 2, tcp: true, ..VACANT };
+    fds()[fd] = Descriptor { description: Some(i), flags: 0 };
+    Ok(number_of(fd))
+}
+pub(crate) fn tcp_endpoint(fd: i32) -> bool {
+    index_of(fd).is_some_and(|id| table()[id].tcp)
+}
+
+pub(crate) fn udp_endpoint(fd: i32) -> Option<u8> {
+    table()[index_of(fd)?].udp
 }
 
 pub fn close(fd: i32) -> Result<(), i32> {
@@ -195,6 +220,8 @@ pub fn close(fd: i32) -> Result<(), i32> {
     table()[i].refs -= 1;
     if table()[i].refs == 0 {
         if let Some(end) = table()[i].pipe { pipe::close(end); }
+        if let Some(slot) = table()[i].udp { crate::drivers::virtio_net::udp::release(slot); }
+        if table()[i].tcp { crate::drivers::virtio_net::tcp::release(); }
         table()[i] = VACANT;
     }
     Ok(())
@@ -251,7 +278,7 @@ pub fn status_flags(fd: i32) -> Result<u32, i32> {
 pub fn is_console_endpoint(fd: i32) -> bool {
     index_of(fd).is_some_and(|id| {
         let item = table()[id];
-        item.console || (item.pipe.is_none() && tree::is_tty(item.obj.loc))
+        item.console || (item.pipe.is_none() && item.udp.is_none() && !item.tcp && tree::is_tty(item.obj.loc))
     })
 }
 
@@ -393,6 +420,7 @@ pub fn read_at(fd: i32, off: u64, out: &mut [u8]) -> Result<usize, i32> {
 /// alone: a mistaken read must report itself and cost the caller no entry
 /// (`descriptor_contract/directory_descriptor.read_on_a_directory`).
 pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
+    if udp_endpoint(fd).is_some() || tcp_endpoint(fd) { return Err(errno::EOPNOTSUPP); }
     let i = index_of(fd).ok_or(errno::EBADF)?;
     let obj = table()[i].obj;
     if obj.kind == Kind::Dir {
@@ -410,6 +438,7 @@ pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
 /// enumeration, which is how a program enumerates one directory twice through one
 /// descriptor (`descriptor_contract/directory_descriptor.rewind`).
 pub fn seek(fd: i32, offset: i64, whence: i32) -> Result<u64, i32> {
+    if udp_endpoint(fd).is_some() || tcp_endpoint(fd) { return Err(errno::ESPIPE); }
     let i = index_of(fd).ok_or(errno::EBADF)?;
     let obj = table()[i].obj;
     if obj.kind == Kind::Dir {
@@ -440,6 +469,7 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Result<u64, i32> {
 /// directory_descriptor.must_not`), so two descriptors of one directory walk
 /// independently.
 pub fn peek_entry(fd: i32) -> Result<Option<tree::Entry>, i32> {
+    if udp_endpoint(fd).is_some() || tcp_endpoint(fd) { return Err(errno::ENOTDIR); }
     let i = index_of(fd).ok_or(errno::EBADF)?;
     let obj = table()[i].obj;
     if obj.kind != Kind::Dir {

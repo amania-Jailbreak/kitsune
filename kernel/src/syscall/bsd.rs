@@ -64,6 +64,9 @@ const STDOUT: i32 = write_entry::FD_STDOUT;
 fn h_write(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     if !crate::vfs::is_open(fd) { return SyscallResult::err(errno::EBADF); }
+    if crate::vfs::tcp_endpoint(fd) {
+        return crate::drivers::virtio_net::tcp::write(args[1], args[2]);
+    }
     if crate::vfs::is_console_endpoint(fd) {
         return if crate::vfs::tty_writable(fd) {
             console_write(STDOUT, args[1], args[2])
@@ -135,6 +138,9 @@ fn h_read(args: &[u64; 8]) -> SyscallResult {
     let buf = args[1];
     let nbyte = args[2];
     if !crate::vfs::is_open(fd) { return SyscallResult::err(errno::EBADF); }
+    if crate::vfs::tcp_endpoint(fd) {
+        return crate::drivers::virtio_net::tcp::read(args[1], args[2]);
+    }
     if crate::vfs::is_console_endpoint(fd) {
         return if crate::vfs::tty_readable(fd) {
             // Treat physical input polling as blocked time, not CPU usage.
@@ -361,7 +367,7 @@ fn h_getuid(_args: &[u64; 8]) -> SyscallResult {
 }
 
 fn h_geteuid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(proc::uid())
+    SyscallResult::ok(proc::euid())
 }
 
 fn h_getgid(_args: &[u64; 8]) -> SyscallResult {
@@ -369,7 +375,7 @@ fn h_getgid(_args: &[u64; 8]) -> SyscallResult {
 }
 
 fn h_getegid(_args: &[u64; 8]) -> SyscallResult {
-    SyscallResult::ok(proc::gid())
+    SyscallResult::ok(proc::egid())
 }
 
 fn h_getppid(_args: &[u64; 8]) -> SyscallResult {
@@ -562,6 +568,10 @@ pub(crate) const CALLS: &[Binding] = &[
         handler: h_abort_with_payload,
     }, // abort_with_payload (521)
     Binding { number: 20, handler: h_getpid }, // getpid
+    Binding { number: 23, handler: super::credentials::setuid },
+    Binding { number: 181, handler: super::credentials::setgid },
+    Binding { number: 182, handler: super::credentials::setegid },
+    Binding { number: 183, handler: super::credentials::seteuid },
     Binding { number: 24, handler: h_getuid }, // getuid
     Binding { number: 25, handler: h_geteuid }, // geteuid
     Binding { number: 39, handler: h_getppid }, // getppid

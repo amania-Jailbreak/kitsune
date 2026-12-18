@@ -505,6 +505,7 @@ fn spawn_one(args: &[u64; 8]) -> Result<(), i32> {
     let st = state();
     st.next_pid = pid + 1;
     st.jobs[at] = Job { pid, phase: Phase::Runnable(initial), usage: Usage::ZERO, pgid: st.owner.unwrap().pid, execed: true };
+    super::credentials::inherit(slot(at));
     Ok(())
 }
 
@@ -857,6 +858,7 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
         initial.frame.x[1] = 1;
         let st = state();
         st.jobs[at] = Job { pid, phase: Phase::Runnable(initial), usage: Usage::ZERO, pgid: st.owner.unwrap().pid, execed: false };
+        super::credentials::inherit(slot(at));
         return;
     }
     match state().request.take() {
@@ -884,8 +886,14 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
 /// Until IDs, descriptor inheritance and Mach namespaces are fully modeled,
 /// no child operation may reach a global task object of another process.
 pub(super) fn allows_bsd(number: u32) -> bool {
+    if number == 500 || crate::drivers::virtio_net::udp::allows(number)
+        || crate::drivers::virtio_net::tcp::allows(number)
+        || number == 274 && crate::drivers::virtio_net::admin::enabled()
+    {
+        return true;
+    }
     if ordinary_signal_slot().is_some() && matches!(number, 46 | 48 | 52 | 81 | 82 | 117 | 184) {
         return true;
     }
-    matches!(number, 1 | 3..=7 | 12 | 13 | 20 | 24 | 25 | 33 | 37 | 39 | 41 | 42 | 43 | 47 | 54 | 58 | 59 | 73 | 74 | 90 | 92 | 188..=190 | super::limits::GETRLIMIT | 196 | 197 | 199 | 202 | 400)
+    matches!(number, 1 | 3..=7 | 12 | 13 | 20 | 23..=25 | 33 | 37 | 39 | 41 | 42 | 43 | 47 | 54 | 58 | 59 | 73 | 74 | 90 | 92 | 181..=183 | 188..=190 | super::limits::GETRLIMIT | 196 | 197 | 199 | 202 | 400)
 }
