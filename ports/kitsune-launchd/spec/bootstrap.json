@@ -10,26 +10,29 @@
     "A system-init build selects the exact staged regular file /sbin/launchd and never falls back to another executable.",
     "After kernel diagnostics and successful binary mapping, the kernel installs PID 1 with parent PID 0 and real/effective UID and GID 0, then enters EL0.",
     "The process validates its identity and verifies that no child is available; ECHILD leaves the supplied status cell unchanged.",
-    "The process opens and reads its project-owned boot configuration through /etc, validates the version and timer period, and waits for a hardware deadline.",
+    "The process opens and reads its project-owned boot configuration through /etc, validates the version, timer period and selected job path.",
+    "Start one configured static service via posix_spawn entry 244; blocking wait4 observes and reaps its real completion. Report readiness only if the child exits normally with code zero.",
     "Readiness is printed only after a successful observed deadline. A second observed deadline demonstrates liveness; the process remains resident and waits without a userspace spin loop."
   ],
   "config": {
     "path": "/etc/kitsune/launchd.conf",
     "encoding": "ASCII",
-    "format": "KITSUNE-LAUNCHD/1\\nperiod_ms=<decimal>\\n",
+    "format": "KITSUNE-LAUNCHD/1\\nperiod_ms=<decimal>\\nprogram=<absolute guest path>\\n",
     "minimum_period_ms": 20,
     "maximum_period_ms": 1000,
-    "maximum_bytes": 64
+    "maximum_bytes": 128,
+    "maximum_program_bytes": 63
   },
   "failures": {
     "missing_init": "build refuses the missing selected node; no fallback",
     "malformed_init": "kernel prints init launch failure, with no EL0 entry for init",
     "identity": "guest exit 90 without readiness",
     "config": "guest exit 91 without readiness",
-    "timer": "guest exit 92 without readiness on first wait failure"
+    "timer": "guest exit 92 without readiness on first wait failure",
+    "job": "guest exit 93 if the configured service cannot be started or does not exit normally with code zero"
   },
   "unobserved": [
     "Apple launchd process internals, job format and compatibility behavior",
-    "multiple process address spaces, real spawn, reparenting and child wait"
+    "general multi-process scheduling, inherited descriptors/action descriptors, service restart and Mach IPC namespaces"
   ]
 }

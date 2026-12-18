@@ -9,19 +9,29 @@ struct result {
     unsigned carry;
 };
 
-static struct result svc(long number, u64 arg0, u64 arg1, u64 arg2, u64 arg3) {
+static struct result call5(long number, u64 arg0, u64 arg1, u64 arg2, u64 arg3, u64 arg4) {
     register u64 x0 __asm__("x0") = arg0;
     register u64 x1 __asm__("x1") = arg1;
     register u64 x2 __asm__("x2") = arg2;
     register u64 x3 __asm__("x3") = arg3;
+    register u64 x4 __asm__("x4") = arg4;
     register long x16 __asm__("x16") = number;
     unsigned carry;
     __asm__ volatile("svc #0x80\n\tcset %w[carry], cs"
         : "+r"(x0), [carry] "=&r"(carry)
-        : "r"(x1), "r"(x2), "r"(x3), "r"(x16)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x16)
         : "cc", "memory");
     return (struct result){x0, carry};
 }
+
+static struct result svc(long number, u64 a, u64 b, u64 c, u64 d) {
+    return call5(number, a, b, c, d, 0);
+}
+
+struct configuration {
+    unsigned period;
+    char program[64];
+};
 
 static int equals(const char *s, const char *t) {
     while (*s && *s == *t) {
@@ -63,25 +73,42 @@ static int verify_identity(u64 argc, const char *const *argv) {
         && child.carry && child.value == 10 && child_status == 0x2b3c4d5eU;
 }
 
-static unsigned parse_config(const char *buf, u64 count) {
+static int parse_config(const char *buf, u64 count, struct configuration *config) {
     static const char header[] = "KITSUNE-LAUNCHD/1\nperiod_ms=";
+    static const char job[] = "program=";
     const unsigned first = sizeof(header) - 1;
-    unsigned period = 0;
-    if (count <= first + 1 || count > first + 5 || buf[count - 1] != '\n')
+    if (count <= first || buf[count - 1] != '\n')
         return 0;
     for (unsigned i = 0; i < first; ++i)
         if (buf[i] != header[i])
             return 0;
-    for (unsigned i = first; i < count - 1; ++i) {
-        if (buf[i] < '0' || buf[i] > '9')
-            return 0;
+    unsigned i = first, period = 0;
+    while (i < count && buf[i] >= '0' && buf[i] <= '9' && i - first < 4) {
         period = period * 10 + (unsigned)(buf[i] - '0');
+        ++i;
     }
-    return period >= 20 && period <= 1000 ? period : 0;
+    if (period < 20 || period > 1000 || i >= count || buf[i++] != '\n')
+        return 0;
+    for (unsigned k = 0; k < sizeof(job) - 1; ++k)
+        if (i >= count || buf[i++] != job[k])
+            return 0;
+    const u64 length = count - i - 1;
+    if (length < 2 || length >= sizeof(config->program) || buf[i] != '/')
+        return 0;
+    for (unsigned k = 0; k < length; ++k) {
+        const char c = buf[i + k];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+              || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '/'))
+            return 0;
+        config->program[k] = c;
+    }
+    config->program[length] = 0;
+    config->period = period;
+    return 1;
 }
 
-static unsigned load_config(void) {
-    char bytes[64];
+static int load_config(struct configuration *out) {
+    char bytes[128];
     u64 used = 0;
     struct result config = svc(5, (u64)"/etc/kitsune/launchd.conf", 0, 0, 0);
     if (config.carry)
@@ -99,7 +126,16 @@ static unsigned load_config(void) {
             break;
         used += read.value;
     }
-    return result_is(svc(6, config.value, 0, 0, 0), 0) ? parse_config(bytes, used) : 0;
+    return result_is(svc(6, config.value, 0, 0, 0), 0) ? parse_config(bytes, used, out) : 0;
+}
+
+static int run_initial_job(const char *path) {
+    u32 pid = 0, status = 0xffffffffU;
+    const char *const args[] = {path, "boot", 0};
+    const char *const env[] = {"KITSUNE_SERVICE=bootstrap", 0};
+    if (!result_is(call5(244, (u64)&pid, (u64)path, 0, (u64)args, (u64)env), 0) || pid <= 1)
+        return 0;
+    return result_is(svc(7, pid, (u64)&status, 0, 0), pid) && status == 0;
 }
 
 static u64 ticks_now(void) {
@@ -128,11 +164,14 @@ __attribute__((noreturn)) void launchd(u64 argc, const char *const *argv) {
     if (!verify_identity(argc, argv))
         fail("[launchd] FAIL identity or child ownership\n", 90);
     message("[launchd] PID 1 identity verified; no children\n");
-    const unsigned period = load_config();
-    if (!period)
+    struct configuration config;
+    if (!load_config(&config))
         fail("[launchd] FAIL boot configuration\n", 91);
     message("[launchd] boot configuration loaded\n");
-    const u64 delay = timer_delta(period);
+    if (!run_initial_job(config.program))
+        fail("[launchd] FAIL initial job did not complete successfully\n", 93);
+    message("[launchd] initial job exited 0 and was reaped\n");
+    const u64 delay = timer_delta(config.period);
     if (!wait_period(delay))
         fail("[launchd] FAIL hardware wait\n", 92);
     message("[launchd] READY\n");

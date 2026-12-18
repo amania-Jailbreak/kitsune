@@ -1,0 +1,90 @@
+//! Address spaces for the resident init and one optional supervised child.
+//! Task/exception-frame state lives in the lifecycle code, not in the MMU.
+//! Licence: MIT OR Apache-2.0.
+
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+use crate::mm::{page_zero, paging};
+use crate::vfs;
+
+pub(crate) const COUNT: usize = 2;
+const PARENT: usize = 0;
+const CHILD: usize = 1;
+
+static CURRENT: AtomicUsize = AtomicUsize::new(PARENT);
+// The root in slot 0 is assigned by MMU boot, not released by this module.
+static mut ROOTS: [u64; COUNT] = [0; COUNT];
+
+/// Which translation space owns the active user addresses and bookkeeping.
+pub fn current() -> usize {
+    CURRENT.load(Relaxed)
+}
+
+/// Create a clean second space and select it. On failure slot 0 stays active.
+/// The current process may then map the new image and switch back to slot 0.
+///
+/// # Safety
+/// EL1, with IRQ masked, no live references into either user space across the
+/// call, and no concurrent mutation of kernel mappings.
+pub unsafe fn init_second() -> bool {
+    if current() != PARENT || (*core::ptr::addr_of!(ROOTS))[CHILD] != 0 {
+        return false;
+    }
+    let parent_root = paging::ttbr0_root_pa();
+    let parent_cwd = vfs::cwd();
+    let Some(child_root) = paging::clone_kernel_root() else {
+        return false;
+    };
+    *core::ptr::addr_of_mut!(ROOTS) = [parent_root, child_root];
+    assert!(switch_to(CHILD));
+    // A child starts with a fresh descriptor table. The supported profile
+    // uses only the console and the inherited current working directory.
+    vfs::close_all();
+    vfs::set_cwd(parent_cwd);
+    if !page_zero::reserve() {
+        retire_second();
+        return false;
+    }
+    true
+}
+
+/// Select an allocated space, or return false without changing it.
+///
+/// # Safety
+/// EL1 with IRQ masked; do not hold live user references across this call.
+pub unsafe fn switch_to(slot: usize) -> bool {
+    if slot >= COUNT {
+        return false;
+    }
+    if current() == slot {
+        return paging::ttbr0_root_pa() != 0;
+    }
+    let target = (*core::ptr::addr_of!(ROOTS))[slot];
+    if target == 0 {
+        return false;
+    }
+    paging::activate_root(target);
+    CURRENT.store(slot, Relaxed);
+    true
+}
+
+/// Free all child mappings and its root; leaves slot 0 active.
+///
+/// # Safety
+/// EL1 with IRQ masked. Neither EL0 slots nor orphaned user references may
+/// run while the child address space is being retired.
+pub unsafe fn retire_second() -> bool {
+    let child = (*core::ptr::addr_of!(ROOTS))[CHILD];
+    if child == 0 || !switch_to(CHILD) {
+        return false;
+    }
+    vfs::close_all();
+    super::release_address_space();
+    // release_address_space renews the guard for an ordinary reuse; the
+    // retired slot instead needs to start with blank metadata on its next use.
+    crate::mm::vma::reset();
+    assert!(switch_to(PARENT));
+    (*core::ptr::addr_of_mut!(ROOTS))[CHILD] = 0;
+    paging::destroy_kernel_root(child);
+    true
+}

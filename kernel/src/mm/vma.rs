@@ -111,21 +111,24 @@ impl Vma {
     }
 }
 
-/// The VMA table (single user address space in this milestone).
+/// The VMA table of one user address space.
 struct Table {
     slots: [Vma; MAX_VMAS],
     /// Number of slots in use.
     used: usize,
 }
 
-static mut TABLE: Table = Table {
+const EMPTY_TABLE: Table = Table {
     slots: [Vma::EMPTY; MAX_VMAS],
     used: 0,
 };
 
+static mut TABLES: [Table; crate::exec::space::COUNT] =
+    [EMPTY_TABLE; crate::exec::space::COUNT];
+
 #[inline]
 fn table() -> &'static mut Table {
-    unsafe { &mut *core::ptr::addr_of_mut!(TABLE) }
+    unsafe { &mut (*core::ptr::addr_of_mut!(TABLES))[crate::exec::space::current()] }
 }
 
 fn ceil_page(v: u64) -> u64 {

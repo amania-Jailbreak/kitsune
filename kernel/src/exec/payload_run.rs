@@ -356,6 +356,7 @@ unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> 
     use crate::syscall::proc;
 
     if system_initialization {
+        crate::syscall::child::clear_session();
         proc::begin_system_initialization();
         crate::println!(
             "[init] entering /sbin/launchd as pid={} ppid={} uid={} gid={}",
@@ -434,6 +435,7 @@ unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> 
         if crate::thread::active() {
             crate::thread::end_task();
         }
+        crate::syscall::child::clear_session();
         proc::end_system_initialization();
     }
     teardown();

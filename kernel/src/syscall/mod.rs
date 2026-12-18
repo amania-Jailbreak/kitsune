@@ -39,6 +39,7 @@ use crate::abi::errno;
 use crate::arch::saved_state::{self, ArmSavedState64};
 
 pub mod bsd;
+pub(crate) mod child;
 pub mod clock;
 pub mod dyld_init;
 pub mod m1;
@@ -353,10 +354,13 @@ pub fn dispatch_from_frame(frame: &mut ArmSavedState64, route: Route) {
             for (i, slot) in args.iter_mut().enumerate() {
                 *slot = frame.x[(arg_base + i).min(28)];
             }
-            let handled = has_bsd(number);
-            let res = dispatch_bsd(number, &args);
-            trace::record_bsd(number, &args, elr, res.value, res.error, handled);
-            apply_result(frame, res);
+            let allowed = child::running_pid().is_none() || child::allows_bsd(number);
+            let handled = allowed && has_bsd(number);
+            let res = if allowed { dispatch_bsd(number, &args) } else { SyscallResult::err(errno::ENOSYS) };
+            if !child::deferred_wait() {
+                trace::record_bsd(number, &args, elr, res.value, res.error, handled);
+                apply_result(frame, res);
+            }
         }
         Route::Mach { index } => {
             let args: [u64; 8] = [
@@ -369,7 +373,11 @@ pub fn dispatch_from_frame(frame: &mut ArmSavedState64, route: Route) {
                 frame.x[6],
                 frame.x[7],
             ];
-            match slot_class(index) {
+            if child::running_pid().is_some() && !matches!(index, 89 | 90) {
+                let denied = u64::from(crate::ipc::KERN_FAILURE);
+                trace::record_mach(index, &args, elr, denied, false);
+                frame.set_x0(denied);
+            } else { match slot_class(index) {
                 Slot::Populated => match dispatch_mach(index, &args) {
                     Some(value) => {
                         trace::record_mach(index, &args, elr, value, true);
@@ -393,7 +401,7 @@ pub fn dispatch_from_frame(frame: &mut ArmSavedState64, route: Route) {
                     index,
                     "index above the 128-entry table (trap_number < -127)",
                 ),
-            }
+            } }
         }
         Route::AbsoluteTime | Route::ContinuousTime => {
             // The kernel has no boot-time offset yet, so both report the

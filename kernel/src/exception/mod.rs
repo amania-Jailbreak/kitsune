@@ -127,14 +127,16 @@ pub unsafe extern "C" fn rust_exception_handler(
     let f = &mut *frame;
     handle_exception(f, kind, origin);
 
-    // The exit path of the vector code takes no frame: a task that ended has
-    // already asked for the hand-off, and nothing may run after it.
+    let origin = ExceptionOrigin::from_idx(origin as usize);
+    if origin_is_lower(origin) && crate::syscall::proc::is_system_initialization() {
+        crate::syscall::child::on_exception_return(f, &mut *simd);
+    }
+    // If no process continuation handled the exit, return to the boot launcher.
     if crate::arch::exit_requested() {
         return;
     }
     // A switch is a lower-EL (EL0) event here: the frame of an interrupted kernel
     // context is never replaced.
-    let origin = ExceptionOrigin::from_idx(origin as usize);
     if origin_is_lower(origin) && crate::thread::active() {
         crate::thread::on_exception_return(f, &mut *simd);
     }

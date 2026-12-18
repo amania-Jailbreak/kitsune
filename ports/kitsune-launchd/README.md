@@ -27,14 +27,16 @@ forces the exact staged `/sbin/launchd` path and is not an alias for
 process; the diagnostics themselves can run other EL0 probes. Successful
 system boot does not fall through to the old kernel idle marker.
 
-In QEMU, check identity, actual configuration I/O and both reported hardware
-deadlines. Normal init stays resident. There are three negative fixtures:
+In QEMU, check identity, actual configuration I/O, the separate boot-service process and
+its exit status, and both reported hardware deadlines. Normal init remains
+resident. There are four negative fixtures:
 
 | `build.py` option | Expected result |
 | --- | --- |
 | `--fault config` | PID 1 starts, rejects malformed configuration and exits 91; no readiness marker |
 | `--fault missing-init` | Kernel build rejects the missing exact path, even when another executable exists |
 | `--fault bad-init` | Kernel admission rejects the selected non-Mach-O data without falling back |
+| `--fault missing-job` | Spawn reports ENOENT; PID 1 exits 93 without reaching readiness |
 
 The fixture uses the observed **relative** targets `private/etc`,
 `private/tmp`, and `private/var`. The project-only configuration is neither
@@ -42,16 +44,36 @@ a LaunchDaemon plist nor a claim of full macOS RootFS parity.
 
 ## Scope
 
-This checkpoint gives the kernel a real init role and confirms that it stays
-resident after doing startup work. There is no process creation syscall
-implementation here, no service launch/restart, no child reaping, no Mach
-bootstrap namespace ownership and no XPC/launchctl compatibility. In
-particular, `wait4` returning ECHILD is an explicit negative contract, not
-evidence of implemented supervision. A later checkpoint must start a
-separate child and collect its real exit status.
+PID 1 starts one configured static Mach-O and uses blocking `wait4` to
+recover its status. It stays resident if the job exited successfully. The
+kernel schedules one live or uncollected child of PID 1 at a time. Parent and
+child have distinct PIDs, roots, mutable memory, file descriptor tables and
+image state. The child receives the requested argv/environment and inherits
+the working directory and console. The scheduler is cooperative: spawn
+makes the child runnable; a blocking wait runs it, while WNOHANG does not.
+A failed status copyout leaves the exit record available for retry.
 
-The next gate is defined in the [spawn/wait behavior-only specification](../../specs/56_darwin_child_lifecycle.jsonl).
-It was derived on the specification side using a pinned public XNU release.
-Only the ABI and testable behavior are recorded; that release was not treated
-as a measurement of the reference Mac. The implementation side uses the
-specification, not the reference source.
+Supported calls: raw Darwin-shaped `posix_spawn` #244 with a null descriptor,
+and `wait4`/its nocancel form with a positive PID or -1, zero or WNOHANG, and
+no resource usage output. Only staged, static images are admitted. There is
+no general `fork` or `execve`, non-console descriptor inheritance, process
+groups, signal/job control, arbitrary concurrency, automatic restart, real
+plist handling, service launch via XPC, or Mach namespace inheritance. These
+restrictions are Kitsune choices, not statements about Darwin.
+
+## Independent lifecycle check
+
+Generate an independent synthetic parent/child with
+`python3 -B kernel/tests/make_child_lifecycle_probe.py kernel/target/child-check`.
+Boot its `rootfs` with `KITSUNE_BOOT_INIT=1` as above. Unlike normal launchd,
+this test parent exits with status zero after all six rows pass. It proves
+distinct identity, accurate argv/environment, two independent values at the
+same guest virtual address, WNOHANG vs ECHILD, and the ordering across
+an invalid status destination, successful retry, and repeat wait. A second
+child exits 42 during a blocking wait through syscall #400. Both exits are
+reported as exactly `0x2a00` without writing adjacent sentinel words.
+
+The [spawn/wait behavior-only specification](../../specs/56_darwin_child_lifecycle.jsonl)
+was derived separately from a pinned public XNU release. The implementation
+uses the specification, not reference source. The source revision is not a
+measurement of the reference Mac.
