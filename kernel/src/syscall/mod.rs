@@ -39,6 +39,7 @@ use crate::abi::errno;
 use crate::arch::saved_state::{self, ArmSavedState64};
 
 pub mod bsd;
+pub mod clock;
 pub mod dyld_init;
 pub mod m1;
 pub mod mach;

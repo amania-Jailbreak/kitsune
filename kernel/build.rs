@@ -8678,7 +8678,12 @@ fn verify_call_ownership(manifest: &Path) {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        claims_in(&text, |table, expression| match resolve_claim(expression, &numbers) {
+        claims_in(&text, |table, expression| match resolve_claim(expression, &numbers)
+            .or_else(|| if table == "mach" && file == "src/syscall/clock.rs" {
+                let name = expression.trim();
+                matches!(name, "TIMEBASE_INDEX" | "WAIT_INDEX").then(|| mach_clock_constant(name))
+            } else { None })
+        {
             Some(number) => claims.push(Claim {
                 table,
                 number,
@@ -8698,6 +8703,7 @@ fn verify_call_ownership(manifest: &Path) {
         "src/syscall/m1.rs",
         "src/syscall/dyld_init.rs",
         "src/syscall/mach.rs",
+        "src/syscall/clock.rs",
         "src/vfs/ops.rs",
     ] {
         assert!(
@@ -8834,9 +8840,53 @@ fn generate_virt_irq_spec(out: &std::path::Path) {
     fs::write(out.join("virt_irq_spec.rs"), generated).expect("write virt IRQ constants");
 }
 
+fn mach_clock_constant(name: &str) -> u32 {
+    let text = fs::read_to_string(specs_dir().join("52_mach_clock_wait.jsonl"))
+        .expect("read Mach clock specification");
+    let record = JsonParser::new(text.lines().next().expect("Mach clock record")).parse_value();
+    let value = record.dig(&["defines", name]).and_then(Json::as_u64)
+        .and_then(|n| u32::try_from(n).ok()).expect("Mach clock constant missing");
+    assert!(value != 0, "Mach clock constant {name} must be nonzero");
+    value
+}
+
+fn generate_mach_clock_spec(out: &std::path::Path) {
+    let mut code = String::new();
+    for name in ["TIMEBASE_INDEX", "WAIT_INDEX", "NS_PER_SECOND"] {
+        let value = mach_clock_constant(name);
+        code.push_str(&format!("pub const {name}: u32 = {value};\n"));
+    }
+    fs::write(out.join("mach_clock_spec.rs"), code).expect("write Mach clock constants");
+}
+
+fn generate_virtio_block_spec(out: &std::path::Path) {
+    let text = fs::read_to_string(specs_dir().join("53_virtio_mmio_block.jsonl"))
+        .expect("read virtio block specification");
+    let mut code = String::new();
+    let mut values = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let record = JsonParser::new(line).parse_value();
+        if let Some(defs) = record.get("defines") {
+            for (name, value) in defs.as_obj().expect("virtio defines must be an object") {
+                let value = value.as_u64().and_then(|v| u32::try_from(v).ok())
+                    .expect("virtio constant is not a u32");
+                assert!(values.insert(name.clone(), value).is_none(), "duplicate virtio constant {name}");
+                code.push_str(&format!("pub const {name}: u32 = {value:#x};\n"));
+            }
+        }
+    }
+    let value = |name: &str| values[name];
+    assert!(value("QUEUE_LEN").is_power_of_two() && value("QUEUE_LEN") >= 3);
+    assert!(value("STRIDE") >= value("CAPACITY_HI") + 4);
+    assert!(value("MMIO_BASE") % 4096 == 0 && value("TRANSPORTS") > 0);
+    fs::write(out.join("virtio_block_spec.rs"), code).expect("write virtio block constants");
+}
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     generate_virt_irq_spec(&out_dir);
+    generate_mach_clock_spec(&out_dir);
+    generate_virtio_block_spec(&out_dir);
     let path = out_dir.join("test_prog.bin");
 
     let image = build_image();
