@@ -23,10 +23,11 @@
 //! Licence: MIT OR Apache-2.0.
 
 use crate::abi::constants::{CPU_SUBTYPE_ARM64_ALL, CPU_TYPE_ARM64};
+use crate::abi::contract::{entries, status};
 use crate::abi::errno;
 use crate::abi::structs::{Stat64, Timespec};
 use crate::mm::uaccess;
-use crate::mm::vm::{self, kern_return};
+use crate::mm::vm::{self, kern_return, Cell};
 use crate::syscall::{mach_vm, ports, register_bsd, register_mach, vfs, SyscallResult};
 
 /// Longest path/name string read from user space.
@@ -1097,74 +1098,111 @@ fn h_mach_port_noop(_args: &[u64; 8]) -> u64 {
     kern_return::SUCCESS as u64
 }
 
-/// `_kernelrpc_mach_vm_allocate_trap(target_task, address*, size, flags)`.
+/// `_kernelrpc_mach_vm_allocate_trap(target_task, address*, size, flags)` —
+/// trap index 10.
 ///
-/// `address == 0` is this kernel's "anywhere" request: the `VM_FLAGS_*` bit that
-/// would carry it is kernel-side and not pinned by the specs.
+/// The placement is decided by the ANYWHERE bit of `x3` and by nothing else: a
+/// non-zero address cell is a **hint** for an anywhere request, and an occupied
+/// hint must not turn into a failure (`vm_address_selection/
+/// allocation_request_kind.anywhere.must_not`). The cell is read before the
+/// operation, written only after a success, and a failure leaves it naming no
+/// range.
 fn h_mach_vm_allocate(args: &[u64; 8]) -> u64 {
-    let addr_ptr = args[1];
-    let size = args[2];
-    let mut addr = match unsafe { vm::read_user_u64(addr_ptr) } {
-        Some(v) => v,
-        None => return kern_return::INVALID_ARGUMENT as u64,
-    };
-    let anywhere = addr == 0;
-    let kr = unsafe { mach_vm::mach_vm_allocate(&mut addr, size, anywhere) };
-    if kr == kern_return::SUCCESS && unsafe { vm::write_user_u64(addr_ptr, addr) }.is_none() {
-        return kern_return::INVALID_ARGUMENT as u64;
+    let target = args[entries::allocate::TARGET] as u32;
+    let addr_ptr = args[entries::allocate::ADDRESS];
+    let size = args[entries::allocate::SIZE];
+    let flags = args[entries::allocate::FLAGS] as u32;
+    // Step (1): the name is decided before any other argument is read.
+    if !target_denotes_caller(target) {
+        return status::INVALID_DESTINATION as u64;
     }
-    kr as u64
+    // Step (2): the cell. A page the caller cannot read is the same failure as an
+    // absent one, and nothing of the request has run yet.
+    let mut cell = match unsafe { Cell::open(addr_ptr) } {
+        Some(c) => c,
+        None => return status::MEMORY_ERROR as u64,
+    };
+    // Steps (3) and (4): judged and placed. Step (5) — the write-back, and the
+    // removal of a range whose address cannot be handed back — is the last step
+    // of the operation itself (`syscall::mach_vm`).
+    unsafe { mach_vm::mach_vm_allocate(&mut cell, size, flags) as u64 }
 }
 
-/// `_kernelrpc_mach_vm_deallocate_trap(target_task, address, size)`.
+/// `_kernelrpc_mach_vm_deallocate_trap(target_task, address, size)` — index 12.
 fn h_mach_vm_deallocate(args: &[u64; 8]) -> u64 {
+    if !target_denotes_caller(args[0] as u32) {
+        return status::INVALID_DESTINATION as u64;
+    }
     match unsafe { vm::unmap(args[1], args[2]) } {
-        Ok(()) => kern_return::SUCCESS as u64,
+        Ok(()) => status::SUCCESS as u64,
         Err(e) => e.kern_return() as u64,
     }
 }
 
 /// `_kernelrpc_mach_vm_protect_trap(target_task, address, size, set_maximum,
-/// new_protection)`.
+/// new_protection)` — index 14.
 fn h_mach_vm_protect(args: &[u64; 8]) -> u64 {
+    if !target_denotes_caller(args[0] as u32) {
+        return status::INVALID_DESTINATION as u64;
+    }
+    let set_maximum = args[3] != 0;
     match unsafe { vm::protect(args[1], args[2], args[4] as i32) } {
-        Ok(()) => kern_return::SUCCESS as u64,
+        Ok(()) => {
+            let _ = set_maximum;
+            status::SUCCESS as u64
+        }
         Err(e) => e.kern_return() as u64,
     }
 }
 
-/// `_kernelrpc_mach_vm_map_trap(target_task, address*, size, mask,
-/// flags, new_address)` — index 15.
+/// `_kernelrpc_mach_vm_map_trap(target_task, address*, size, alignment, flags,
+/// new_protection)` — trap index 15.
 ///
-/// The `mask` argument carries the `vm_prot_t` bits. A requested address of 0
-/// means "anywhere", matching `mach_vm_allocate`'s `VM_FLAGS_ANYWHERE` handling.
+/// The six arguments are read by position and width
+/// (`vm_op_arguments/mach_vm_map`): `x3` is the 64-bit **alignment mask**, `x4`
+/// is the 32-bit flag word and `x5` is the 32-bit `vm_prot_t`. `3`, `7` and `15`
+/// are legal values in either position, so a request that reads the alignment as
+/// a protection is wrong whatever the caller passed — that is what the masks in
+/// the argument list are for.
 fn h_mach_vm_map(args: &[u64; 8]) -> u64 {
-    let addr_ptr = args[1];
-    let size = args[2];
-    let mask = args[3] as i32;
-    let mut addr = match unsafe { vm::read_user_u64(addr_ptr) } {
-        Some(v) => v,
-        None => return kern_return::INVALID_ARGUMENT as u64,
+    let target = args[entries::map::TARGET] as u32;
+    let addr_ptr = args[entries::map::ADDRESS];
+    let size = args[entries::map::SIZE];
+    let alignment = args[entries::map::ALIGNMENT];
+    let flags = args[entries::map::FLAGS] as u32;
+    let protection = args[entries::map::PROTECTION] as i32;
+    if !target_denotes_caller(target) {
+        return status::INVALID_DESTINATION as u64;
+    }
+    let mut cell = match unsafe { Cell::open(addr_ptr) } {
+        Some(c) => c,
+        None => return status::MEMORY_ERROR as u64,
     };
-    let anywhere = addr == 0;
-    if !anywhere && !crate::mm::vma::is_free(addr, addr.saturating_add(size)) {
-        // A fixed request over a live region is refused, not relocated.
-        return kern_return::NO_SPACE as u64;
-    }
-    let kr = unsafe { mach_vm::mach_vm_allocate(&mut addr, size, anywhere) };
-    if kr == kern_return::SUCCESS {
-        if unsafe { vm::write_user_u64(addr_ptr, addr) }.is_none() {
-            return kern_return::INVALID_ARGUMENT as u64;
-        }
-        if mask & !vm::PROT_ALL != 0 {
-            return kern_return::INVALID_ARGUMENT as u64;
-        }
-        return match unsafe { vm::protect(addr, size, mask) } {
-            Ok(()) => kern_return::SUCCESS as u64,
-            Err(e) => e.kern_return() as u64,
-        };
-    }
-    kr as u64
+    unsafe { mach_vm::mach_vm_map(&mut cell, size, alignment, flags, protection) as u64 }
+}
+
+/// True when `name` denotes the calling task in the caller's name space.
+///
+/// `vm_target_name_acceptance/task_target_denotation` decides the target
+/// argument on the **meaning** of the name and never on its numeric value:
+///
+/// * a name that carries, in this name space, a right permitting control of the
+///   calling task is accepted — every such name, including one the caller did not
+///   receive from `task_self_trap` (`must_accept`, `more_than_one_name`);
+/// * only a name that does not denote the calling task is refused
+///   (`may_refuse`): a name the caller does not hold, the all-zero name, a name
+///   whose port is gone, and a name that reaches something else (the running
+///   thread's own port, the host's, a reply port, a port the caller allocated);
+/// * the decision is side-effect free (`side_effect_free`): [`ports::denote`]
+///   only reads the table, so no name slot is consumed, no name is inserted and no
+///   right is spent — in particular this function never installs a name of its own
+///   in order to have something to compare the argument with, which is what the
+///   earlier `name == ports::self_port(..)` test did, once per request.
+///
+/// This kernel runs one task, so a name that reaches *another* task cannot occur
+/// here; the transcript says so where the case would be listed.
+fn target_denotes_caller(name: u32) -> bool {
+    ports::denotes_caller(name)
 }
 
 /// `mach_msg_trap` (index 31) and `mach_msg_overwrite_trap` (index 32).

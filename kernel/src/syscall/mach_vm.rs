@@ -23,8 +23,9 @@
 //!
 //! Licence: MIT OR Apache-2.0.
 
+use crate::abi::contract::{entries, flags as vmf, protection, status};
 use crate::abi::structs::MachMsgHeader;
-use crate::mm::vm::{self, kern_return, PROT_ALL};
+use crate::mm::vm::{self, kern_return, Cell, Placement, PROT_ALL};
 use crate::mm::vma::VmaKind;
 
 /// Which VM operation a private routine id maps to.
@@ -85,47 +86,136 @@ pub fn lookup_routine(id: u32) -> Option<Routine> {
 }
 
 // ---------------------------------------------------------------------------
-// The three VM operations
+// The four VM operations
 // ---------------------------------------------------------------------------
+//
+// The argument roles are those of `vm_op_arguments/*`: the address cell is a
+// hint when the ANYWHERE bit of the flag word is set and the exact base when it
+// is clear, and the value in it never decides which of the two the request is
+// (`vm_address_selection/allocation_request_kind.decision_surface`).
 
-/// `mach_vm_allocate`: map `size` bytes of zeroed anonymous memory.
+/// `mach_vm_allocate(target, address*, size, flags)`.
 ///
-/// * `address` – in/out: requested address; receives the mapping on success.
-/// * `anywhere` – "kernel picks the address" when true; otherwise the requested
-///   address is mandatory and **must already be free** (per the spec's
-///   "ANYWHERE=>kernel picks; FIXED=>must be free"), so a busy or out-of-window
-///   address fails instead of being relocated.
-pub unsafe fn mach_vm_allocate(address: &mut u64, size: u64, anywhere: bool) -> u32 {
-    if size == 0 {
-        return kern_return::INVALID_ARGUMENT;
+/// * `address` – in/out: a hint when the request is anywhere, the exact base
+///   when it is fixed. The cell is written on success only.
+/// * `flags` – the flag word; bit `VM_FLAGS_ANYWHERE` is the only input of the
+///   placement decision.
+///
+/// The range is created with the protection the entry supplies (read+write),
+/// the maximum it supplies (read+write+execute) and copy inheritance, because
+/// this operation has no protection argument at all.
+pub unsafe fn mach_vm_allocate(cell: &mut Cell, size: u64, flags: u32) -> u32 {
+    // A flag bit outside the accepted set of the operation is an invalid
+    // argument, and the request has no other effect.
+    if !vmf::accepted(vmf::ACCEPTED_ALLOCATE, flags) {
+        return status::INVALID_ARGUMENT;
     }
-    let hint = if anywhere {
-        0
-    } else {
-        if *address == 0 || *address % crate::mm::desc::PAGE_SIZE as u64 != 0 {
-            return kern_return::INVALID_ARGUMENT;
+    // `allocation_status.table`: a size of 0 is the ABI-compatibility case — the
+    // call succeeds, no range is created and the cell is set to 0. The write of
+    // the cell is still step (5) of the request, so a cell that cannot be written
+    // answers 10 here as well and the cell keeps its value
+    // (`no_residue.address_cell_on_failure`).
+    if size == 0 {
+        if !cell.store(0) {
+            return status::MEMORY_ERROR;
         }
-        if !crate::mm::vma::is_free(*address, *address + size) {
-            return kern_return::NO_SPACE;
-        }
-        *address
-    };
-    match vm::map_anon(hint, size, PROT_ALL, false, VmaKind::Anon, "mach_vm") {
-        Ok(a) => {
-            *address = a;
-            kern_return::SUCCESS
+        return status::ALLOCATE_SIZE_ZERO;
+    }
+    let placement = placement_for(cell.value(), flags);
+    match vm::map_region_guarded(
+        placement,
+        size,
+        entries::allocate::PROTECTION,
+        0,
+        VmaKind::Anon,
+        "mach_vm",
+        Some(cell),
+    ) {
+        Ok(base) => {
+            // Step (5): the write-back is the last step of a request that
+            // otherwise succeeded, so a failure here is a failure of the whole
+            // operation and the range is removed before the call returns
+            // (`no_residue.requirements[3]`).
+            if !cell.store(base) {
+                let _ = vm::unmap(base, size);
+                return status::MEMORY_ERROR;
+            }
+            status::SUCCESS
         }
         Err(e) => e.kern_return(),
+    }
+}
+
+/// `mach_vm_map(target, address*, size, alignment, flags, protection)` — the
+/// six-argument entry of trap index 15.
+///
+/// The alignment is a 64-bit **mask** and the protection is the 32-bit
+/// argument after the flag word; the two are told apart by their position and
+/// width and never by their value (`vm_op_arguments/mach_vm_map`).
+pub unsafe fn mach_vm_map(
+    cell: &mut Cell,
+    size: u64,
+    alignment: u64,
+    flags: u32,
+    protection: i32,
+) -> u32 {
+    if !vmf::accepted(vmf::ACCEPTED_MAP, flags) {
+        return status::INVALID_ARGUMENT;
+    }
+    // A map of size 0 is an invalid argument and the operation's own status, so
+    // it is decided in step (3): the cell is not written and a read-only cell
+    // still answers 4 here rather than 10 (`memory_error_discrimination.probe`,
+    // row "readable, no write access / request_otherwise_unacceptable").
+    if size == 0 {
+        return status::MAP_SIZE_ZERO;
+    }
+    // Execute implies read on this architecture, and a bit outside the three
+    // protection bits is not part of the protection of a new range.
+    let prot = protection::normalise(protection);
+    let placement = placement_for(cell.value(), flags);
+    match vm::map_region_guarded(
+        placement,
+        size,
+        prot,
+        alignment,
+        VmaKind::Anon,
+        "mach_vm_map",
+        Some(cell),
+    ) {
+        Ok(base) => {
+            if !cell.store(base) {
+                let _ = vm::unmap(base, size);
+                return status::MEMORY_ERROR;
+            }
+            status::SUCCESS
+        }
+        Err(e) => e.kern_return(),
+    }
+}
+
+/// The placement a request asks for: the ANYWHERE bit decides, the value of the
+/// address cell only fills in the argument the decision selected.
+#[inline]
+fn placement_for(address_cell: u64, flags: u32) -> Placement {
+    if vmf::anywhere(flags) {
+        Placement::Anywhere {
+            hint: address_cell,
+        }
+    } else {
+        Placement::Fixed {
+            base: address_cell,
+            replace: flags & vmf::OVERWRITE != 0,
+        }
     }
 }
 
 /// `mach_vm_deallocate`: unmap `[address, address+size)` and release frames.
 pub unsafe fn mach_vm_deallocate(address: u64, size: u64) -> u32 {
     if size == 0 {
-        return kern_return::INVALID_ARGUMENT;
+        return status::INVALID_ARGUMENT;
     }
     match vm::unmap(address, size) {
-        Ok(()) => kern_return::SUCCESS,
+        Ok(()) => status::SUCCESS,
         Err(e) => e.kern_return(),
     }
 }
@@ -141,7 +231,7 @@ pub unsafe fn mach_vm_protect(
     new_protection: i32,
 ) -> u32 {
     if size == 0 || new_protection & !PROT_ALL != 0 {
-        return kern_return::INVALID_ARGUMENT;
+        return status::INVALID_ARGUMENT;
     }
     // A request that names the reserved window is decided by the window rule and
     // by nothing else: the maximum protection of those pages is pinned to what
@@ -160,7 +250,7 @@ pub unsafe fn mach_vm_protect(
         crate::mm::vma::narrow_max_prot(address, address + size, new_protection);
     }
     match vm::protect(address, size, new_protection) {
-        Ok(()) => kern_return::SUCCESS,
+        Ok(()) => status::SUCCESS,
         Err(e) => e.kern_return(),
     }
 }
@@ -236,17 +326,30 @@ pub unsafe fn handle_mach_msg(msg: u64, send_size: u32, rcv_size: u32) -> u32 {
     let prot = u64::from_le_bytes([
         body[24], body[25], body[26], body[27], body[28], body[29], body[30], body[31],
     ]) as i32;
-    let _flags = u64::from_le_bytes([
+    let flags = u64::from_le_bytes([
         body[32], body[33], body[34], body[35], body[36], body[37], body[38], body[39],
     ]);
 
     // ---- execute ----
-    let mut address_out = address_in;
+    //
+    // The placement is decided by the flag word of the request and by nothing
+    // else (`allocation_request_kind`); `flags` is the fifth field of the private
+    // body and is decoded above.
+    // The address cell of this framing is a field of the message, not a user
+    // pointer: there is no user permission to read at step (2) or to check at
+    // step (5), so the value is carried inline and written directly.
+    let mut cell = Cell::inline(address_in);
     let kr = match routine.op {
-        VmRoutine::Allocate => mach_vm_allocate(&mut address_out, size, address_in == 0),
+        VmRoutine::Allocate => mach_vm_allocate(&mut cell, size, flags as u32),
         VmRoutine::Deallocate => mach_vm_deallocate(address_in, size),
         VmRoutine::Protect => mach_vm_protect(address_in, size, false, prot),
     };
+    let address_out = cell.value();
+    // The reply carries an address only when the call established one. A failure
+    // leaves the value the request arrived with out of the reply, because a
+    // caller must not be able to read a range the call did not hand out
+    // (`vm_failure_contract/no_residue.address_cell_on_failure`).
+    let reply_address = if kr == status::SUCCESS { address_out } else { 0 };
 
     // ---- encode the reply ----
     if rcv_size < (24 + REP_BODY) as u32 {
@@ -263,7 +366,7 @@ pub unsafe fn handle_mach_msg(msg: u64, send_size: u32, rcv_size: u32) -> u32 {
     // Body: kern_return_t, pad, resulting address.
     reply[24..28].copy_from_slice(&kr.to_le_bytes());
     reply[28..32].copy_from_slice(&0u32.to_le_bytes());
-    reply[32..40].copy_from_slice(&address_out.to_le_bytes());
+    reply[32..40].copy_from_slice(&reply_address.to_le_bytes());
 
     if vm::write_user(msg, &reply).is_none() {
         return kern_return::INVALID_ADDRESS;
@@ -287,8 +390,9 @@ pub unsafe fn install_and_selftest() {
     crate::println!("[mach] mach_vm_* helpers");
 
     // 1. allocate two pages anywhere
-    let mut addr: u64 = 0;
-    let kr = mach_vm_allocate(&mut addr, 8192, true);
+    let mut cell = Cell::inline(0);
+    let kr = mach_vm_allocate(&mut cell, 8192, vmf::ANYWHERE);
+    let addr = cell.value();
     crate::println!(
         "[mach] mach_vm_allocate(size=8192, anywhere) -> kr={} addr={:#x}",
         kr, addr
@@ -311,8 +415,9 @@ pub unsafe fn install_and_selftest() {
     msg[4..8].copy_from_slice(&((24 + REQ_BODY) as u32).to_le_bytes());
     msg[20..24].copy_from_slice(&0u32.to_le_bytes()); // id 0 => allocate
     msg[24..28].copy_from_slice(&0u32.to_le_bytes()); // descriptor count
-    msg[32..40].copy_from_slice(&0u64.to_le_bytes()); // address_in = 0 (anywhere)
+    msg[32..40].copy_from_slice(&0u64.to_le_bytes()); // address cell: a hint of 0
     msg[40..48].copy_from_slice(&4096u64.to_le_bytes()); // size
+    msg[56..64].copy_from_slice(&(vmf::ANYWHERE as u64).to_le_bytes()); // flags
     let _ = vm::write_user(addr, &msg);
     let rc = handle_mach_msg(addr, msg.len() as u32, msg.len() as u32);
     let mut reply = [0u8; 8];
@@ -340,10 +445,11 @@ pub unsafe fn install_and_selftest() {
     // 5. error paths: a second fixed request on the same address must report
     //    NO_SPACE instead of relocating, and deallocating an unmapped range must
     //    report INVALID_ARGUMENT. Everything allocated here is released again.
-    let mut first: u64 = 0;
-    let kr_first = mach_vm_allocate(&mut first, 4096, true);
-    let mut clash = first;
-    let kr_clash = mach_vm_allocate(&mut clash, 4096, false);
+    let mut first_cell = Cell::inline(0);
+    let kr_first = mach_vm_allocate(&mut first_cell, 4096, vmf::ANYWHERE);
+    let first = first_cell.value();
+    let mut clash_cell = Cell::inline(first);
+    let kr_clash = mach_vm_allocate(&mut clash_cell, 4096, vmf::FIXED);
     let kr_bad_dealloc = mach_vm_deallocate(crate::mm::paging::USER_END, 4096);
     let kr_release = mach_vm_deallocate(first, 4096);
     crate::println!(

@@ -214,45 +214,80 @@ pub fn is_free(start: u64, end: u64) -> bool {
 /// whatever the VMA table happens to hold: the window is skipped explicitly
 /// instead of relying on its own regions being recorded.
 pub fn find_free(min_addr: u64, len: u64) -> Option<u64> {
+    find_free_aligned(min_addr, len, PAGE_SIZE as u64)
+}
+
+/// [`find_free`] with a stronger alignment: the base is also a multiple of
+/// `align`, which is what the alignment mask of the map entry asks for
+/// (`vm_op_arguments/mach_vm_map`).
+///
+/// The search starts at `min_addr` and moves upward; it never wraps to the
+/// bottom, which is what `allocation_request_kind.search_order` describes. A
+/// caller that wants the whole range asks for a second search from the lowest
+/// usable address, which the same record calls the safe choice.
+pub fn find_free_aligned(min_addr: u64, len: u64, align: u64) -> Option<u64> {
     let size = ceil_page(len);
-    let mut from = min_addr;
+    if size == 0 {
+        return None;
+    }
+    let align = align.max(PAGE_SIZE as u64);
+    let mut cursor = floor_page(min_addr.max(USER_BASE));
     loop {
-        let a = find_free_from(from, len)?;
-        if !super::commpage::names_window(a, a + size) {
-            return Some(a);
-        }
-        // The gap reaches into the window: continue above it. One iteration is
-        // enough, because a gap that starts at or above `WINDOW_END` cannot
-        // overlap the window.
-        if a >= super::commpage::WINDOW_END {
+        // The candidate is `cursor` raised to the required alignment.
+        let cand = align_up(cursor, align)?;
+        if cand.checked_add(size)? > USER_END {
             return None;
         }
-        from = super::commpage::WINDOW_END;
+        // The first recorded region that overlaps the candidate pushes the
+        // search past it. Regions are kept in ascending order, so one pass is
+        // enough per candidate.
+        let mut blocker: Option<u64> = None;
+        for v in iter() {
+            if v.end <= cand || v.start >= cand + size {
+                continue;
+            }
+            blocker = Some(ceil_page(v.end).max(cursor));
+            break;
+        }
+        match blocker {
+            Some(next) => cursor = next,
+            None => {
+                if super::commpage::names_window(cand, cand + size) {
+                    // The gap reaches into the reserved window: continue above
+                    // it. The window is a fixed 64 KiB block, so this terminates.
+                    if cand >= super::commpage::WINDOW_END {
+                        return None;
+                    }
+                    cursor = super::commpage::WINDOW_END;
+                    continue;
+                }
+                return Some(cand);
+            }
+        }
     }
 }
 
-/// [`find_free`] without the window exclusion, on an aligned `len`.
-fn find_free_from(min_addr: u64, len: u64) -> Option<u64> {
-    let len = ceil_page(len);
-    if len == 0 {
-        return None;
+/// `v` rounded up to a multiple of `align`, or `None` when that overflows.
+fn align_up(v: u64, align: u64) -> Option<u64> {
+    if align <= 1 {
+        return Some(v);
     }
-    let mut cursor = floor_page(min_addr.max(USER_BASE));
-    for v in iter() {
-        if v.end <= cursor {
-            continue;
-        }
-        if v.start >= cursor + len {
-            return Some(cursor);
-        }
-        // Region overlaps the candidate window: slide past it.
-        cursor = ceil_page(v.end);
-    }
-    if cursor + len <= USER_END {
-        Some(cursor)
-    } else {
-        None
-    }
+    let mask = align - 1;
+    v.checked_add(mask).map(|x| x & !mask)
+}
+
+/// True when the table can still take `n` more regions.
+///
+/// A caller that is about to replace mappings asks before it removes anything:
+/// the removal of a partly covered region can leave a head and a tail, so the
+/// replacement request needs room for the pieces it creates as well.
+pub fn has_slots(n: usize) -> bool {
+    table().used + n <= MAX_VMAS
+}
+
+/// Free slots left in the table.
+pub fn free_slots() -> usize {
+    MAX_VMAS - table().used
 }
 
 /// Remove `[start, end)`, trimming or splitting the regions it covers.

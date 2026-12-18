@@ -1,0 +1,650 @@
+//! Self-tests of the report path and of the end of a process.
+//!
+//! Every case drives the *real* syscall handlers through the dispatcher and
+//! compares the answer with `specs/30_report_and_exit.jsonl`:
+//!
+//! | case | record |
+//! |---|---|
+//! | `write` of n readable bytes to descriptor 2 returns n | `acceptance_criteria` R1 |
+//! | `write` to a descriptor that is not open returns -1 with 9 and the program continues | R2 |
+//! | `write` of a length above 0x7fffffff returns -1 with 22 and transfers nothing | R3 |
+//! | `exit(256)` produces a status word of 0 and `exit(-1)` of 255 | R4 |
+//! | the abort signal path produces a word whose low 7 bits are 6 and whose exit code is 0 | R5 |
+//! | on a system without a console the same program still ends with its code | R6 |
+//! | no required entry is answered with 78, and each one answers as itself when it is called | R8, R10 and `unimplemented_detection/answered_by_response` |
+//! | with a console and without one, the same program derives the same verdict from the answer of its report call, and the parent reads that code | R9 and `degradation_rule/no_console.program_verdict` |
+//! | a program that writes and then ends reaches its own end | `report_path_requirements/report_order` |
+//!
+//! The "program" of R6 is the embedded EL0 image the kernel already boots: the
+//! console is switched off, the program runs, writes and exits with the code it
+//! computes, and the console comes back afterwards. Nothing about the *kernel*
+//! diagnostics changes; the console is simply absent while the program runs,
+//! which is the case the record describes.
+//!
+//! Licence: MIT OR Apache-2.0.
+
+use crate::abi::contract::{abnormal, response, signals, status_word, write_entry};
+use crate::abi::errno;
+use crate::arch::saved_state::{ArmSavedState64, PSR_C};
+use crate::drivers::uart;
+use crate::mm::desc::PAGE_SIZE;
+use crate::mm::paging;
+use crate::mm::vm::{self, Placement};
+use crate::mm::vma::VmaKind;
+use crate::syscall::proc;
+use crate::syscall::{dispatch_from_frame, Route};
+
+/// Print one case and fold it into `ok`.
+macro_rules! check {
+    ($ok:ident, $name:literal, $pass:expr, $($arg:tt)*) => {{
+        let pass = $pass;
+        crate::println!(
+            "[report]   {} {}: {}",
+            if pass { "ok  " } else { "FAIL" },
+            $name,
+            format_args!($($arg)*)
+        );
+        $ok &= pass;
+    }};
+}
+
+/// What one synthetic syscall produced.
+#[derive(Clone, Copy)]
+struct Answer {
+    value: u64,
+    carry: bool,
+}
+
+impl Answer {
+    /// The errno of a failed call, when it failed.
+    fn errno(self) -> i32 {
+        if self.carry {
+            self.value as i32
+        } else {
+            0
+        }
+    }
+}
+
+/// Run one BSD syscall through the real dispatcher with synthetic arguments.
+fn call(number: u32, args: [u64; 8]) -> Answer {
+    let mut frame = ArmSavedState64::zeroed();
+    for (i, a) in args.iter().enumerate() {
+        frame.x[i] = *a;
+    }
+    frame.x[16] = number as u64;
+    dispatch_from_frame(&mut frame, Route::Bsd { number, arg_base: 0 });
+    Answer {
+        value: frame.x[0],
+        carry: (frame.cpsr & PSR_C as u32) != 0,
+    }
+}
+
+/// The verdict `unimplemented_detection/answered_by_response` is taken from.
+///
+/// The record's `rule.decision_surface` names three inputs and nothing else — the
+/// value in the return register, the carry flag and the error value — and its
+/// `absent` row reads the value **78 out of the error value**, not out of the sign
+/// of the return, because every failing call of this interface answers the same
+/// way in `x0` and the carry flag. `forbidden_inputs` puts the call table first on
+/// the list of inputs that may not be used, so nothing in this module asks whether
+/// a handler is registered any more: a table names a number and says nothing about
+/// the code behind it.
+fn absent(answer: Answer) -> bool {
+    answer.carry && answer.errno() == response::NOT_IMPLEMENTED
+}
+
+// `response::NOT_IMPLEMENTED` is generated from `answered_by_response` and
+// cross-checked against the error table of the syscall records by `build.rs`; the
+// kernel's own constant must be the same number, and this assertion is where a
+// divergence stops the build.
+const _: () = assert!(errno::ENOSYS == response::NOT_IMPLEMENTED);
+
+/// One required entry, the call that was made of it and the answer it gave.
+///
+/// `per_entry_evidence` names the answer that shows the entry implemented: the
+/// success value of the entry **and** the effect the entry defines. `effect`
+/// carries the second half; the answer carries the first.
+#[derive(Clone, Copy)]
+struct EntryCall {
+    number: u32,
+    name: &'static str,
+    answer: Answer,
+    effect: bool,
+}
+
+/// A user page filled with a report, used as the buffer of a write.
+unsafe fn message_page() -> Option<(u64, u64)> {
+    let page = vm::map_region(
+        Placement::Anywhere { hint: 0 },
+        PAGE_SIZE as u64,
+        vm::PROT_READ | vm::PROT_WRITE,
+        0,
+        VmaKind::Anon,
+        "report-buf",
+    )
+    .ok()?;
+    let text = b"kitsune: a report that must not end the program\n";
+    let _ = vm::write_user(page, text);
+    Some((page, text.len() as u64))
+}
+
+/// Run every case and print the transcript.
+///
+/// # Safety
+/// Requires the MMU to be up; every mapping it creates is released again.
+pub unsafe fn selftest() -> bool {
+    println!("---------------------------------------------");
+    println!("[report] the report path and the end of a process (30_report_and_exit.jsonl)");
+    let mut ok = true;
+
+    let (buf, len) = match message_page() {
+        Some(v) => v,
+        None => {
+            println!("[report]   FAIL no buffer page: the frame pool is empty");
+            println!("[report] report and exit: FAIL");
+            return false;
+        }
+    };
+
+    // ---- R1: a write of n readable bytes to descriptor 2 returns n ----
+    let r1 = call(write_entry::NUMBER as u32, [write_entry::FD_STDERR as u64, buf, len, 0, 0, 0, 0, 0]);
+    check!(
+        ok,
+        "R1 write(stderr, n)",
+        !r1.carry && r1.value == len,
+        "-> {} (want {}), carry {}",
+        r1.value,
+        len,
+        r1.carry
+    );
+
+    // A length of 0 is a success that transfers nothing.
+    let zero = call(write_entry::NUMBER as u32, [write_entry::FD_STDOUT as u64, buf, 0, 0, 0, 0, 0, 0]);
+    check!(
+        ok,
+        "write of length 0",
+        !zero.carry && zero.value == 0,
+        "-> {} (want 0), carry {}",
+        zero.value,
+        zero.carry
+    );
+
+    // ---- R2: a descriptor that is not open ----
+    let closed = call(write_entry::NUMBER as u32, [5, buf, len, 0, 0, 0, 0, 0]);
+    let stdin = call(write_entry::NUMBER as u32, [0, buf, len, 0, 0, 0, 0, 0]);
+    check!(
+        ok,
+        "R2 write to a closed descriptor",
+        closed.carry && closed.errno() == write_entry::EBADF
+            && stdin.carry
+            && stdin.errno() == write_entry::EBADF,
+        "fd 5 -> errno {}, fd 0 (read-only) -> errno {} (want {}), carry {} / {}",
+        closed.errno(),
+        stdin.errno(),
+        write_entry::EBADF,
+        closed.carry,
+        stdin.carry
+    );
+
+    // ---- R3: a length above 0x7fffffff ----
+    let too_long = call(
+        write_entry::NUMBER as u32,
+        [write_entry::FD_STDERR as u64, buf, 0x8000_0000, 0, 0, 0, 0, 0],
+    );
+    check!(
+        ok,
+        "R3 write of a length above 0x7fffffff",
+        too_long.carry && too_long.errno() == write_entry::EINVAL,
+        "-> errno {} (want {}), carry {}",
+        too_long.errno(),
+        write_entry::EINVAL,
+        too_long.carry
+    );
+
+    // An unreadable buffer is EFAULT and transfers nothing.
+    let bad_buf = call(
+        write_entry::NUMBER as u32,
+        [write_entry::FD_STDERR as u64, 0xdead_0000, 8, 0, 0, 0, 0, 0],
+    );
+    check!(
+        ok,
+        "write from an unreadable buffer",
+        bad_buf.carry && bad_buf.errno() == write_entry::EFAULT,
+        "-> errno {} (want {}), carry {}",
+        bad_buf.errno(),
+        write_entry::EFAULT,
+        bad_buf.carry
+    );
+
+    // ---- R6 first half: with no console the bytes are discarded, the count is
+    // the one asked for, and no error is set ----
+    uart::set_console_present(false);
+    let silent = call(write_entry::NUMBER as u32, [write_entry::FD_STDERR as u64, buf, len, 0, 0, 0, 0, 0]);
+    uart::set_console_present(true);
+    check!(
+        ok,
+        "no console: accepted and discarded",
+        !silent.carry && silent.value == len,
+        "-> {} (want {}, no error), carry {}",
+        silent.value,
+        len,
+        silent.carry
+    );
+
+    // ---- R4: the exit code is the low byte of the argument ----
+    proc::reset();
+    let mut r4 = true;
+    let mut detail: [u32; 2] = [0; 2];
+    for (i, (rval, want)) in [(256i32, 0i32), (-1, 255)].iter().enumerate() {
+        proc::reset();
+        let answer = call(
+            crate::abi::contract::exit_entry::NUMBER as u32,
+            [*rval as u64, 0, 0, 0, 0, 0, 0, 0],
+        );
+        // The handler asks the vector code to leave EL0; the recorded word is
+        // what a parent would read.
+        let end = proc::last_end();
+        let pass = !answer.carry
+            && end.exit_code() == *want
+            && end.signal() == 0
+            && status_word::ended_by_exit(end.word);
+        detail[i] = end.word;
+        r4 &= pass;
+        crate::arch::clear_exit_request();
+    }
+    check!(
+        ok,
+        "R4 exit(256) -> 0 and exit(-1) -> 255",
+        r4,
+        "status words {:#06x} and {:#06x}",
+        detail[0],
+        detail[1]
+    );
+
+    // ---- R4 second half: the parent reads the same word through wait4 ----
+    proc::reset();
+    let status_cell = buf + PAGE_SIZE as u64 - 16;
+    let _ = vm::write_user_u64(status_cell, 0xdead_beef);
+    let _ = call(
+        crate::abi::contract::exit_entry::NUMBER as u32,
+        [1, 0, 0, 0, 0, 0, 0, 0],
+    );
+    crate::arch::clear_exit_request();
+    let waited = call(
+        crate::abi::contract::observe::WAIT4 as u32,
+        [-1i64 as u64, status_cell, 0, 0, 0, 0, 0, 0],
+    );
+    let word = vm::read_user_u64(status_cell).unwrap_or(0);
+    let twice = call(
+        crate::abi::contract::observe::WAIT4 as u32,
+        [-1i64 as u64, 0, 0, 0, 0, 0, 0, 0],
+    );
+    check!(
+        ok,
+        "wait4 reads one status word, then reports ECHILD",
+        !waited.carry
+            && waited.value == proc::SELF_PID as u64
+            && word == status_word::ordinary(1) as u64
+            && twice.carry
+            && twice.errno() == errno::ECHILD,
+        "pid {}, word {:#06x} (want {:#06x}), second call errno {} (want {})",
+        waited.value,
+        word,
+        status_word::ordinary(1),
+        twice.errno(),
+        errno::ECHILD
+    );
+
+    // ---- R5: the abort signal path ----
+    proc::reset();
+    let aborted = call(
+        abnormal::ABORT_WITH_PAYLOAD as u32,
+        [1, 0xdead, 0, 0, 0, 0, 0, 0],
+    );
+    let end = proc::last_end();
+    let reason = proc::reason();
+    crate::arch::clear_exit_request();
+    check!(
+        ok,
+        "R5 abort_with_payload ends through SIGABRT",
+        !aborted.carry
+            && end.signal() == signals::ABORT
+            && end.exit_code() == 0
+            && end.word == abnormal::STATUS_WORD
+            && reason.recorded
+            && reason.namespace == 1
+            && reason.code == 0xdead,
+        "signal {}, exit code {}, word {:#06x} (want {:#06x}), reason recorded {} ns={} code={}",
+        end.signal(),
+        end.exit_code(),
+        end.word,
+        abnormal::STATUS_WORD,
+        reason.recorded,
+        reason.namespace,
+        reason.code
+    );
+
+    // `kill` with the abort signal takes the same path; with an unknown signal it
+    // answers an error and the program continues.
+    proc::reset();
+    let killed = call(abnormal::KILL as u32, [proc::SELF_PID as u64, signals::ABORT as u64, 0, 0, 0, 0, 0, 0]);
+    let killed_end = proc::last_end();
+    crate::arch::clear_exit_request();
+    let bad_signal = call(abnormal::KILL as u32, [proc::SELF_PID as u64, 99, 0, 0, 0, 0, 0, 0]);
+    check!(
+        ok,
+        "kill: abort signal ends, an unknown one is an error",
+        killed_end.signal() == signals::ABORT
+            && bad_signal.carry
+            && bad_signal.errno() == errno::EINVAL,
+        "signal {}, unknown signal -> errno {} (want {}), carry {}",
+        killed_end.signal(),
+        bad_signal.errno(),
+        errno::EINVAL,
+        bad_signal.carry
+    );
+    let _ = killed;
+
+    // ---- R8 and R10: the verdict is the answer of a call, not a table ----
+    //
+    // `unimplemented_detection/answered_by_response`: an entry is absent when a
+    // call of it, made with arguments that are valid for it, is answered with the
+    // error value 78; it is present only when the call is answered with the success
+    // value of the entry *and* the effect the entry defines is observed. Every line
+    // of the block below is therefore an answer, and `per_entry_evidence` supplies
+    // the success shape each one is compared with.
+    //
+    // The status cell of the wait call is inside the buffer page this check mapped,
+    // so no new mapping is needed for it.
+    let status_cell = buf + PAGE_SIZE as u64 - 16;
+
+    let write_call = {
+        let answer = call(
+            write_entry::NUMBER as u32,
+            [write_entry::FD_STDERR as u64, buf, len, 0, 0, 0, 0, 0],
+        );
+        EntryCall {
+            number: write_entry::NUMBER as u32,
+            name: "write",
+            answer,
+            effect: !answer.carry && answer.value == len,
+        }
+    };
+    let exit_call = {
+        proc::reset();
+        let answer = call(
+            crate::abi::contract::exit_entry::NUMBER as u32,
+            [0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let end = proc::last_end();
+        crate::arch::clear_exit_request();
+        EntryCall {
+            number: crate::abi::contract::exit_entry::NUMBER as u32,
+            name: "exit",
+            answer,
+            // "the call does not return and the parent reads a status word whose
+            // low 7 bits are 0 and whose exit code is the code the program passed".
+            effect: end.exit_code() == 0 && end.signal() == 0 && status_word::ended_by_exit(end.word),
+        }
+    };
+    let wait_call = {
+        proc::reset();
+        let _ = call(
+            crate::abi::contract::exit_entry::NUMBER as u32,
+            [3, 0, 0, 0, 0, 0, 0, 0],
+        );
+        crate::arch::clear_exit_request();
+        let _ = vm::write_user_u64(status_cell, 0xdead_beef);
+        let answer = call(
+            crate::abi::contract::observe::WAIT4 as u32,
+            [-1i64 as u64, status_cell, 0, 0, 0, 0, 0, 0],
+        );
+        let word = vm::read_user_u64(status_cell).unwrap_or(0);
+        EntryCall {
+            number: crate::abi::contract::observe::WAIT4 as u32,
+            name: "wait4",
+            answer,
+            // "the identifier of the child and the status word written to the cell".
+            effect: !answer.carry
+                && answer.value == proc::SELF_PID as u64
+                && word == status_word::ordinary(3) as u64,
+        }
+    };
+    let kill_call = {
+        proc::reset();
+        // Signal 0 is the existence check: the effect on the target the call names
+        // is that nothing about it changes.
+        let answer = call(abnormal::KILL as u32, [proc::SELF_PID as u64, 0, 0, 0, 0, 0, 0, 0]);
+        let end = proc::last_end();
+        EntryCall {
+            number: abnormal::KILL as u32,
+            name: "kill",
+            answer,
+            effect: !answer.carry && answer.value == 0 && end.word == 0 && end.pending == false,
+        }
+    };
+    let pthread_call = {
+        proc::reset();
+        // The thread name is the null name: this kernel has one thread, and the
+        // entry accepts the null name as it stands.
+        let answer = call(abnormal::PTHREAD_KILL as u32, [0, 0, 0, 0, 0, 0, 0, 0]);
+        let end = proc::last_end();
+        EntryCall {
+            number: abnormal::PTHREAD_KILL as u32,
+            name: "__pthread_kill",
+            answer,
+            effect: !answer.carry && answer.value == 0 && end.word == 0,
+        }
+    };
+    let abort_call = {
+        proc::reset();
+        let answer = call(
+            abnormal::ABORT_WITH_PAYLOAD as u32,
+            [1, 0xbeef, 0, 0, 0, 0, 0, 0],
+        );
+        let end = proc::last_end();
+        crate::arch::clear_exit_request();
+        EntryCall {
+            number: abnormal::ABORT_WITH_PAYLOAD as u32,
+            name: "abort_with_payload",
+            answer,
+            // "the process ends by the abort signal (the low 7 bits are 6)", and
+            // the answer is not a failure the caller has to live with.
+            effect: end.signal() == signals::ABORT && end.exit_code() == 0 && !absent(answer),
+        }
+    };
+
+    let entries = [
+        write_call,
+        exit_call,
+        wait_call,
+        kill_call,
+        pthread_call,
+        abort_call,
+    ];
+    // One line per entry: the call, its value, its carry flag and its error value.
+    // This is the evidence the two verdicts below rest on.
+    let mut r8 = true;
+    let mut r10 = true;
+    for entry in entries.iter() {
+        let absent = absent(entry.answer);
+        r8 &= !absent;
+        r10 &= !absent && entry.effect;
+        crate::println!(
+            "[report]     {} call {} -> value {}, carry {}, error value {}: {}, effect {}",
+            entry.name,
+            entry.number,
+            entry.answer.value,
+            entry.answer.carry,
+            entry.answer.errno(),
+            if absent { "ABSENT (78)" } else { "answered" },
+            entry.effect
+        );
+    }
+    check!(
+        ok,
+        "R8 no required entry is answered 78",
+        r8,
+        "six entries called with arguments valid for them; the error value of each answer is above"
+    );
+    check!(
+        ok,
+        "R10 every required entry answers as itself",
+        r10,
+        "the success value of each entry and the effect it defines were observed in the answers above"
+    );
+    // The other error values are the entry's own failures and are not evidence of
+    // absence: 9 here came from the write call of R2, which ran.
+    check!(
+        ok,
+        "an entry that answered 9 ran",
+        !absent(closed),
+        "the closed descriptor's answer carried error value {} and is the entry's own failure, not absence",
+        closed.errno()
+    );
+
+    // ---- R6 second half: a program reaches its own end with no console ----
+    //
+    // The embedded image runs `mmap`, `write`, `mprotect` and `exit(0)` at EL0.
+    // With the destination absent, the write must be accepted and discarded, and
+    // the program must still end with the code it asked for.
+    proc::reset();
+    // The program needs its own address space: whatever the previous milestone
+    // left is released first, exactly as the 2C path does before a load.
+    let _ = crate::exec::release_address_space();
+    let frames_before = paging::frames_in_use();
+    uart::set_console_present(false);
+    let (status, image) = crate::exec::run_test_program(None);
+    uart::set_console_present(true);
+    // The run leaves its address space behind (the 2C path releases it when it
+    // starts the next program), so it is torn down here before the frame count
+    // is compared.
+    let (freed_frames, _freed_tables) = crate::exec::release_address_space();
+    let code = proc::last_end().exit_code();
+    let ended = image.is_some()
+        && status == crate::exec::TEST_EXIT_CODE
+        && proc::last_end().signal() == 0
+        && code == crate::exec::TEST_EXIT_CODE;
+    check!(
+        ok,
+        "R6 a program with no console reaches its own end",
+        ended,
+        "exit status {}, status word exit code {}, image {}, signal {}",
+        status,
+        code,
+        image.is_some(),
+        proc::last_end().signal()
+    );
+
+    // The run leaves no frame behind either: the console changed nothing about
+    // the address space.
+    let released = paging::frames_in_use() <= frames_before;
+    check!(
+        ok,
+        "the no-console run left no frame behind",
+        released,
+        "frames {} -> {} after releasing {} frame(s)",
+        frames_before,
+        paging::frames_in_use(),
+        freed_frames
+    );
+
+    // `buf` was part of the address space the run released above.
+    let _ = buf;
+    proc::reset();
+
+    // ---- R9: the console-less run judged by the program's own values ----
+    //
+    // `degradation_rule/no_console.program_verdict`: "the correct operation of this
+    // degradation must be decidable from the values the program itself receives and
+    // returns: the count the write call reports, the error value, and the code the
+    // program passes to its end call." The program run here is the probe page of
+    // `exec::report_run`: it derives its own code from the answer of its report call
+    // and ends with it, so the two runs below differ in nothing the system says
+    // about itself — only in whether a destination exists.
+    //
+    // Nothing in this block reads a log line, a message the system wrote about the
+    // run, a configuration switch, or the mere fact that the process ended:
+    // `must_not_be_the_evidence` names each of those, and the verdict is taken from
+    // the program's code and from the status word the parent reads.
+    let frames_before_probe = paging::frames_in_use();
+    let _ = crate::exec::release_address_space();
+
+    uart::set_console_present(true);
+    let with_console = crate::exec::report_run::run_entry(crate::exec::report_run::ENTRY_REPORT);
+    let _ = crate::exec::release_address_space();
+
+    uart::set_console_present(false);
+    let without_console = crate::exec::report_run::run_entry(crate::exec::report_run::ENTRY_REPORT);
+    let _ = crate::exec::release_address_space();
+    uart::set_console_present(true);
+
+    let probes_ok = match (with_console, without_console) {
+        (Some(with), Some(without)) => {
+            with.code == crate::exec::report_run::CODE_ACCEPTED
+                && without.code == crate::exec::report_run::CODE_ACCEPTED
+                && with.carried()
+                && without.carried()
+        }
+        _ => false,
+    };
+    check!(
+        ok,
+        "R9 the same program reaches the same verdict with and without a console",
+        probes_ok,
+        "console present: code {:#04x}, status word {:#06x}, faults {}; no console: code {:#04x}, status word {:#06x}, faults {} (both want code {:#04x}, an ordinary end and no fault)",
+        with_console.map(|v| v.code).unwrap_or(-1),
+        with_console.map(|v| v.word).unwrap_or(0),
+        with_console.map(|v| v.faults).unwrap_or(u32::MAX),
+        without_console.map(|v| v.code).unwrap_or(-1),
+        without_console.map(|v| v.word).unwrap_or(0),
+        without_console.map(|v| v.faults).unwrap_or(u32::MAX),
+        crate::exec::report_run::CODE_ACCEPTED
+    );
+
+    // The code the program passes to its end call is derived from the answer of its
+    // report call: a call the entry must reject produces a different code from the
+    // same program, so the code above is a verdict and not a constant.
+    uart::set_console_present(false);
+    let ebadf = crate::exec::report_run::run_entry(crate::exec::report_run::ENTRY_EBADF);
+    let _ = crate::exec::release_address_space();
+    let efault = crate::exec::report_run::run_entry(crate::exec::report_run::ENTRY_EFAULT);
+    let _ = crate::exec::release_address_space();
+    uart::set_console_present(true);
+    let derived_ok = match (ebadf, efault) {
+        (Some(a), Some(b)) => {
+            a.code == crate::exec::report_run::CODE_EBADF
+                && b.code == crate::exec::report_run::CODE_EFAULT
+                && a.carried()
+                && b.carried()
+        }
+        _ => false,
+    };
+    check!(
+        ok,
+        "the program's code follows the answer of its own report call",
+        derived_ok,
+        "write to a closed descriptor -> code {:#04x} (want {:#04x}), write from a null buffer -> code {:#04x} (want {:#04x})",
+        ebadf.map(|v| v.code).unwrap_or(-1),
+        crate::exec::report_run::CODE_EBADF,
+        efault.map(|v| v.code).unwrap_or(-1),
+        crate::exec::report_run::CODE_EFAULT
+    );
+
+    let no_probe_residue = paging::frames_in_use() <= frames_before_probe;
+    check!(
+        ok,
+        "the probe runs left no frame behind",
+        no_probe_residue,
+        "frames {} -> {} after four runs and four teardowns",
+        frames_before_probe,
+        paging::frames_in_use()
+    );
+
+    println!(
+        "[report] report and exit: {}",
+        if ok { "PASS" } else { "FAIL" }
+    );
+    ok
+}

@@ -267,8 +267,16 @@ pub unsafe fn run() -> bool {
     ok &= guard.is_some() && guard_untranslated;
 
     // ---- 6. the dynamic memory path across the 48-bit space ----
-    let mut anon_addr = 0u64;
-    let kr_alloc = mach_vm::mach_vm_allocate(&mut anon_addr, 4 * PAGE_SIZE as u64, true);
+    // The cell of this request lives in kernel memory: the milestone drives the
+    // operation directly, so the value is carried inline and there is no user
+    // page to read at step (2) or to check at step (5) of a request.
+    let mut anon_cell = vm::Cell::inline(0);
+    let kr_alloc = mach_vm::mach_vm_allocate(
+        &mut anon_cell,
+        4 * PAGE_SIZE as u64,
+        crate::abi::contract::flags::ANYWHERE,
+    );
+    let anon_addr = anon_cell.value();
     let kr_prot = if kr_alloc == 0 {
         mach_vm::mach_vm_protect(anon_addr, 2 * PAGE_SIZE as u64, false, vm::PROT_READ)
     } else {

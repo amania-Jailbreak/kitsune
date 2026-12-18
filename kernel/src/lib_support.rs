@@ -148,6 +148,7 @@ pub extern "C" fn kernel_main() -> ! {
     unsafe { syscall::mach_vm::install_and_selftest() };
     syscall::vm_dispatch_selftest();
 
+
     // 8. Load and run the embedded multi-segment arm64 Mach-O test program at
     //    EL0: segment mapping with an ASLR slide, chained-fixup relocation,
     //    mmap/mprotect from the program itself, then exit(0). It runs twice —
@@ -236,6 +237,21 @@ pub extern "C" fn kernel_main() -> ! {
     let exec_3b = unsafe { crate::exec::milestone3b::run() };
     uart::flush();
     let _ = exec_3b;
+
+    // 11a. The placement decision and the failure contract of the allocation
+    //      family (`mach_ipc_vm.jsonl`, D1/D2), the encoding of the status word
+    //      and the report path with the end of a process
+    //      (`30_report_and_exit.jsonl`, D3). Each prints one PASS/FAIL line.
+    //
+    //      They run after 3B because the case "the range exists but its address
+    //      cell cannot be written" needs a page that the kernel may read and may
+    //      not write, and the second published commpage page is exactly that: it
+    //      is installed by 3B and refused to the kernel's write path.
+    println!();
+    let status_word_ok = syscall::proc::selftest();
+    let vm_contract_ok = unsafe { syscall::vm_contract::selftest() };
+    let report_contract_ok = unsafe { syscall::report_contract::selftest() };
+    let _ = (status_word_ok, vm_contract_ok, report_contract_ok);
 
     // 11b. FEAT_PAuth_LR: the six link-register authentication forms, which a
     //      core without the feature reports as undefined instructions, are run

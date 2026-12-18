@@ -22,35 +22,62 @@
 //! Licence: MIT OR Apache-2.0.
 
 use crate::abi::constants::mmap_flags::{MAP_ANON, MAP_FIXED, MAP_PRIVATE, MAP_SHARED};
+use crate::abi::contract::{signals, status_word, write_entry};
 use crate::abi::errno;
 use crate::drivers::uart;
 use crate::mm::uaccess;
 use crate::mm::vm::{self as vmops, PROT_ALL};
 use crate::mm::vma::VmaKind;
-use crate::syscall::{register_bsd, SyscallResult};
+use crate::syscall::{ports, proc, register_bsd, SyscallResult};
 
-// stdin / stdout / stderr are the console.
-const STDOUT: i32 = 1;
-const STDERR: i32 = 2;
+/// stdin / stdout / stderr, from `descriptor_contract/standard_descriptors`.
+const STDOUT: i32 = write_entry::FD_STDOUT;
+const STDERR: i32 = write_entry::FD_STDERR;
 
-/// write(fd, cbuf, nbyte) — copy a user buffer to the PL011 UART.
+/// write(fd, cbuf, nbyte) — put the bytes of a user buffer on a stream.
+///
+/// The contract is `syscall_contract/write`:
+///
+/// * a descriptor that is not open, or is open for reading only, is `EBADF` and
+///   nothing is transferred (descriptor 0 is the read-only one);
+/// * a length above `0x7fffffff` is `EINVAL`, whatever the buffer;
+/// * a length of 0 returns 0 and transfers nothing — a success;
+/// * an unreadable buffer is `EFAULT` and nothing is transferred;
+/// * a short transfer reports the number of bytes it accepted and is not an
+///   error, and a destination that cannot take the bytes reports the count it
+///   took, never the whole length;
+/// * with no console the bytes are **accepted and discarded** and the count is
+///   the one asked for (`degradation_rule/no_console`): a report is never the
+///   reason a program stops.
+///
+/// The call is never answered with 78 (`required_surface.refusal`): a program
+/// whose only way of reporting is this call has no fallback.
 fn h_write(args: &[u64; 8]) -> SyscallResult {
     let fd = args[0] as i32;
     let buf = args[1];
     let nbyte = args[2];
 
     if fd != STDOUT && fd != STDERR {
-        return SyscallResult::err(errno::EBADF);
+        return SyscallResult::err(write_entry::EBADF);
     }
-    if buf == 0 {
-        return SyscallResult::err(errno::EFAULT);
+    if nbyte > write_entry::MAX_LENGTH {
+        return SyscallResult::err(write_entry::EINVAL);
     }
     if nbyte == 0 {
         return SyscallResult::ok(0);
     }
-    // Validate the entire range is a mapped user buffer (bounds + presence).
+    if buf == 0 {
+        return SyscallResult::err(write_entry::EFAULT);
+    }
+    // The bytes have to be readable by the caller whether or not a destination
+    // exists: an unreadable buffer is a failure of its own.
     if !uaccess::validate_user_buffer(buf, nbyte) {
-        return SyscallResult::err(errno::EFAULT);
+        return SyscallResult::err(write_entry::EFAULT);
+    }
+    // No console: accept the bytes, discard them and report the full count. The
+    // program continues as if the bytes had been shown.
+    if !uart::console_present() {
+        return SyscallResult::ok(nbyte);
     }
 
     // Copy through a small kernel buffer so a bad user page cannot fault the
@@ -63,7 +90,7 @@ fn h_write(args: &[u64; 8]) -> SyscallResult {
             Some(g) => g,
             None => {
                 if written == 0 {
-                    return SyscallResult::err(errno::EFAULT);
+                    return SyscallResult::err(write_entry::EFAULT);
                 }
                 break;
             }
@@ -80,6 +107,8 @@ fn h_write(args: &[u64; 8]) -> SyscallResult {
         written += got as u64;
     }
     uart::flush();
+    // `ordering`: the bytes are on the destination before a later call on the
+    // same descriptor is answered, and the count is what was accepted.
     SyscallResult::ok(written)
 }
 
@@ -113,17 +142,172 @@ fn h_read(args: &[u64; 8]) -> SyscallResult {
     SyscallResult::ok(got)
 }
 
-/// exit(status) — log the status and hand control back to the kernel launcher.
+/// exit(rval) — end the process with a status its parent can read.
 ///
-/// We do NOT eret back to user after this: the vector code detects
-/// `user_exit_requested` and unwinds to the kernel's `enter_user` caller.
+/// `syscall_contract/exit`: the low 8 bits of the argument become the exit code
+/// and the other 24 bits are discarded, so `exit(256)` and `exit(0)` are the same
+/// end and `exit(-1)` ends with 255. The call does not return: the vector code
+/// unwinds to the kernel launcher instead of ereting back to the caller, which is
+/// what "a system that resumes the caller has not implemented it" asks for.
+///
+/// The call does not flush a library buffer (the record says so explicitly), so a
+/// report is written first — which is why the write path is above.
 fn h_exit(args: &[u64; 8]) -> SyscallResult {
-    let code = args[0] as i32;
-    crate::println!("[syscall] exit(status={}) — returning to kernel.", code);
+    let rval = args[0] as i32;
+    // The status word of an ordinary end: exit code in its byte, signal field 0
+    // (`exit_status_encoding/wait_status_word`).
+    let word = proc::record_exit(rval);
+    let code = status_word::exit_code(word);
+    crate::println!(
+        "[syscall] exit(rval={}) -> status word {:#06x} (exit code {}, signal 0) — returning to kernel.",
+        rval,
+        word,
+        code
+    );
     unsafe {
         crate::arch::request_user_exit(code);
     }
     // Value is irrelevant; the exit path discards the frame.
+    SyscallResult::ok(0)
+}
+
+/// wait4(pid, status*, options, rusage) — read the status of an ended child.
+///
+/// `exit_status_encoding/wait_status_word.observation`: the status word is
+/// written to the cell on success and the cell may be 0 when the caller does not
+/// want it; the return value is the identifier of the child whose status was
+/// read, or -1 with the error value and the carry flag set.
+///
+/// This kernel has no scheduler and one process at a time, so the child is the
+/// EL0 context the kernel itself started. A caller with nothing to collect is
+/// told `ECHILD` rather than being given a word that means nothing.
+fn h_wait4(args: &[u64; 8]) -> SyscallResult {
+    let pid = args[0] as i32;
+    let status_ptr = args[1];
+    // 0x1 no-hang, 0x2 also report a stopped child: this kernel can neither hang
+    // (there is no scheduler to wait on) nor stop a child, so both options are
+    // accepted and change nothing.
+    match proc::collect(pid) {
+        Ok((child, word)) => {
+            if status_ptr != 0 {
+                if !uaccess::validate_user_buffer(status_ptr, 4) {
+                    return SyscallResult::err(errno::EFAULT);
+                }
+                unsafe {
+                    core::ptr::write_volatile(status_ptr as *mut u32, word);
+                }
+            }
+            SyscallResult::ok(child as u64)
+        }
+        Err(e) => SyscallResult::err(e),
+    }
+}
+
+/// abort_with_payload(namespace, code, payload, size, reason_string, flags) —
+/// end abnormally with a recorded reason.
+///
+/// `abnormal_termination/signal_path`: the call records the reason and then
+/// raises the **abort signal** on the calling thread, so the parent reads a
+/// status word whose low seven bits are the signal number and whose exit-code
+/// field is 0. The record's degradation rule forbids answering 78 and leaving the
+/// program alive with no record of its reason.
+///
+/// This kernel has no signal facility, so no handler can be installed and the
+/// signal is never caught: the call does not return, and the reason is kept where
+/// the kernel's own supervisor path reports it. A system that could catch the
+/// signal would return 0 to the caller instead.
+fn h_abort_with_payload(args: &[u64; 8]) -> SyscallResult {
+    let namespace = args[0] as u32;
+    let code = args[1];
+    let payload = args[2];
+    let payload_size = args[3] as u32;
+    let reason_string = args[4];
+    let flags = args[5];
+    proc::record_reason(namespace, code, payload_size, reason_string != 0);
+    crate::println!(
+        "[syscall] abort_with_payload(ns={}, code={}, payload={:#x}+{}, string={:#x}, flags={:#x}) -> recorded, SIGABRT {}",
+        namespace,
+        code,
+        payload,
+        payload_size,
+        reason_string,
+        flags,
+        signals::ABORT
+    );
+    // The reason is written before the end (the record's
+    // `ordering_with_report`), and nothing here ends the process before the
+    // report call was answered.
+    crate::println!("[syscall]   reason recorded: {} byte(s) of payload, signal number in the low 7 bits of the status word", payload_size);
+    let word = proc::record_signal(signals::ABORT);
+    unsafe {
+        crate::arch::request_user_exit(word as i32);
+    }
+    SyscallResult::ok(0)
+}
+
+/// kill(pid, signal, posix) — raise a signal on a process.
+///
+/// Only this process exists, so `0`, `-1` and the caller's own identifier select
+/// it and any other identifier is `ESRCH`. The one signal whose default action
+/// this kernel models is the abort signal: it ends the caller through the signal
+/// path, with the number in the low seven bits of the status word. Every other
+/// signal is accepted without an effect, because this kernel has no signal
+/// facility to give it one; a caller is never told that a signal it raised was
+/// outside the specification.
+fn h_kill(args: &[u64; 8]) -> SyscallResult {
+    let pid = args[0] as i32;
+    let sig = args[1] as i32;
+    raise_on_self(pid, sig)
+}
+
+/// __pthread_kill(thread_name, signal) — the same signal path for one thread.
+///
+/// The kernel has one thread, so the thread name is accepted as it stands when it
+/// is the calling thread's own or the null name, and everything else is `ESRCH`.
+fn h_pthread_kill(args: &[u64; 8]) -> SyscallResult {
+    let thread = args[0] as u32;
+    let sig = args[1] as i32;
+    // The null name and a name this name space holds for the calling thread are
+    // accepted. The name is resolved rather than compared with a freshly
+    // installed one: installing a name inside a decision would consume a slot and
+    // spend the value the caller's next allocation would have returned
+    // (`vm_target_name_acceptance/task_target_denotation.side_effect_free`, which
+    // the thread-name decision of this call shares).
+    if thread != 0 && !ports::denotes_kind(thread, ports::Kind::ThreadSelf) {
+        return SyscallResult::err(errno::ESRCH);
+    }
+    raise_on_self(proc::SELF_PID, sig)
+}
+
+/// The shared body of `kill` and `__pthread_kill`.
+fn raise_on_self(pid: i32, sig: i32) -> SyscallResult {
+    // `-1` and `0` select any child, and there is one process, so both select
+    // this one; any other identifier names a process that does not exist.
+    if pid != 0 && pid != -1 && pid != proc::SELF_PID {
+        return SyscallResult::err(errno::ESRCH);
+    }
+    // Signal 0 is the existence check: it produces no signal at all.
+    if sig == 0 {
+        return SyscallResult::ok(0);
+    }
+    if sig < 0 || sig > 31 {
+        return SyscallResult::err(errno::EINVAL);
+    }
+    if sig == signals::ABORT {
+        let word = proc::record_signal(signals::ABORT);
+        crate::println!(
+            "[syscall] kill(pid={}, sig={}) -> status word {:#06x} (signal {}, exit code 0)",
+            pid,
+            sig,
+            word,
+            status_word::signal(word)
+        );
+        unsafe {
+            crate::arch::request_user_exit(word as i32);
+        }
+        return SyscallResult::ok(0);
+    }
+    // No other signal has a modelled default action here.
     SyscallResult::ok(0)
 }
 
@@ -311,9 +495,16 @@ fn h_mprotect(args: &[u64; 8]) -> SyscallResult {
 
 /// Register the handlers used by the milestone. Called once during boot.
 pub fn install_demo_handlers() {
-    register_bsd(1, h_exit); // exit
+    register_bsd(crate::abi::contract::exit_entry::NUMBER as u32, h_exit); // exit (1)
     register_bsd(3, h_read); // read
-    register_bsd(4, h_write); // write
+    register_bsd(write_entry::NUMBER as u32, h_write); // write (4)
+    register_bsd(7, h_wait4); // wait4, the observing side
+    register_bsd(37, h_kill); // kill
+    register_bsd(328, h_pthread_kill); // __pthread_kill
+    register_bsd(
+        crate::abi::contract::abnormal::ABORT_WITH_PAYLOAD as u32,
+        h_abort_with_payload,
+    ); // abort_with_payload (521)
     register_bsd(20, h_getpid); // getpid
     register_bsd(24, h_getuid); // getuid
     register_bsd(25, h_geteuid); // geteuid

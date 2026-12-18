@@ -600,6 +600,26 @@ fn hex_prefix(s: &str) -> Option<u64> {
     u64::from_str_radix(&rest[..end], 16).ok()
 }
 
+/// The first decimal number in `s`.
+///
+/// A few records state a status inside a sentence ("4 for an unacceptable flag
+/// bit"); this is how such a number is read without transcribing it.
+fn first_number(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            return s[start..i].parse().ok();
+        }
+        i += 1;
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // A small JSON reader for the structured fields of a specification
 // ---------------------------------------------------------------------------
@@ -652,6 +672,14 @@ impl Json {
     fn as_u64(&self) -> Option<u64> {
         match self {
             Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+
+    /// A number that may be negative (`exit_status_encoding` lists `rval: -1`).
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Num(n) if n.fract() == 0.0 => Some(*n as i64),
             _ => None,
         }
     }
@@ -1145,6 +1173,1291 @@ fn generate_commpage_spec(out_dir: &PathBuf) -> CommpageSpec {
         specs_dir().join("dyld_runtime_abi.jsonl").display()
     );
     spec
+}
+
+// ---------------------------------------------------------------------------
+// The placement decision, the argument roles of the allocate family, and the
+// report/exit path
+// ---------------------------------------------------------------------------
+//
+// Three record sets decide this section:
+//
+//   * `specs/mach_ipc_vm.jsonl` — `vm_flag_set/vm_flags` (the one bit that
+//     selects the placement and the accepted set of each operation),
+//     `vm_address_selection/allocation_request_kind` (the decision itself, the
+//     hints and the success/failure conditions), `vm_op_arguments/*` (the
+//     argument roles of the allocate and the map entry, by position and width),
+//     `vm_failure_contract/no_residue` and `vm_status_selection/allocation_status`
+//     (the status of every failure class).
+//   * `specs/30_report_and_exit.jsonl` — `required_surface`, the write and exit
+//     contracts, the status word, the signal numbers, the no-console rule and the
+//     abnormal-termination path.
+//   * `specs/bsd_syscalls_extended.jsonl` — `syscall_address_rule` (mmap, 197)
+//     and `flag_set/mmap_prot_and_flags`.
+//
+// Every number the kernel uses on those paths is emitted into
+// `vm_report_spec.rs`, and every rule of those records that can be checked
+// mechanically is asserted here, so an edited value stops the build instead of
+// changing a behaviour quietly.
+
+/// A number of a record member; the member must exist and be a number.
+fn spec_u64(r: &Json, path: &[&str]) -> u64 {
+    r.dig(path).and_then(Json::as_u64).unwrap_or_else(|| {
+        panic!("specification: {path:?} is missing or not a number")
+    })
+}
+
+/// A number that may be negative (`exit_status_encoding` lists `rval: -1`).
+fn spec_i64(r: &Json, path: &[&str]) -> i64 {
+    r.dig(path).and_then(Json::as_i64).unwrap_or_else(|| {
+        panic!("specification: {path:?} is missing or not an integer")
+    })
+}
+
+/// A number written as a hexadecimal string (`"0x0000007f"`).
+fn spec_hex(r: &Json, path: &[&str]) -> u64 {
+    r.dig(path).and_then(Json::as_hex_str64).unwrap_or_else(|| {
+        panic!("specification: {path:?} is missing or not a hexadecimal string")
+    })
+}
+
+/// A number written either as a number or as a hexadecimal string.
+fn spec_value(r: &Json, path: &[&str]) -> u64 {
+    r.dig(path)
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(hex_prefix)))
+        .unwrap_or_else(|| panic!("specification: {path:?} is missing or not a number"))
+}
+
+/// A string member of a record.
+fn spec_text(r: &Json, path: &[&str]) -> String {
+    r.dig(path)
+        .and_then(Json::as_str)
+        .unwrap_or_else(|| panic!("specification: {path:?} is missing or not a string"))
+        .to_string()
+}
+
+/// Emit `vm_report_spec.rs` and check the records it is generated from.
+fn generate_vm_report_spec(out_dir: &Path, commpage_ro_base: u64) {
+    let vm = spec_records("mach_ipc_vm.jsonl");
+    let report = spec_records("30_report_and_exit.jsonl");
+    let bsd = spec_records("bsd_syscalls_extended.jsonl");
+
+    // ---- vm_flag_set/vm_flags: one bit selects the placement ----
+    let flags = record_named(&vm, "vm_flag_set", "vm_flags");
+    assert_eq!(spec_u64(flags, &["width"]), 32, "the flag word is 32 bits");
+    assert_eq!(
+        spec_text(flags, &["address_selection", "flag"]),
+        "ANYWHERE",
+        "address_selection.flag must still name ANYWHERE"
+    );
+    let flag_fixed = spec_value(flags, &["values", "FIXED"]);
+    let flag_anywhere = spec_value(flags, &["values", "ANYWHERE"]);
+    let flag_overwrite = spec_value(flags, &["values", "OVERWRITE"]);
+    let flag_alias = spec_value(flags, &["values", "ALIAS_MASK"]);
+    let selection_mask = spec_hex(flags, &["address_selection", "mask"]);
+    assert_eq!(flag_fixed, 0, "VM_FLAGS_FIXED must remain the absence of a bit");
+    assert_eq!(flag_anywhere, 1, "VM_FLAGS_ANYWHERE must remain 0x00000001");
+    assert_eq!(
+        flag_anywhere.count_ones(),
+        1,
+        "the placement decision must remain a decision on one bit"
+    );
+    assert_eq!(
+        selection_mask, flag_anywhere,
+        "address_selection.mask must be the ANYWHERE bit"
+    );
+    assert_eq!(flag_alias, 0xff00_0000, "ALIAS_MASK is the tag byte");
+    let accepted_allocate = spec_hex(flags, &["accepted_sets", "USER_ALLOCATE"]);
+    let accepted_map = spec_hex(flags, &["accepted_sets", "USER_MAP"]);
+    let accepted_remap = spec_hex(flags, &["accepted_sets", "USER_REMAP"]);
+    for (name, set) in [
+        ("USER_ALLOCATE", accepted_allocate),
+        ("USER_MAP", accepted_map),
+    ] {
+        assert_eq!(
+            set & flag_anywhere,
+            flag_anywhere,
+            "accepted_sets.{name} must accept an anywhere request"
+        );
+    }
+    assert_eq!(
+        accepted_map & flag_overwrite,
+        flag_overwrite,
+        "accepted_sets.USER_MAP must accept the overwrite attribute"
+    );
+    let rejection = spec_text(flags, &["rejection", "rule"]);
+    assert!(
+        rejection.contains("4") && rejection.contains("invalid-argument"),
+        "vm_flags.rejection must state the invalid-argument status 4"
+    );
+
+    // ---- vm_address_selection/allocation_request_kind ----
+    let kind = record_named(&vm, "vm_address_selection", "allocation_request_kind");
+    let anywhere_rule = spec_text(kind, &["decision_surface", "anywhere", "selected_by"]);
+    let fixed_rule = spec_text(kind, &["decision_surface", "fixed", "selected_by"]);
+    assert!(
+        anywhere_rule.contains("0x00000001") && anywhere_rule.contains("set"),
+        "an anywhere request must be selected by the ANYWHERE bit being set"
+    );
+    assert!(
+        fixed_rule.contains("clear"),
+        "a fixed request must be selected by the ANYWHERE bit being clear"
+    );
+    let hint_occupied = spec_text(kind, &["anywhere", "hint_occupied"]);
+    assert!(
+        hint_occupied.contains("not a failure"),
+        "an occupied hint must not be a failure"
+    );
+    let hint_zero = spec_text(kind, &["anywhere", "hint_zero"]);
+    assert!(
+        hint_zero.contains("lowest usable address"),
+        "a hint of 0 must mean no preference"
+    );
+    let search_order = spec_text(kind, &["search_order", "requirement"]);
+    assert!(
+        search_order.contains("must succeed"),
+        "search_order.requirement must require a used hint to succeed while a gap is above it"
+    );
+    let fixed_address = spec_text(kind, &["fixed", "address_argument"]);
+    assert!(
+        fixed_address.contains("rounded up to a page boundary"),
+        "a fixed request must be rounded up before it is judged"
+    );
+
+    // ---- constant/kern_return_t and constant/vm_prot_t ----
+    let kern = record_named(&vm, "constant", "kern_return_t");
+    let kern_values = kern
+        .get("values")
+        .and_then(Json::as_obj)
+        .expect("kern_return_t.values");
+    let kern_of = |name: &str| -> Option<u64> {
+        kern_values
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| v.as_u64())
+    };
+    let prot = record_named(&vm, "constant", "vm_prot_t");
+    let prot_values = prot
+        .get("values")
+        .and_then(Json::as_obj)
+        .expect("vm_prot_t.values");
+    let prot_of = |name: &str| -> i32 {
+        prot_values
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| v.as_u64())
+            .unwrap_or_else(|| panic!("vm_prot_t.values.{name}")) as i32
+    };
+    let prot_default = prot_of("READ") | prot_of("WRITE");
+    assert_eq!(prot_default, 3, "vm_prot_t DEFAULT is read|write");
+    assert_eq!(
+        prot_of("READ") | prot_of("WRITE") | prot_of("EXECUTE"),
+        7,
+        "vm_prot_t ALL is read|write|execute"
+    );
+
+    // ---- vm_op_arguments: the roles of the two entries, by position ----
+    let allocate_args = record_named(&vm, "vm_op_arguments", "mach_vm_allocate");
+    let map_args = record_named(&vm, "vm_op_arguments", "mach_vm_map");
+    let arg_of = |record: &Json, name: &str| -> (u64, String) {
+        record
+            .get("arguments")
+            .and_then(Json::as_arr)
+            .expect("vm_op_arguments.arguments")
+            .iter()
+            .find(|a| a.get("name").and_then(Json::as_str) == Some(name))
+            .map(|a| {
+                (
+                    a.get("index").and_then(Json::as_i64).unwrap_or(-1) as u64,
+                    a.get("reg").and_then(Json::as_str).unwrap_or("").to_string(),
+                )
+            })
+            .unwrap_or_else(|| panic!("vm_op_arguments: no argument {name:?}"))
+    };
+    for (name, index) in [("target", 0), ("address", 1), ("size", 2), ("flags", 3)] {
+        assert_eq!(
+            arg_of(&allocate_args, name).0,
+            index,
+            "the allocate entry: {name} is not argument {index}"
+        );
+    }
+    assert_eq!(
+        arg_of(&allocate_args, "protection").0,
+        u64::MAX,
+        "the allocate entry must not carry a protection argument"
+    );
+    // The protection, the maximum and the inheritance the entry supplies for
+    // itself are stated in the role of that absent argument; the numbers come
+    // from `constant/vm_prot_t` and `constant/vm_inherit_t`.
+    let supplied = allocate_args
+        .get("arguments")
+        .and_then(Json::as_arr)
+        .expect("arguments")
+        .iter()
+        .find(|a| a.get("name").and_then(Json::as_str) == Some("protection"))
+        .and_then(|a| a.get("role").and_then(Json::as_str))
+        .expect("the allocate entry must state the protection it supplies")
+        .to_string();
+    let inherit = record_named(&vm, "constant", "vm_inherit_t");
+    let inherit_copy = spec_u64(inherit, &["values", "COPY"]) as i32;
+    assert_eq!(inherit_copy, 1, "vm_inherit_t COPY");
+    let allocate_supplied_prot = prot_default;
+    let allocate_supplied_max = prot_of("READ") | prot_of("WRITE") | prot_of("EXECUTE");
+    let allocate_supplied_inherit = inherit_copy;
+    assert!(
+        supplied.contains(&format!("read+write ({allocate_supplied_prot})")),
+        "the allocate entry must still create the range with read+write"
+    );
+    assert!(
+        supplied.contains(&format!("read+write+execute ({allocate_supplied_max})")),
+        "the allocate entry must still supply a read+write+execute maximum"
+    );
+    assert!(
+        supplied.contains(&format!("copy ({allocate_supplied_inherit})")),
+        "the allocate entry must still supply copy inheritance"
+    );
+    for (name, index) in [
+        ("target", 0),
+        ("address", 1),
+        ("size", 2),
+        ("alignment", 3),
+        ("flags", 4),
+        ("current_protection", 5),
+    ] {
+        assert_eq!(
+            arg_of(&map_args, name).0,
+            index,
+            "the map entry: {name} is not argument {index}"
+        );
+    }
+    // The widths are what tells the alignment argument from the protection.
+    let widths = |record: &Json| -> Vec<u64> {
+        record
+            .get("register_widths")
+            .and_then(Json::as_arr)
+            .expect("register_widths")
+            .iter()
+            .map(|w| match w.as_str() {
+                Some("w") => 32,
+                Some("l") | Some("x") => 64,
+                other => panic!("register width {other:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(widths(&allocate_args), vec![32, 32, 64, 32]);
+    assert_eq!(widths(&map_args), vec![32, 32, 64, 64, 32, 32]);
+    let alignment_is_mask = map_args
+        .get("arguments")
+        .and_then(Json::as_arr)
+        .expect("arguments")
+        .iter()
+        .find(|a| a.get("name").and_then(Json::as_str) == Some("alignment"))
+        .map(|a| a.get("type").and_then(Json::as_str).unwrap_or("").contains("alignment mask"))
+        .unwrap_or(false);
+    assert!(
+        alignment_is_mask,
+        "the argument at position 3 of the map entry must be an alignment mask"
+    );
+
+    // ---- vm_status_selection/allocation_status ----
+    let status = record_named(&vm, "vm_status_selection", "allocation_status");
+    assert_eq!(spec_u64(status, &["status_field", "width"]), 32);
+    assert_eq!(spec_u64(status, &["status_field", "success"]), 0);
+    let rows = status
+        .get("table")
+        .and_then(Json::as_arr)
+        .expect("allocation_status.table");
+    let row = |request: &str, needle: &str| -> u64 {
+        rows.iter()
+            .find(|r| {
+                r.get("request").and_then(Json::as_str) == Some(request)
+                    && r.get("condition")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .contains(needle)
+            })
+            .unwrap_or_else(|| panic!("allocation_status: no row {request}/{needle}"))
+            .get("status")
+            .and_then(|s| s.as_u64().or_else(|| s.as_str().and_then(hex_prefix)))
+            .expect("allocation_status: row without a status")
+    };
+    let st_fixed_occupied = row("fixed", "already mapped");
+    let st_fixed_outside = row("fixed", "leaves the usable address range");
+    let st_fixed_window = row("fixed", "reserved window");
+    let st_anywhere_exhausted = row("anywhere", "no gap");
+    let st_anywhere_hint = row("anywhere", "occupied");
+    let st_map_zero = row("map", "size is 0");
+    let st_allocate_zero = row("allocate", "size is 0");
+    let st_bad_flag = row("any", "outside the accepted set");
+    let st_cell_unreadable = row("any", "not readable");
+    let st_cell_unwritable = row("any", "cannot be written");
+    let st_shortage = row("any", "no memory to back");
+    let st_bad_target = row("any", "target name does not denote");
+    let st_we_refused = row("any", "write and execute");
+    assert_eq!(st_fixed_occupied, 3, "an occupied fixed range is NO_SPACE");
+    assert_eq!(st_fixed_outside, 1, "a range outside the space is INVALID_ADDRESS");
+    assert_eq!(st_fixed_window, 3, "the reserved window is NO_SPACE");
+    assert_eq!(st_anywhere_exhausted, 3, "an exhausted space is NO_SPACE");
+    assert_eq!(
+        st_anywhere_hint, 0,
+        "an occupied hint must be answered with success"
+    );
+    assert_eq!(st_map_zero, 4, "a map of size 0 is an invalid argument");
+    assert_eq!(
+        st_allocate_zero, 0,
+        "an allocate of size 0 is the ABI-compatibility success"
+    );
+    assert_eq!(st_bad_flag, 4);
+    assert_eq!(st_cell_unreadable, 10, "an unreadable cell is a memory error");
+    assert_eq!(st_cell_unwritable, 10);
+    assert_eq!(st_shortage, 6, "a shortage of memory is RESOURCE_SHORTAGE");
+    assert_eq!(st_bad_target, 0x1000_0003, "the invalid-destination value");
+    assert_eq!(st_we_refused, 2);
+    // Every row that names a `kern_return_t` must carry that name's value.
+    for row_record in rows {
+        let (Some(name), Some(value)) = (
+            row_record.get("name").and_then(Json::as_str),
+            row_record
+                .get("status")
+                .and_then(|s| s.as_u64().or_else(|| s.as_str().and_then(hex_prefix))),
+        ) else {
+            continue;
+        };
+        if let Some(named) = kern_of(name) {
+            assert_eq!(
+                named, value,
+                "allocation_status names {name} with a value the constant record does not"
+            );
+        }
+    }
+    let bsd_form = spec_text(status, &["bsd_exposure", "conversion"]);
+    assert!(
+        bsd_form.contains("errno 12") && bsd_form.contains("errno 13") && bsd_form.contains("errno 22"),
+        "bsd_exposure.conversion must still map 1/3, 2 and anything else"
+    );
+
+    // ---- vm_failure_contract/no_residue ----
+    let residue = record_named(&vm, "vm_failure_contract", "no_residue");
+    let residue_requirements = residue
+        .get("requirements")
+        .and_then(Json::as_arr)
+        .expect("no_residue.requirements");
+    assert_eq!(
+        residue_requirements.len(),
+        4,
+        "no_residue must keep its four requirements"
+    );
+    let allowed = residue
+        .get("address_cell_on_failure")
+        .and_then(|c| c.get("allowed_values"))
+        .and_then(Json::as_arr)
+        .expect("address_cell_on_failure.allowed_values");
+    assert_eq!(
+        allowed.len(),
+        2,
+        "the cell may hold its earlier value or 0 after a failure"
+    );
+
+    // ---- required_surface: the calls a failing program needs ----
+    let surface = record_named(&report, "required_surface", "report_and_exit");
+    let calls = surface
+        .get("surface")
+        .and_then(Json::as_arr)
+        .expect("required_surface.surface");
+    let call_number = |name: &str| -> u64 {
+        calls
+            .iter()
+            .find(|e| e.get("name").and_then(Json::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("required_surface: no entry {name:?}"))
+            .get("number")
+            .and_then(Json::as_u64)
+            .unwrap_or_else(|| panic!("required_surface: {name} has no number"))
+    };
+    let write_no = call_number("write");
+    let exit_no = call_number("exit");
+    let wait_no = call_number("wait4");
+    let abort_no = call_number("abort_with_payload");
+    let kill_no = call_number("kill");
+    let pkill_no = call_number("__pthread_kill");
+    assert_eq!((write_no, exit_no, wait_no), (4, 1, 7));
+    assert_eq!((abort_no, kill_no, pkill_no), (521, 37, 328));
+    let refusal = spec_text(surface, &["refusal"]);
+    assert!(
+        refusal.contains("78"),
+        "required_surface.refusal must forbid 78 (not implemented)"
+    );
+    for (name, want) in [
+        ("write", "required"),
+        ("exit", "required"),
+        ("wait4", "required on the observing side"),
+    ] {
+        let entry = calls
+            .iter()
+            .find(|e| e.get("name").and_then(Json::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("required_surface: no entry {name:?}"));
+        assert_eq!(
+            entry.get("necessity").and_then(Json::as_str),
+            Some(want),
+            "required_surface: {name} must stay {want}"
+        );
+    }
+
+    // ---- descriptor_contract/standard_descriptors ----
+    let descriptors = record_named(&report, "descriptor_contract", "standard_descriptors");
+    let fds: Vec<u64> = descriptors
+        .get("table")
+        .and_then(Json::as_arr)
+        .expect("standard_descriptors.table")
+        .iter()
+        .map(|e| spec_u64(e, &["fd"]))
+        .collect();
+    assert_eq!(fds, vec![0, 1, 2], "the three standard descriptors");
+
+    // ---- syscall_contract/write ----
+    let write = record_named(&report, "syscall_contract", "write");
+    assert_eq!(
+        spec_u64(write, &["number"]),
+        write_no,
+        "the write contract and required_surface must name the same call"
+    );
+    let errors = write
+        .get("errors")
+        .and_then(Json::as_arr)
+        .expect("write.errors");
+    let errno_of = |name: &str| -> (u64, String) {
+        errors
+            .iter()
+            .find(|e| e.get("name").and_then(Json::as_str) == Some(name))
+            .map(|e| {
+                (
+                    e.get("errno").and_then(Json::as_u64).expect("errno"),
+                    e.get("when").and_then(Json::as_str).unwrap_or("").to_string(),
+                )
+            })
+            .unwrap_or_else(|| panic!("write.errors: no {name}"))
+    };
+    let (wr_ebadf, when_ebadf) = errno_of("EBADF");
+    let (wr_efault, _) = errno_of("EFAULT");
+    let (wr_einval, when_einval) = errno_of("EINVAL");
+    let (wr_enospc, _) = errno_of("ENOSPC");
+    let (wr_epipe, _) = errno_of("EPIPE");
+    assert_eq!(
+        (wr_ebadf, wr_efault, wr_einval, wr_enospc, wr_epipe),
+        (9, 14, 22, 28, 32),
+        "the error values of the write contract"
+    );
+    assert!(
+        when_ebadf.contains("not open") && when_ebadf.contains("reading only"),
+        "EBADF must still cover a closed descriptor and one opened for reading"
+    );
+    let length_limit = hex_prefix(&when_einval)
+        .unwrap_or_else(|| panic!("write.errors/EINVAL does not name a hexadecimal bound"));
+    assert_eq!(length_limit, 0x7fff_ffff, "the write length bound");
+    let zero_length = spec_text(write, &["value", "zero_length"]);
+    assert!(
+        zero_length.contains("returns 0") && zero_length.contains("success"),
+        "a write of length 0 must stay a success"
+    );
+    let short_transfer = spec_text(write, &["value", "short_transfer"]);
+    assert!(
+        short_transfer.contains("not an error"),
+        "a short transfer must stay a success"
+    );
+
+    // ---- syscall_contract/exit ----
+    let exit = record_named(&report, "syscall_contract", "exit");
+    assert_eq!(
+        spec_u64(exit, &["number"]),
+        exit_no,
+        "the exit contract and required_surface must name the same call"
+    );
+    let no_signal = spec_text(exit, &["requirements", "no_signal_in_the_low_bits"]);
+    assert!(
+        no_signal.contains("low 7 bits"),
+        "an ordinary end must leave the low seven bits of the status word clear"
+    );
+
+    // ---- exit_status_encoding/wait_status_word ----
+    let word = record_named(&report, "exit_status_encoding", "wait_status_word");
+    assert_eq!(spec_u64(word, &["width"]), 32, "the status word is 32 bits");
+    let bits = |name: &str| -> (u64, u64) {
+        let pair = word
+            .dig(&["bitfields", name])
+            .and_then(Json::as_arr)
+            .unwrap_or_else(|| panic!("wait_status_word.bitfields.{name}"));
+        assert_eq!(pair.len(), 2, "a bitfield is a first bit and the bit after it");
+        (
+            pair[0].as_u64().expect("bitfield start"),
+            pair[1].as_u64().expect("bitfield end"),
+        )
+    };
+    let (sig_lo, sig_hi) = bits("terminating_signal");
+    let (core_lo, core_hi) = bits("core_flag");
+    let (code_lo, code_hi) = bits("exit_code");
+    assert_eq!((sig_lo, sig_hi), (0, 7), "the signal is the low seven bits");
+    assert_eq!((core_lo, core_hi), (7, 8), "the core flag is bit 7");
+    assert_eq!((code_lo, code_hi), (8, 16), "the exit code is one byte at bit 8");
+    let signal_mask = spec_hex(word, &["constants", "signal_field_mask"]) as u32;
+    let stopped_marker = spec_hex(word, &["constants", "stopped_marker"]) as u32;
+    let core_flag = spec_hex(word, &["constants", "core_flag"]) as u32;
+    let exit_shift = spec_u64(word, &["constants", "exit_code_shift"]) as u32;
+    let exit_mask = spec_hex(word, &["constants", "exit_code_mask"]) as u32;
+    assert_eq!(
+        signal_mask,
+        (1u32 << sig_hi) - 1 << sig_lo,
+        "signal_field_mask must cover exactly the terminating_signal field"
+    );
+    assert_eq!(stopped_marker, signal_mask, "the stopped marker is all ones");
+    assert_eq!(
+        core_flag,
+        1u32 << core_lo,
+        "core_flag must be exactly the core_flag bit"
+    );
+    assert_eq!(exit_shift, code_lo as u32, "exit_code_shift is the first bit");
+    assert_eq!(
+        exit_mask,
+        ((1u32 << (code_hi - code_lo)) - 1) << 0,
+        "exit_code_mask must cover exactly the exit_code field"
+    );
+    // Every example of the exit call must come out of the encoding below.
+    let examples = exit
+        .dig(&["status", "examples"])
+        .and_then(Json::as_arr)
+        .expect("exit.status.examples");
+    assert!(!examples.is_empty(), "the exit contract lists no example");
+    for example in examples {
+        let rval = spec_i64(example, &["rval"]);
+        let want = spec_u64(example, &["exit_code"]);
+        let got = (((rval as u32) & exit_mask) << exit_shift) >> exit_shift;
+        assert_eq!(
+            got as u64, want,
+            "exit({rval}) does not produce the exit code the record lists"
+        );
+        assert_eq!(
+            (((rval as u32) & exit_mask) << exit_shift) & signal_mask,
+            0,
+            "exit({rval}) must leave the signal field clear"
+        );
+    }
+
+    // ---- constant/signal_number ----
+    let signals = record_named(&report, "constant", "signal_number");
+    let signal_of = |name: &str| -> i32 { spec_u64(signals, &["values", name]) as i32 };
+    assert_eq!(signal_of("SIGHUP"), 1);
+    assert_eq!(signal_of("SIGKILL"), 9);
+    assert_eq!(signal_of("SIGSEGV"), 11);
+    assert_eq!(signal_of("SIGPIPE"), 13);
+    assert_eq!(signal_of("SIGSTOP"), 17);
+    let sig_abrt = signal_of("SIGABRT");
+    assert_eq!(sig_abrt, 6, "the abort signal an abnormal end carries");
+
+    // ---- abnormal_termination/signal_path ----
+    let abnormal = record_named(&report, "abnormal_termination", "signal_path");
+    let paths = abnormal
+        .get("paths")
+        .and_then(Json::as_arr)
+        .expect("signal_path.paths");
+    let abort_path = paths
+        .iter()
+        .find(|p| {
+            p.get("path")
+                .and_then(Json::as_str)
+                .map(|s| s.starts_with("abort_with_payload"))
+                .unwrap_or(false)
+        })
+        .expect("signal_path: no abort_with_payload path");
+    assert_eq!(
+        abort_path
+            .get("arguments")
+            .and_then(Json::as_arr)
+            .expect("abort_with_payload arguments")
+            .len(),
+        6,
+        "abort_with_payload takes six arguments"
+    );
+    let abort_status = spec_text(abort_path, &["status_word"]);
+    assert!(
+        abort_status.contains("abort signal number in the low 7 bits")
+            && abort_status.contains("exit code 0"),
+        "an abort end must carry the signal in the low seven bits and exit code 0"
+    );
+    let degradation = spec_text(abnormal, &["requirements", "degradation"]);
+    assert!(
+        degradation.contains("exit call"),
+        "the degradation rule must keep the exit call as the last resort"
+    );
+
+    // ---- degradation_rule/no_console ----
+    let no_console = record_named(&report, "degradation_rule", "no_console");
+    let requirement = spec_text(no_console, &["requirement"]);
+    assert!(
+        requirement.contains("accepted and discarded")
+            && requirement.contains("number of bytes it was asked to write"),
+        "a system without a console must accept the bytes, discard them and report the full count"
+    );
+    let forbidden = no_console
+        .get("forbidden")
+        .and_then(Json::as_arr)
+        .expect("no_console.forbidden");
+    let forbidden_text: Vec<String> = forbidden
+        .iter()
+        .map(|f| f.as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        forbidden_text.iter().any(|f| f.contains("78")),
+        "no_console must forbid the not-implemented answer"
+    );
+    assert!(
+        forbidden_text
+            .iter()
+            .any(|f| f.contains("end the process because the destination is absent")),
+        "no_console must forbid ending the process because the destination is absent"
+    );
+
+    // ---- vm_target_name_acceptance/task_target_denotation ----
+    //
+    // The target argument is decided on the *meaning* of the name. The checks
+    // below keep the record on that side: an edit that turned it back into "one
+    // remembered value", or that dropped the all-zero name from the refused ones,
+    // stops the build instead of changing a behaviour quietly.
+    let target = record_named(&vm, "vm_target_name_acceptance", "task_target_denotation");
+    let judged_by = spec_text(target, &["decision_surface", "judged_by"]);
+    assert!(
+        judged_by.contains("meaning of the name") && judged_by.contains("not its numeric value"),
+        "the target argument must still be decided on the meaning of the name"
+    );
+    let not_inputs = target
+        .get("decision_surface")
+        .and_then(|d| d.get("not_inputs"))
+        .and_then(Json::as_arr)
+        .expect("decision_surface.not_inputs");
+    assert_eq!(not_inputs.len(), 4, "four inputs the decision must not use");
+    assert!(
+        not_inputs.iter().any(|v| v
+            .as_str()
+            .map(|s| s.contains("equals the name the caller obtained for its own task"))
+            .unwrap_or(false)),
+        "the record must still refuse the comparison with the name the caller obtained"
+    );
+    let must_accept = spec_text(target, &["denotation", "must_accept"]);
+    assert!(
+        must_accept.contains("must be accepted"),
+        "denotation.must_accept must still require acceptance"
+    );
+    let may_refuse = spec_text(target, &["denotation", "may_refuse"]);
+    assert!(
+        may_refuse.contains("only a request whose target name does not denote the calling task"),
+        "denotation.may_refuse must still refuse only a name that does not denote the caller"
+    );
+    let refused_names = target
+        .get("denotation")
+        .and_then(|d| d.get("refused_names"))
+        .and_then(Json::as_arr)
+        .expect("denotation.refused_names");
+    assert_eq!(refused_names.len(), 5, "the five refused names");
+    assert!(
+        refused_names
+            .iter()
+            .any(|v| v.as_str().map(|s| s.contains("all-zero name")).unwrap_or(false)),
+        "the all-zero name must stay on the list of names that carry no right"
+    );
+    let single_value = spec_text(
+        target,
+        &["conforming_and_non_conforming", "not_conforming_single_value"],
+    );
+    assert!(
+        single_value.contains("one remembered name value"),
+        "the record must still call the single remembered value non-conforming"
+    );
+    let more_than_one = spec_text(target, &["more_than_one_name", "consequence"]);
+    assert!(
+        more_than_one.contains("cannot be a comparison"),
+        "more_than_one_name.consequence must still rule the comparison out"
+    );
+    let side_effect_free = target
+        .get("side_effect_free")
+        .and_then(|d| d.get("must_not"))
+        .and_then(Json::as_arr)
+        .expect("side_effect_free.must_not");
+    assert_eq!(side_effect_free.len(), 4, "the four prohibitions of the decision");
+    assert!(
+        side_effect_free.iter().any(|v| v
+            .as_str()
+            .map(|s| s.contains("insert a name for the calling task in order to compare"))
+            .unwrap_or(false)),
+        "the decision must still forbid installing a name in order to compare with it"
+    );
+    let how_to_observe = target
+        .get("side_effect_free")
+        .and_then(|d| d.get("how_to_observe"))
+        .and_then(Json::as_arr)
+        .expect("side_effect_free.how_to_observe");
+    assert_eq!(how_to_observe.len(), 4, "the four observations of the decision");
+    let order_rule = spec_text(target, &["order", "rule"]);
+    assert!(
+        order_rule.contains("before any other argument"),
+        "order.rule must still put the name first"
+    );
+    let no_name = spec_text(target, &["a_caller_with_no_name", "rule"]);
+    assert!(
+        no_name.contains("must not accept the all-zero name"),
+        "a caller with no name must still be refused"
+    );
+
+    // ---- vm_failure_inspectability/memory_error_discrimination ----
+    //
+    // The two conditions behind status 10, and the two observations a check of the
+    // second one has to make separately.
+    let discrimination =
+        record_named(&vm, "vm_failure_inspectability", "memory_error_discrimination");
+    let conditions = discrimination
+        .get("two_conditions")
+        .and_then(Json::as_arr)
+        .expect("memory_error_discrimination.two_conditions");
+    assert_eq!(conditions.len(), 2, "the two conditions behind status 10");
+    let condition_text = |i: usize| -> String { spec_text(&conditions[i], &["condition"]) };
+    assert!(
+        condition_text(0).contains("cannot be read"),
+        "the first condition is a cell that cannot be read"
+    );
+    assert!(
+        condition_text(1).contains("cannot be written"),
+        "the second condition is a cell that cannot be written"
+    );
+    let ordering = discrimination
+        .get("distinguishing_method")
+        .and_then(|d| d.get("ordering_requirement"))
+        .expect("distinguishing_method.ordering_requirement");
+    let ordering_rule = spec_text(ordering, &["rule"]);
+    // The five steps, in the order the record states them.
+    let steps = [
+        "(1) the target name is decided",
+        "(2) the address cell is read",
+        "(3) the rest of the request is judged",
+        "(4) the range is placed",
+        "(5) the address cell is written",
+    ];
+    let mut last = 0usize;
+    for step in steps {
+        let at = ordering_rule
+            .find(step)
+            .unwrap_or_else(|| panic!("the ordering rule no longer states {step}"));
+        assert!(
+            at >= last,
+            "the ordering rule no longer states {step} in its place"
+        );
+        last = at;
+    }
+    assert_eq!(steps.len(), 5, "a request of the family has five steps");
+    let consequences = ordering
+        .get("consequences")
+        .and_then(Json::as_arr)
+        .expect("ordering_requirement.consequences");
+    assert_eq!(consequences.len(), 3, "the three consequences of the order");
+    assert!(
+        consequences.iter().any(|v| v
+            .as_str()
+            .map(|s| s.contains("probe write of the value just read is forbidden"))
+            .unwrap_or(false)),
+        "the record must still forbid a probe write of the cell"
+    );
+    let probe_table = discrimination
+        .get("distinguishing_method")
+        .and_then(|d| d.get("probe"))
+        .and_then(|p| p.get("table"))
+        .and_then(Json::as_arr)
+        .expect("probe.table");
+    assert_eq!(probe_table.len(), 3, "the three rows of the probe table");
+    // The first row is the cell the caller unmapped: both requests answer 10.
+    let row_unreadable = &probe_table[0];
+    assert_eq!(spec_text(row_unreadable, &["cell"]), "no read access");
+    let unreadable_acceptable = spec_u64(row_unreadable, &["request_otherwise_acceptable"]);
+    let unreadable_unacceptable = spec_u64(row_unreadable, &["request_otherwise_unacceptable"]);
+    assert_eq!(
+        (unreadable_acceptable, unreadable_unacceptable),
+        (st_cell_unreadable, st_cell_unreadable),
+        "an unreadable cell must answer the same status for both requests"
+    );
+    // The second row is the cell that is readable and not writable: the acceptable
+    // request answers 10 and the unacceptable one answers the operation's own
+    // status, which is what makes the pair decidable.
+    let row_readonly = &probe_table[1];
+    assert_eq!(spec_text(row_readonly, &["cell"]), "readable, no write access");
+    let readonly_acceptable = spec_u64(row_readonly, &["request_otherwise_acceptable"]);
+    assert_eq!(
+        readonly_acceptable, st_cell_unwritable,
+        "a read-only cell must answer 10 for a request that would otherwise succeed"
+    );
+    let readonly_unacceptable = spec_text(row_readonly, &["request_otherwise_unacceptable"]);
+    let flag_status = first_number(&readonly_unacceptable)
+        .unwrap_or_else(|| panic!("the read-only row does not name the operation's own status"));
+    assert_eq!(
+        flag_status as u64, st_bad_flag,
+        "the read-only row must name the invalid-argument status of a flag bit"
+    );
+    assert!(
+        readonly_unacceptable.contains(&format!("{st_fixed_occupied} for an occupied fixed base")),
+        "the read-only row must still name the occupied-base status as well"
+    );
+    // The third row is the reference: a writable cell.
+    let row_writable = &probe_table[2];
+    assert_eq!(spec_text(row_writable, &["cell"]), "readable and writable");
+    let writable_acceptable = spec_text(row_writable, &["request_otherwise_acceptable"]);
+    assert!(
+        writable_acceptable.starts_with(&format!("{}", spec_u64(status, &["status_field", "success"]))),
+        "a writable cell must still answer the success status"
+    );
+    let reading = spec_text(
+        discrimination,
+        &["distinguishing_method", "probe", "reading_of_the_table"],
+    );
+    assert!(
+        reading.contains("(the operation's status, 10)"),
+        "the reading of the probe table must stay the one the check uses"
+    );
+    let two_facts = spec_text(
+        discrimination,
+        &["inspectability_requirements", "two_facts"],
+    );
+    assert!(
+        two_facts.contains("two facts") && two_facts.contains("separately"),
+        "the two observations must stay two"
+    );
+    let would_be_placed = spec_text(
+        discrimination,
+        &["inspectability_requirements", "the_range_would_be_placed"],
+    );
+    assert!(
+        would_be_placed.contains("must succeed and must report the base in the cell"),
+        "the first observation is the writable twin of the same request"
+    );
+    let nothing_remains = spec_text(
+        discrimination,
+        &["inspectability_requirements", "nothing_remains"],
+    );
+    assert!(
+        nothing_remains.contains("no mapping inside the range")
+            && nothing_remains.contains("second request for the same fixed base"),
+        "the second observation is the empty range and the reusable base"
+    );
+    let separation = spec_text(
+        discrimination,
+        &["inspectability_requirements", "separation"],
+    );
+    assert!(
+        separation.contains("is not a check of this record"),
+        "a verdict that rests on the value 10 alone must stay excluded"
+    );
+    // The premise of the record names the second fixed page; the address is the
+    // one the commpage record publishes.
+    let premise = spec_text(
+        discrimination,
+        &["premise_second_fixed_page", "mapping_moment"],
+    );
+    let premise_base = hex_prefix(&premise)
+        .unwrap_or_else(|| panic!("the premise names no fixed page address"));
+    assert_eq!(
+        premise_base, commpage_ro_base,
+        "the premise of the check must name the page the commpage record publishes"
+    );
+
+    // ---- unimplemented_detection/answered_by_response ----
+    let unimplemented = record_named(&report, "unimplemented_detection", "answered_by_response");
+    let decision_surface = spec_text(unimplemented, &["rule", "decision_surface"]);
+    assert!(
+        decision_surface.contains("return register")
+            && decision_surface.contains("carry flag")
+            && decision_surface.contains("error value"),
+        "the verdict must still be taken from the three values of the answer"
+    );
+    let absent_rule = spec_text(unimplemented, &["rule", "absent"]);
+    assert!(
+        absent_rule.contains("78") && absent_rule.contains("error value"),
+        "absence must still be the error value 78"
+    );
+    // The value 78 is the one the error table of the syscall records carries.
+    let errno_table = bsd
+        .iter()
+        .find(|r| record_kind(r) == "errno_table")
+        .expect("bsd_syscalls_extended.jsonl: no errno_table");
+    let not_implemented = spec_u64(errno_table, &["values", "ENOSYS"]);
+    assert_eq!(not_implemented, 78, "ENOSYS is 78");
+    let forbidden_inputs = unimplemented
+        .get("rule")
+        .and_then(|r| r.get("forbidden_inputs"))
+        .and_then(Json::as_arr)
+        .expect("rule.forbidden_inputs");
+    assert_eq!(forbidden_inputs.len(), 5, "the five inputs the verdict may not use");
+    assert!(
+        forbidden_inputs
+            .iter()
+            .any(|v| v.as_str().map(|s| s.contains("call table")).unwrap_or(false)),
+        "the call table must stay on the list of forbidden inputs"
+    );
+    let per_entry = unimplemented
+        .get("per_entry_evidence")
+        .and_then(Json::as_arr)
+        .expect("per_entry_evidence");
+    assert_eq!(per_entry.len(), 5, "five rows of per-entry evidence");
+    for row in per_entry {
+        let entry = spec_text(row, &["entry"]);
+        let shows_absence = spec_text(row, &["shows_absence"]);
+        assert!(
+            shows_absence.contains("78") && shows_absence.contains("carry flag"),
+            "the absence of {entry} must still be read from the error value"
+        );
+    }
+
+    // ---- degradation_rule/no_console: the program's own verdict ----
+    let verdict = no_console
+        .get("program_verdict")
+        .expect("no_console.program_verdict");
+    let verdict_rule = spec_text(verdict, &["rule"]);
+    assert!(
+        verdict_rule.contains("count the write call reports")
+            && verdict_rule.contains("error value")
+            && verdict_rule.contains("code the program passes to its end call"),
+        "the three carriers of the verdict must stay the three the check reads"
+    );
+    let carriers = verdict
+        .get("carriers")
+        .and_then(Json::as_arr)
+        .expect("program_verdict.carriers");
+    assert_eq!(carriers.len(), 3, "three carriers of the verdict");
+    let carrier_required = |i: usize| -> String { spec_text(&carriers[i], &["required"]) };
+    assert!(
+        carrier_required(0).contains("carry flag clear"),
+        "the count must be required with the carry flag clear"
+    );
+    assert_eq!(
+        carrier_required(1), "unchanged",
+        "the error value must be required unchanged"
+    );
+    assert!(
+        carrier_required(2).contains("0..255"),
+        "the exit code must stay one of 0..255"
+    );
+    let evidence = verdict
+        .get("must_not_be_the_evidence")
+        .and_then(Json::as_arr)
+        .expect("program_verdict.must_not_be_the_evidence");
+    assert_eq!(evidence.len(), 5, "five kinds of evidence that do not count");
+    assert!(
+        evidence
+            .iter()
+            .any(|v| v.as_str().map(|s| s.contains("system-side log")).unwrap_or(false)),
+        "a system-side log must stay excluded"
+    );
+    let same_both_sides = spec_text(
+        no_console,
+        &["observation_requirement", "same_on_both_sides"],
+    );
+    assert!(
+        same_both_sides.contains("the same program must be usable"),
+        "the same program must stay the check on both sides"
+    );
+
+    // ---- acceptance_criteria: the two criteria the two records added ----
+    let criteria = record_named(&report, "acceptance_criteria", "report_and_exit");
+    let criteria_list = criteria
+        .get("criteria")
+        .and_then(Json::as_arr)
+        .expect("acceptance_criteria.criteria");
+    let mut ids: Vec<String> = criteria_list.iter().map(|c| spec_text(c, &["id"])).collect();
+    ids.sort();
+    let mut expected: Vec<String> = (1..=10).map(|i| format!("R{i}")).collect();
+    expected.sort();
+    assert_eq!(ids, expected, "the ten acceptance criteria R1..R10");
+    for (id, needle) in [
+        ("R9", "the run is judged by the values the program itself receives"),
+        ("R10", "the verdict is taken from the answers"),
+    ] {
+        let row = criteria_list
+            .iter()
+            .find(|c| spec_text(c, &["id"]) == id)
+            .unwrap_or_else(|| panic!("acceptance_criteria: no {id}"));
+        assert!(
+            spec_text(row, &["check"]).contains(needle)
+                || spec_text(row, &["how"]).contains(needle),
+            "{id} must still say that {needle}"
+        );
+    }
+
+    // ---- bsd_syscalls_extended: the mapping call reaches the same rules ----
+    let mmap = record_named(&bsd, "syscall_address_rule", "mmap");
+    assert_eq!(spec_u64(mmap, &["number"]), 197);
+    let mmap_flags = record_named(&bsd, "flag_set", "mmap_prot_and_flags");
+    assert_eq!(
+        spec_u64(mmap_flags, &["values", "MAP_FIXED"]),
+        0x10,
+        "the fixed attribute of the mapping call"
+    );
+    let mmap_fixed_rule = spec_text(mmap, &["address_rule", "with_fixed_attribute"]);
+    assert!(
+        mmap_fixed_rule.contains("0x10"),
+        "the fixed attribute is the only input that binds the address"
+    );
+    let conversion = mmap
+        .get("failure_conversion")
+        .and_then(|c| c.get("table"))
+        .and_then(Json::as_arr)
+        .expect("syscall_address_rule/failure_conversion.table");
+    assert_eq!(conversion.len(), 3, "the conversion table has three rows");
+    assert_eq!(spec_u64(&conversion[0], &["errno"]), 12);
+    assert_eq!(spec_u64(&conversion[1], &["errno"]), 13);
+    assert_eq!(spec_u64(&conversion[2], &["errno"]), 22);
+    let retry = spec_text(mmap, &["hint_retry", "rule"]);
+    let retry_page = hex_prefix(&retry)
+        .unwrap_or_else(|| panic!("hint_retry.rule names no page size"));
+    assert_eq!(retry_page, 0x4000, "the retry hint is one page");
+
+    // ---- emit ----
+    let mut out = String::new();
+    out.push_str("// Generated by build.rs from specs/mach_ipc_vm.jsonl,\n");
+    out.push_str("// specs/30_report_and_exit.jsonl and specs/bsd_syscalls_extended.jsonl.\n");
+    out.push_str("// Edit the specification or build.rs, never this file.\n\n");
+
+    out.push_str("/// `vm_flag_set/vm_flags`: the placement decision and the accepted sets.\n");
+    out.push_str("pub mod flags {\n");
+    out.push_str(&format!(
+        "    /// `values.FIXED`: the absence of the ANYWHERE bit, not a bit of its own.\n    pub const FIXED: u32 = {flag_fixed:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `values.ANYWHERE`: the one bit that selects a system-chosen address.\n    pub const ANYWHERE: u32 = {flag_anywhere:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `address_selection.mask`.\n    pub const SELECTION_MASK: u32 = {selection_mask:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `values.OVERWRITE`: the attribute that lets a request replace mappings.\n    pub const OVERWRITE: u32 = {flag_overwrite:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `values.ALIAS_MASK`: the tag byte, carried through and never a selection input.\n    pub const TAG_MASK: u32 = {flag_alias:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `accepted_sets.USER_ALLOCATE`.\n    pub const ACCEPTED_ALLOCATE: u32 = {accepted_allocate:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `accepted_sets.USER_MAP`.\n    pub const ACCEPTED_MAP: u32 = {accepted_map:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `accepted_sets.USER_REMAP`.\n    pub const ACCEPTED_REMAP: u32 = {accepted_remap:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// The bits acceptance looks at: everything below the tag byte.\n    pub const ACCEPTANCE_MASK: u32 = {:#x};\n",
+        !(flag_alias as u32)
+    ));
+    out.push_str(
+        "    /// True when the request asks the system for the address.\n    pub const fn anywhere(flags: u32) -> bool {\n        flags & ANYWHERE == ANYWHERE\n    }\n",
+    );
+    out.push_str(
+        "    /// True when the flag word carries only bits the operation accepts.\n    pub const fn accepted(set: u32, flags: u32) -> bool {\n        (flags & ACCEPTANCE_MASK) & !(set & ACCEPTANCE_MASK) == 0\n    }\n}\n\n",
+    );
+
+    out.push_str("/// `constant/kern_return_t`: the status values of this family.\n");
+    out.push_str("pub mod status {\n");
+    for (name, value) in kern_values {
+        let v = value
+            .as_u64()
+            .unwrap_or_else(|| panic!("kern_return_t.values.{name} is not a number"));
+        out.push_str(&format!("    pub const {name}: u32 = {v};\n"));
+    }
+    out.push_str(&format!(
+        "\n    /// `allocation_status.status_field.success`.\n    pub const SUCCESS_WORD: u32 = {};\n",
+        spec_u64(status, &["status_field", "success"])
+    ));
+    out.push_str(&format!(
+        "    /// The invalid-destination value of the message layer, not a status of this family.\n    pub const INVALID_DESTINATION: u32 = {st_bad_target:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `allocate` of size 0: the ABI-compatibility success.\n    pub const ALLOCATE_SIZE_ZERO: u32 = {st_allocate_zero:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `map` of size 0.\n    pub const MAP_SIZE_ZERO: u32 = {st_map_zero:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// An anywhere request whose hint is occupied: success, not a failure.\n    pub const ANYWHERE_HINT_OCCUPIED: u32 = {st_anywhere_hint:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// A fixed request that names the reserved window.\n    pub const FIXED_WINDOW: u32 = {st_fixed_window:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// The cell exists but cannot be written after the range was placed.\n    pub const CELL_UNWRITABLE: u32 = {st_cell_unwritable:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// The cell cannot be read, so the request never ran.\n    pub const CELL_UNREADABLE: u32 = {st_cell_unreadable:#x};\n"
+    ));
+    out.push_str("}\n\n");
+
+    out.push_str(
+        "/// `vm_failure_inspectability/memory_error_discrimination.probe.table`: the\n/// two conditions behind status 10, as the record's own table states them.\n///\n/// The pair of runs below is read from the table the record publishes, so an\n/// edited value stops the build here instead of leaving the check behind.\npub mod probe {\n",
+    );
+    out.push_str(&format!(
+        "    /// Row `no read access`: the cell decided both requests before the request\n    /// was judged.\n    pub const UNREADABLE_ACCEPTABLE: u32 = {unreadable_acceptable:#x};\n    pub const UNREADABLE_UNACCEPTABLE: u32 = {unreadable_unacceptable:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// Row `readable, no write access`: the acceptable request answers the memory\n    /// error, the unacceptable one answers the operation's own status.\n    pub const READ_ONLY_ACCEPTABLE: u32 = {readonly_acceptable:#x};\n    pub const READ_ONLY_UNACCEPTABLE: u32 = {flag_status:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// Row `readable and writable`: the reference row.\n    pub const WRITABLE_ACCEPTABLE: u32 = {};\n",
+        spec_u64(status, &["status_field", "success"])
+    ));
+    out.push_str(&format!(
+        "    /// The five steps of a request, in the order the record fixes them.\n    pub const STEPS: [&str; 5] = [\n        \"target name decided\",\n        \"address cell read\",\n        \"request judged\",\n        \"range placed\",\n        \"address cell written\",\n    ];\n}}\n\n"
+    ));
+
+    out.push_str(
+        "/// `unimplemented_detection/answered_by_response.rule.absent`: the one value\n/// that means an entry is not implemented, read from the error channel.\n///\n/// The value is cross-checked against the error table of the syscall records at\n/// build time and against `abi::errno::ENOSYS` at compile time.\npub mod response {\n",
+    );
+    out.push_str(&format!(
+        "    pub const NOT_IMPLEMENTED: i32 = {not_implemented};\n}}\n\n"
+    ));
+
+    out.push_str("/// `vm_op_arguments`: the positions of the allocate and the map entry.\n");
+    out.push_str("pub mod entries {\n");
+    out.push_str("    /// `_kernelrpc_mach_vm_allocate_trap` (mach_traps.jsonl, index 10).\n");
+    out.push_str(&format!(
+        "    pub mod allocate {{\n        pub const TARGET: usize = 0;\n        pub const ADDRESS: usize = 1;\n        pub const SIZE: usize = 2;\n        pub const FLAGS: usize = 3;\n        /// The current protection the entry itself supplies: read|write.\n        pub const PROTECTION: i32 = {allocate_supplied_prot};\n        /// Maximum protection the entry supplies: read|write|execute.\n        pub const MAX_PROTECTION: i32 = {allocate_supplied_max};\n        /// Inheritance the entry supplies: copy.\n        pub const INHERITANCE: i32 = {allocate_supplied_inherit};\n    }}\n"
+    ));
+    out.push_str(
+        "    /// `_kernelrpc_mach_vm_map_trap` (mach_traps.jsonl, index 15).\n    pub mod map {\n        pub const TARGET: usize = 0;\n        pub const ADDRESS: usize = 1;\n        pub const SIZE: usize = 2;\n        /// A 64-bit alignment mask, never a protection.\n        pub const ALIGNMENT: usize = 3;\n        /// A 32-bit flag word.\n        pub const FLAGS: usize = 4;\n        /// A 32-bit `vm_prot_t`, never an alignment.\n        pub const PROTECTION: usize = 5;\n        /// Maximum protection the entry supplies.\n        pub const MAX_PROTECTION: i32 = 7;\n        /// Inheritance the entry supplies.\n        pub const INHERITANCE: i32 = 1;\n    }\n",
+    );
+    out.push_str("}\n\n");
+
+    out.push_str("/// `vm_prot_t` bits and the rule that execute implies read on this target.\n");
+    out.push_str("pub mod protection {\n");
+    for (name, value) in prot_values {
+        if let Some(v) = value.as_u64() {
+            out.push_str(&format!("    pub const {name}: i32 = {v};\n"));
+        }
+    }
+    out.push_str(&format!(
+        "    /// `values.DEFAULT` (read|write).\n    pub const DEFAULT: i32 = {prot_default};\n    /// `values.ALL` (read|write|execute).\n    pub const ALL: i32 = {};\n",
+        prot_of("READ") | prot_of("WRITE") | prot_of("EXECUTE")
+    ));
+    out.push_str(
+        "    /// A request with execute and without read is satisfied with read added.\n    pub const fn normalise(p: i32) -> i32 {\n        let p = p & ALL;\n        if p & EXECUTE != 0 {\n            p | READ\n        } else {\n            p\n        }\n    }\n}\n\n",
+    );
+
+    out.push_str("/// `required_surface`, the write contract and the three standard descriptors.\n");
+    out.push_str("pub mod write_entry {\n");
+    out.push_str(&format!("    pub const NUMBER: u64 = {write_no};\n"));
+    out.push_str(&format!("    pub const FD_STDIN: i32 = {};\n", fds[0]));
+    out.push_str(&format!("    pub const FD_STDOUT: i32 = {};\n", fds[1]));
+    out.push_str(&format!("    pub const FD_STDERR: i32 = {};\n", fds[2]));
+    out.push_str(&format!(
+        "    /// `errors/EINVAL.when`: the largest length the call accepts.\n    pub const MAX_LENGTH: u64 = {length_limit:#x};\n"
+    ));
+    out.push_str(&format!("    pub const EBADF: i32 = {wr_ebadf};\n"));
+    out.push_str(&format!("    pub const EFAULT: i32 = {wr_efault};\n"));
+    out.push_str(&format!("    pub const EINVAL: i32 = {wr_einval};\n"));
+    out.push_str(&format!("    pub const ENOSPC: i32 = {wr_enospc};\n"));
+    out.push_str(&format!("    pub const EPIPE: i32 = {wr_epipe};\n"));
+    out.push_str(&format!(
+        "    /// The value `required_surface.refusal` forbids for this call.\n    pub const NOT_IMPLEMENTED: i32 = 78;\n}}\n\n"
+    ));
+
+    out.push_str("/// `syscall_contract/exit`.\n");
+    out.push_str("pub mod exit_entry {\n");
+    out.push_str(&format!("    pub const NUMBER: u64 = {exit_no};\n"));
+    out.push_str(&format!(
+        "    /// `status.rule`: the low bits of the argument that become the exit code.\n    pub const CODE_MASK: i32 = {exit_mask:#x};\n}}\n\n"
+    ));
+
+    out.push_str("/// `exit_status_encoding/wait_status_word`.\n");
+    out.push_str("pub mod status_word {\n");
+    out.push_str(&format!("    pub const WIDTH: u32 = {};\n", spec_u64(word, &["width"])));
+    out.push_str(&format!(
+        "    /// `constants.signal_field_mask`.\n    pub const SIGNAL_MASK: u32 = {signal_mask:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `constants.stopped_marker`.\n    pub const STOPPED_MARKER: u32 = {stopped_marker:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `constants.core_flag`.\n    pub const CORE_FLAG: u32 = {core_flag:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `constants.exit_code_shift`.\n    pub const EXIT_SHIFT: u32 = {exit_shift};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `constants.exit_code_mask`.\n    pub const EXIT_CODE_MASK: u32 = {exit_mask:#x};\n\n"
+    ));
+    out.push_str(
+        "    /// The word an ordinary end produces: exit code in its byte, signal field 0.\n    pub const fn ordinary(exit_code: i32) -> u32 {\n        ((exit_code as u32) & EXIT_CODE_MASK) << EXIT_SHIFT\n    }\n\n",
+    );
+    out.push_str(
+        "    /// The word a signal end produces: the signal in the low seven bits, exit code 0.\n    pub const fn signalled(signal: i32) -> u32 {\n        (signal as u32) & SIGNAL_MASK\n    }\n\n",
+    );
+    out.push_str(
+        "    /// `(word >> 8) & 0xff`.\n    pub const fn exit_code(word: u32) -> i32 {\n        ((word >> EXIT_SHIFT) & EXIT_CODE_MASK) as i32\n    }\n\n",
+    );
+    out.push_str(
+        "    /// `word & 0x7f`.\n    pub const fn signal(word: u32) -> i32 {\n        (word & SIGNAL_MASK) as i32\n    }\n\n",
+    );
+    out.push_str(
+        "    /// The record's first predicate: an ordinary end.\n    pub const fn ended_by_exit(word: u32) -> bool {\n        word & SIGNAL_MASK == 0\n    }\n\n",
+    );
+    out.push_str(
+        "    /// The record's second predicate: a signal end (neither 0 nor the stop marker).\n    pub const fn ended_by_signal(word: u32) -> bool {\n        let s = word & SIGNAL_MASK;\n        s != 0 && s != STOPPED_MARKER\n    }\n}\n\n",
+    );
+
+    out.push_str("/// `constant/signal_number`.\n");
+    out.push_str("pub mod signals {\n");
+    for name in [
+        "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT", "SIGFPE",
+        "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTOP",
+        "SIGTSTP", "SIGCONT", "SIGCHLD", "SIGUSR1", "SIGUSR2",
+    ] {
+        out.push_str(&format!(
+            "    pub const {name}: i32 = {};\n",
+            signal_of(name)
+        ));
+    }
+    out.push_str(&format!(
+        "    /// The signal an abnormal end by a program's own decision carries.\n    pub const ABORT: i32 = {sig_abrt};\n}}\n\n"
+    ));
+
+    out.push_str("/// `abnormal_termination/signal_path` and the calls it uses.\n");
+    out.push_str("pub mod abnormal {\n");
+    out.push_str(&format!("    pub const ABORT_WITH_PAYLOAD: u64 = {abort_no};\n"));
+    out.push_str("    /// The six arguments of the recorded-reason call.\n");
+    out.push_str(&format!("    pub const ARGC: usize = {};\n", abort_path.get("arguments").and_then(Json::as_arr).map(|a| a.len()).unwrap_or(6)));
+    out.push_str(&format!("    pub const KILL: u64 = {kill_no};\n"));
+    out.push_str(&format!("    pub const PTHREAD_KILL: u64 = {pkill_no};\n"));
+    out.push_str(&format!("    /// The status a program that ended abnormally produces.\n    pub const STATUS_WORD: u32 = (super::signals::ABORT as u32) & super::status_word::SIGNAL_MASK;\n}}\n\n"));
+    out.push_str("/// `wait4` and the BSD mapping call.\n");
+    out.push_str("pub mod observe {\n");
+    out.push_str(&format!("    pub const WAIT4: u64 = {wait_no};\n"));
+    out.push_str(&format!("    pub const MMAP: u64 = {};\n", spec_u64(mmap, &["number"])));
+    out.push_str(&format!(
+        "    /// `flag_set/mmap_prot_and_flags.values.MAP_FIXED`: the only input that binds the address.\n    pub const MAP_FIXED: i32 = {:#x};\n",
+        spec_u64(mmap_flags, &["values", "MAP_FIXED"])
+    ));
+    out.push_str(&format!(
+        "    /// `hint_retry.rule`: the hint the interface retries with.\n    pub const HINT_RETRY: u64 = {retry_page:#x};\n"
+    ));
+    out.push_str(&format!(
+        "    /// `failure_conversion.table`: status 1 and 3 become this errno.\n    pub const ERRNO_OUT_OF_MEMORY: i32 = {};\n",
+        spec_u64(&conversion[0], &["errno"])
+    ));
+    out.push_str(&format!(
+        "    /// status 2 becomes this errno.\n    pub const ERRNO_PERMISSION: i32 = {};\n",
+        spec_u64(&conversion[1], &["errno"])
+    ));
+    out.push_str(&format!(
+        "    /// any other non-zero status becomes this errno.\n    pub const ERRNO_INVALID: i32 = {};\n}}\n",
+        spec_u64(&conversion[2], &["errno"])
+    ));
+
+    let path = out_dir.join("vm_report_spec.rs");
+    fs::write(&path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    for file in [
+        "mach_ipc_vm.jsonl",
+        "30_report_and_exit.jsonl",
+        "bsd_syscalls_extended.jsonl",
+    ] {
+        println!("cargo:rerun-if-changed={}", specs_dir().join(file).display());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2342,6 +3655,11 @@ fn cmp_x_imm(rn: u32, imm: u16) -> u32 {
 fn cmp_w_reg(rn: u32, rm: u32) -> u32 {
     0x6b00_001f | (rm << 16) | (rn << 5)
 }
+/// `and rd, rn, rm`: the register form, used to test a chosen base against an
+/// alignment mask without a logical-immediate encoder.
+fn and_x_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8a00_0000 | (rm << 16) | (rn << 5) | rd
+}
 /// `mrs xt, tpidrro_el0`: the read-only thread pointer of the current thread.
 fn mrs_tpidrro_el0(rt: u32) -> u32 {
     0xd53b_d060 | rt
@@ -2649,7 +3967,14 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
     // constant `0x80`, exactly as `mach_trap_dispatch/svc_number_routing`
     // states: a reader that took the number from the immediate would send
     // `0xffe4` down the BSD path as syscall 65508.
-    a.emit(movn_x(X16, 27)).emit(svc(0x80)).cbz(X0, "fail");
+    // The name `task_self_trap` hands out is kept in `x20` for the rest of the
+    // program: it is the name for the calling task's own port, and every request
+    // of the VM family below names its target with it. `x20` was argv at entry and
+    // is used by nothing else.
+    a.emit(movn_x(X16, 27))
+        .emit(svc(0x80))
+        .cbz(X0, "fail")
+        .emit(mov_x(X20, X0));
     // ---- the two pre-table numbers, reached through the same immediate ----
     // -3 is the absolute time and -4 the continuous time; both answer in x0
     // without consulting the trap table (index 3 and index 4 are unpopulated).
@@ -2771,21 +4096,38 @@ fn dylinker_code(spec: &CommpageSpec) -> Vec<u32> {
     a.emit(movz_x(X16, 327)).emit(svc(0x80)).bcond(COND_CS, "fail");
     a.emit(movz_x(X16, 372)).emit(svc(0x80)).bcond(COND_CS, "fail").cbz(X0, "fail");
     // mach -15 (_kernelrpc_mach_vm_map_trap, anywhere) then -12 (deallocate)
+    //
+    // The argument roles are those of `vm_op_arguments/mach_vm_map`: the address
+    // cell is a *hint* (0 = no preference), x3 is a 64-bit **alignment mask**,
+    // x4 is the 32-bit flag word and x5 is the 32-bit current protection. The
+    // mask `0x3fff` and the protection `3` would both be legal values in the
+    // other position, so a kernel that read the alignment as a protection
+    // (or the other way round) cannot answer this call with 0: the mask is not a
+    // protection mask, and the request must come back 16 KiB aligned as well.
     a.emit(sub_x_imm(SP, SP, 16))
-        .emit(str_x(31, SP, 0)) // *address = 0 => kernel picks
-        .emit(movz_x(X0, 0))
+        .emit(str_x(31, SP, 0)) // *address = 0 => a hint of 0, no preference
+        // The target is the caller's own name, not the null name: a request whose
+        // target does not denote the calling task is answered `0x10000003` and
+        // never runs (`vm_target_name_acceptance/task_target_denotation`), and the
+        // all-zero name is one of the names that carry no right.
+        .emit(mov_x(X0, X20))
         .emit(add_x_imm(X1, SP, 0))
         .emit(movz_x(X2, 0x1000))
-        .emit(movz_x(X3, 3)) // PROT_READ | PROT_WRITE
-        .emit(movz_x(X4, 0))
-        .emit(movz_x(X5, 0))
+        .emit(movz_x(X3, 0x3fff)) // alignment mask (16 KiB), never a protection
+        .emit(movz_x(X4, 1)) // flags: VM_FLAGS_ANYWHERE
+        .emit(movz_x(X5, 3)) // current protection: PROT_READ | PROT_WRITE
         .emit(movn_x(X16, 14)) // x16 = -15
         .emit(svc(0x80))
         .emit(cmp_x_imm(X0, 0))
         .bcond(COND_NE, "fail");
     a.emit(ldr_x(X10, SP, 0))
         .cbz(X10, "fail")
-        .emit(movz_x(X0, 0))
+        // The base the system chose must satisfy the alignment mask it was given.
+        .emit(movz_x(X11, 0x3fff))
+        .emit(and_x_reg(X10, X10, X11))
+        .cbnz(X10, "fail")
+        .emit(ldr_x(X10, SP, 0))
+        .emit(mov_x(X0, X20)) // the same name decides the release
         .emit(mov_x(X1, X10))
         .emit(movz_x(X2, 0x1000))
         .emit(movn_x(X16, 11)) // x16 = -12
@@ -3814,6 +5156,234 @@ fn verify_svc_test(page: &[u8]) {
             .any(|w| w == [movz_x(16, SVC_BSD_NUMBER_26), svc(0x80)]),
         "the positive block never issues BSD number 26 through x16"
     );
+}
+
+// ---------------------------------------------------------------------------
+// the report probe — the EL0 page `degradation_rule/no_console` is checked with
+// ---------------------------------------------------------------------------
+//
+// `degradation_rule/no_console.program_verdict`: the correct operation of the
+// degradation is decided from the values the program itself receives and returns
+// — the count the write call reports, the error value, and the code the program
+// passes to its end call — and never from anything the system writes about
+// itself. This page is such a program: it **derives its own exit code from the
+// answer of its report call**, so the parent reads the verdict out of the status
+// word and needs no other channel.
+//
+// ```asm
+// 0x000  write(2, message, n) -> count == n ? 0x2a : (0 < count ? 0x30 : 0x50),
+//        and 0x40 when the call reported an error
+// 0x100  write(5, message, n) -> the (closed) descriptor's own error, EBADF 9 -> 0x49
+// 0x200  write(2, 0, n)       -> the null buffer's own error, EFAULT 14 -> 0x4e
+// 0x400  the message the blocks write
+// ```
+//
+// The two failing blocks exist so that the codes above cannot be a constant: the
+// same program answers a different code for a different answer of the same call,
+// which is what makes the code a *verdict* rather than a fixed value.
+
+/// The bytes the probe reports.
+const REPORT_PROBE_MESSAGE: &[u8] = b"kitsune: an EL0 report whose count is its verdict\n";
+/// Entry point that reports to descriptor 2 (the full report path).
+const REPORT_PROBE_ENTRY_REPORT: u16 = 0x000;
+/// Entry point that reports to a descriptor that was never opened.
+const REPORT_PROBE_ENTRY_EBADF: u16 = 0x100;
+/// Entry point that reports from a buffer the caller cannot read.
+const REPORT_PROBE_ENTRY_EFAULT: u16 = 0x200;
+/// Where the message sits inside the page.
+const REPORT_PROBE_MESSAGE_OFF: u16 = 0x400;
+
+/// The code each block passes to its end call, by the answer the write gave.
+///
+/// `program_verdict.carriers`: the count the call reports, the error value and the
+/// code the program passes to its end call. The first two decide the third, so the
+/// parent reads all three from the status word.
+const REPORT_PROBE_CODE_ACCEPTED: u8 = 0x2a; // count == n, no error
+const REPORT_PROBE_CODE_SHORT: u8 = 0x30; // 0 < count < n
+const REPORT_PROBE_CODE_EMPTY: u8 = 0x50; // count == 0
+const REPORT_PROBE_CODE_FAILED: u8 = 0x40; // an error value the block did not expect
+const REPORT_PROBE_CODE_EBADF: u8 = 0x49; // the closed descriptor answered 9
+const REPORT_PROBE_CODE_EFAULT: u8 = 0x4e; // the unreadable buffer answered 14
+
+/// Build the page and check its encoding while it is being built.
+fn report_probe_page() -> Vec<u8> {
+    const X0: u32 = 0;
+    const X1: u32 = 1;
+    const X2: u32 = 2;
+    const X16: u32 = 16;
+    const X19: u32 = 19;
+    let len = REPORT_PROBE_MESSAGE.len() as u16;
+
+    let mut page = vec![0u8; 4096];
+
+    // ---- 0x000: the report itself ----
+    let mut a = Asm::new(REPORT_PROBE_ENTRY_REPORT as u64);
+    a.adr(X1, REPORT_PROBE_MESSAGE_OFF as u64)
+        .emit(movz_x(X0, 2)) // descriptor 2: where a failure report goes
+        .emit(movz_x(X2, len))
+        .emit(movz_x(X16, 4)) // write
+        .emit(svc(0x80))
+        // The carry flag is the only way the call reports that it failed
+        // (`11_errno_convention`): C = 0 means the count in x0 is a count.
+        .bcond(COND_CC, "count")
+        .emit(movz_x(X19, REPORT_PROBE_CODE_FAILED as u16))
+        .b("end");
+    a.label("count");
+    a.cbz(X0, "empty")
+        .emit(cmp_x_imm(X0, len))
+        .bcond(COND_EQ, "full")
+        .emit(movz_x(X19, REPORT_PROBE_CODE_SHORT as u16))
+        .b("end");
+    a.label("full");
+    a.emit(movz_x(X19, REPORT_PROBE_CODE_ACCEPTED as u16))
+        .b("end");
+    a.label("empty");
+    a.emit(movz_x(X19, REPORT_PROBE_CODE_EMPTY as u16));
+    a.label("end");
+    a.emit(mov_x(X0, X19))
+        .emit(movz_x(X16, 1)) // exit
+        .emit(svc(0x80))
+        .emit(brk(0));
+    let report = a.finish();
+    assert!(report.len() * 4 <= 0x100, "the report block overruns its slot");
+    put(&mut page, REPORT_PROBE_ENTRY_REPORT as usize, &words_bytes(&report));
+
+    // ---- 0x100 and 0x200: the two calls whose answer must change the code ----
+    let failing = |base: u64, fd: u16, from_message: bool, expected: u16| -> Vec<u32> {
+        let mut a = Asm::new(base);
+        // The buffer argument: the message, or the zero that names no buffer at
+        // all (`deterministic_failure_meanings` of the write contract: a null
+        // buffer is EFAULT, the value this block exists to produce).
+        if from_message {
+            a.adr(X1, REPORT_PROBE_MESSAGE_OFF as u64);
+        } else {
+            a.emit(movz_x(X1, 0));
+        }
+        a.emit(movz_x(X0, fd))
+            .emit(movz_x(X2, len))
+            .emit(movz_x(X16, 4))
+            .emit(svc(0x80))
+            // A success here would mean the call did not do what this entry
+            // exists for; the accepted code is then the diagnostic.
+            .bcond(COND_CC, "unexpected")
+            .emit(cmp_x_imm(X0, expected))
+            .bcond(COND_EQ, "expected")
+            .emit(movz_x(X19, REPORT_PROBE_CODE_FAILED as u16))
+            .b("end");
+        a.label("expected");
+        a.emit(movz_x(X19, expected + 0x40)).b("end");
+        a.label("unexpected");
+        a.emit(movz_x(X19, REPORT_PROBE_CODE_ACCEPTED as u16));
+        a.label("end");
+        a.emit(mov_x(X0, X19))
+            .emit(movz_x(X16, 1))
+            .emit(svc(0x80))
+            .emit(brk(0));
+        a.finish()
+    };
+    let ebadf = failing(
+        REPORT_PROBE_ENTRY_EBADF as u64,
+        5, // a descriptor that was never opened
+        true,
+        9, // EBADF
+    );
+    assert!(ebadf.len() * 4 <= 0x100);
+    put(&mut page, REPORT_PROBE_ENTRY_EBADF as usize, &words_bytes(&ebadf));
+    let efault = failing(
+        REPORT_PROBE_ENTRY_EFAULT as u64,
+        2,
+        false, // the null buffer instead of the message
+        14,    // EFAULT
+    );
+    assert!(efault.len() * 4 <= 0x100);
+    put(
+        &mut page,
+        REPORT_PROBE_ENTRY_EFAULT as usize,
+        &words_bytes(&efault),
+    );
+    // The null-buffer block must not load the message address: its first word is
+    // the `movz x0, #2` of the descriptor, not the `adr` of the message. The
+    // buffer argument is the zero it was set up with.
+    put(
+        &mut page,
+        REPORT_PROBE_MESSAGE_OFF as usize,
+        REPORT_PROBE_MESSAGE,
+    );
+    page
+}
+
+/// Build-time check of the probe page: every block ends in `exit`, every `svc`
+/// carries the fixed immediate, the message is where the blocks address it, and
+/// the codes the program can produce are the distinct values the run side reads.
+fn verify_report_probe(page: &[u8]) {
+    assert_eq!(page.len(), 4096, "the report probe must be one page");
+    let words: Vec<u32> = page
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut svcs = 0usize;
+    for w in &words {
+        if w & 0xffe0_001f == 0xd400_0001 {
+            assert_eq!(*w, svc(0x80), "an svc with an immediate other than 0x80");
+            svcs += 1;
+        }
+    }
+    assert_eq!(svcs, 6, "three blocks with a write and an exit each");
+    // Every block ends with `movz x16, #1; svc #0x80; brk #0`: the page has no
+    // other way out, so a block that fell through would end the context.
+    for entry in [
+        REPORT_PROBE_ENTRY_REPORT,
+        REPORT_PROBE_ENTRY_EBADF,
+        REPORT_PROBE_ENTRY_EFAULT,
+    ] as [u16; 3]
+    {
+        let from = entry as usize / 4;
+        let to = (entry as usize + 0x100) / 4;
+        // The block ends at its `brk`, which is the only one in the slot.
+        let stop = words[from..to]
+            .iter()
+            .position(|w| *w == brk(0))
+            .unwrap_or_else(|| panic!("block {entry:#x} has no brk"));
+        let end = from + stop;
+        assert!(end >= 4, "block {entry:#x} is too short to end in exit");
+        assert_eq!(words[end - 3], mov_x(0, 19), "block {entry:#x} loses x19");
+        assert_eq!(words[end - 2], movz_x(16, 1), "block {entry:#x} does not exit");
+        assert_eq!(words[end - 1], svc(0x80), "block {entry:#x} does not trap");
+        // Nothing after the `brk` inside the slot: a block that ran on would end
+        // the context at an undecoded word.
+        assert!(
+            words[end + 1..to].iter().all(|w| *w == 0),
+            "block {entry:#x} carries code after its brk"
+        );
+    }
+    // The message is one the blocks can address: 4-byte aligned, terminated by
+    // a newline, and shorter than the slot it lives in.
+    assert_eq!(REPORT_PROBE_MESSAGE_OFF % 4, 0);
+    assert!(REPORT_PROBE_MESSAGE.len() < 0x100);
+    assert_eq!(REPORT_PROBE_MESSAGE.last(), Some(&b'\n'));
+    assert_eq!(
+        &page[REPORT_PROBE_MESSAGE_OFF as usize
+            ..REPORT_PROBE_MESSAGE_OFF as usize + REPORT_PROBE_MESSAGE.len()],
+        REPORT_PROBE_MESSAGE
+    );
+    // The codes are distinct values in 0..=255: the parent reads the verdict from
+    // the status word, and two conditions must not share a code
+    // (`program_verdict.carriers` — "one of 0..255, kept as the exit code").
+    let codes = [
+        REPORT_PROBE_CODE_ACCEPTED,
+        REPORT_PROBE_CODE_SHORT,
+        REPORT_PROBE_CODE_EMPTY,
+        REPORT_PROBE_CODE_FAILED,
+        REPORT_PROBE_CODE_EBADF,
+        REPORT_PROBE_CODE_EFAULT,
+    ];
+    for (i, a) in codes.iter().enumerate() {
+        for (j, b) in codes.iter().enumerate() {
+            if i != j {
+                assert_ne!(a, b, "two verdicts share a code: {a:#04x}");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5842,6 +7412,14 @@ fn main() {
     // ---- Milestone 3B: commpage constants straight from the specification ----
     let commpage = generate_commpage_spec(&out_dir);
 
+    // ---- the placement decision, the argument roles and the report/exit path ----
+    //
+    // D1–D3 of the specification: `mach_ipc_vm.jsonl` decides how an address is
+    // chosen and what each failure reports, and `30_report_and_exit.jsonl` decides
+    // how a program reports and ends. Every number of both paths is emitted here,
+    // and the records' own examples are evaluated at build time.
+    generate_vm_report_spec(&out_dir, commpage.ro_base);
+
     // ---- svc routing: the trap table's two index sets and its vectors ----
     let traps = generate_mach_trap_spec(&out_dir);
     println!(
@@ -5913,6 +7491,44 @@ fn main() {
     let path = out_dir.join("svc_test.bin");
     fs::write(&path, &svc_page).expect("write svc_test.bin");
     println!("cargo:svc_test={}", path.display());
+
+    // ---- the report probe: the page `no_console` is judged with ----
+    let probe_page = report_probe_page();
+    verify_report_probe(&probe_page);
+    let path = out_dir.join("report_probe.bin");
+    fs::write(&path, &probe_page).expect("write report_probe.bin");
+    println!("cargo:report_probe={}", path.display());
+    // The entry points and the codes the program can produce are emitted as
+    // constants, so the run side reads them from the page's own declarations
+    // instead of repeating them (`program_verdict` is a contract about *these*
+    // values).
+    let mut probe_spec = String::new();
+    probe_spec.push_str("// Generated by build.rs from the report probe page.\n");
+    probe_spec.push_str("// Edit build.rs, never this file.\n\n");
+    for (name, entry) in [
+        ("ENTRY_REPORT", REPORT_PROBE_ENTRY_REPORT),
+        ("ENTRY_EBADF", REPORT_PROBE_ENTRY_EBADF),
+        ("ENTRY_EFAULT", REPORT_PROBE_ENTRY_EFAULT),
+    ] {
+        probe_spec.push_str(&format!("pub const {name}: u64 = {entry:#x};\n"));
+    }
+    for (name, code) in [
+        ("CODE_ACCEPTED", REPORT_PROBE_CODE_ACCEPTED),
+        ("CODE_SHORT", REPORT_PROBE_CODE_SHORT),
+        ("CODE_EMPTY", REPORT_PROBE_CODE_EMPTY),
+        ("CODE_FAILED", REPORT_PROBE_CODE_FAILED),
+        ("CODE_EBADF", REPORT_PROBE_CODE_EBADF),
+        ("CODE_EFAULT", REPORT_PROBE_CODE_EFAULT),
+    ] {
+        probe_spec.push_str(&format!("pub const {name}: i32 = {code:#04x};\n"));
+    }
+    probe_spec.push_str(&format!(
+        "/// The number of bytes the program reports.\npub const MESSAGE_LEN: u64 = {};\n",
+        REPORT_PROBE_MESSAGE.len()
+    ));
+    let spec_path = out_dir.join("report_probe_spec.rs");
+    fs::write(&spec_path, &probe_spec)
+        .unwrap_or_else(|e| panic!("write {}: {e}", spec_path.display()));
 
     // ---- platform syscall entry: the page rule 1 runs from EL0 ----
     let platform_page = platform_test_program();

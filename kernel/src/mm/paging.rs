@@ -611,6 +611,38 @@ pub fn translate(va: u64) -> Option<u64> {
     Some((d & OA_MASK_4K) | (va & (PAGE_SIZE as u64 - 1)))
 }
 
+/// Reserve the intermediate tables a mapping of `[va, va+len)` needs.
+///
+/// A caller that must not fail after a certain point (the mapping family, whose
+/// failure contract leaves nothing behind) reserves the tables first: the walk
+/// from the root allocates every missing L1/L2/L3 table for the range, after
+/// which [`map_user_page_at`] only writes leaf descriptors and cannot fail for
+/// want of a table.
+///
+/// Returns `false` when the table pool is exhausted or the range leaves the user
+/// window; nothing is mapped either way.
+pub unsafe fn reserve_user_tables(va: u64, len: u64) -> bool {
+    let root_pa = (*core::ptr::addr_of!(ALLOC)).ttbr0_root_pa;
+    if root_pa == 0 || len == 0 || !user_range_ok(va, len) {
+        return false;
+    }
+    let first = va & !(PAGE_SIZE as u64 - 1);
+    let end = match va.checked_add(len) {
+        Some(e) => (e + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1),
+        None => return false,
+    };
+    // One entry per L3 table: every 2 MiB block the range touches needs its
+    // table, and `ensure_table` also creates the levels above it.
+    let mut at = first;
+    while at < end {
+        if ensure_table(root_pa, at, 3).is_none() {
+            return false;
+        }
+        at = (at & !0x001f_ffff) + 0x0020_0000;
+    }
+    true
+}
+
 /// Map one already-allocated frame at user virtual address `va`.
 pub unsafe fn map_user_page_at(va: u64, pa: u64, a: Attributes) -> bool {
     if !user_range_ok(va, PAGE_SIZE as u64) {

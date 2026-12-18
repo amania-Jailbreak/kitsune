@@ -37,6 +37,16 @@
 //! so it answers `NO_SPACE` when it cannot install a name instead of answering
 //! `0`.
 //!
+//! Two kinds of call *judge* a name instead of handing one out — the target
+//! argument of the VM family and the thread name of `__pthread_kill` — and
+//! `vm_target_name_acceptance/task_target_denotation` fixes how: the argument is
+//! resolved in the caller's name space and the request is accepted when what it
+//! resolves to is the caller, never when it equals one value the system
+//! remembers. [`denote`] and [`denotes_kind`] are that resolution and they read
+//! the table without changing it: installing a name in order to compare the
+//! argument with it would consume a slot and spend the value the caller's next
+//! allocation would have returned (`side_effect_free`).
+//!
 //! Licence: MIT OR Apache-2.0.
 
 use crate::abi::constants::mach_port_name;
@@ -298,6 +308,95 @@ pub fn free_objects() -> u32 {
 /// Special reply ports the thread holds.
 pub fn special_held() -> u32 {
     state().special
+}
+
+/// Installs performed since boot.
+///
+/// This is the second half of the observation `side_effect_free.how_to_observe`
+/// asks for: a decision on a name must leave the caller's next allocation where
+/// it would have been, so the counter and [`free_names`] have to be the same
+/// before and after a request, whether that request was accepted or refused.
+pub fn installs() -> u32 {
+    state().installed
+}
+
+/// What a name in the caller's name space denotes.
+///
+/// `vm_target_name_acceptance/task_target_denotation` decides the target
+/// argument of the VM family on the *meaning* of the name and never on its
+/// numeric value, so the decision needs a resolution that reads the name space
+/// and nothing else. The three cases below are the ones `must_accept` and
+/// `refused_names` describe; they are kept apart because the transcript names
+/// them, while the answer the family gives is one value for all three refusals
+/// (`may_refuse`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Denotation {
+    /// The name carries, in this name space, a right that permits control of a
+    /// task and the task that right reaches is the calling task. Every such
+    /// name must be accepted, and a caller may hold more than one of them
+    /// (`more_than_one_name`).
+    CallingTask,
+    /// The name resolves, but to something that is not the calling task: the
+    /// running thread's own port, the host's, a reply port, or a port the
+    /// caller allocated.
+    NotTheCallingTask,
+    /// The name carries no right at all: the all-zero name, or a name this
+    /// name space does not hold.
+    NoSuchName,
+}
+
+/// Resolve `name` in the caller's name space **without touching it**.
+///
+/// `side_effect_free.rule`: deciding a name has no effect on the caller's name
+/// space. This function therefore only reads the table — no slot is consumed,
+/// no name is inserted, no right and no user reference is spent, the generation
+/// of the next install does not advance and the value the caller's next
+/// allocation returns is the one it would have returned anyway. In particular it
+/// never installs a name in order to compare the argument with it, which is the
+/// first entry of `must_not`.
+///
+/// The right the family requires is the one that permits control of a task
+/// (`denotation.accepts_here`). This kernel models exactly one such right for its
+/// own task — the name `task_self_trap` (index 28) installs, [`Kind::TaskSelf`].
+/// The other kinds reach the thread, the host, a reply port or a port of the
+/// caller's own, and a name whose port is no longer alive is not in the table at
+/// all, which is the same case as a name the caller does not hold.
+pub fn denote(name: u32) -> Denotation {
+    match resolve(name) {
+        None => Denotation::NoSuchName,
+        Some(Kind::TaskSelf) => Denotation::CallingTask,
+        Some(_) => Denotation::NotTheCallingTask,
+    }
+}
+
+/// True when `name` denotes the calling task.
+pub fn denotes_caller(name: u32) -> bool {
+    denote(name) == Denotation::CallingTask
+}
+
+/// True when `name` holds a name of `kind` in this name space, read without
+/// touching it.
+///
+/// A call that judges a *thread* name (`__pthread_kill`, 328) needs the same
+/// property: the decision must not install a name of its own in order to have
+/// something to compare the argument with.
+pub fn denotes_kind(name: u32, kind: Kind) -> bool {
+    resolve(name) == Some(kind)
+}
+
+/// The kind behind `name`, read without touching the name space.
+fn resolve(name: u32) -> Option<Kind> {
+    if name == 0 {
+        // The all-zero name carries no right (`refused_names`), so it is
+        // resolved before the table is consulted.
+        return None;
+    }
+    state()
+        .names
+        .iter()
+        .flatten()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.kind)
 }
 
 /// Exercise the failure side of the five port-returning traps.

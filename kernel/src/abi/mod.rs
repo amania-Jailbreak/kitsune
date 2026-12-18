@@ -13,6 +13,7 @@
 //! Licence: MIT OR Apache-2.0.
 
 pub mod constants;
+pub mod contract;
 pub mod dispatch;
 pub mod errno;
 pub mod macho;
