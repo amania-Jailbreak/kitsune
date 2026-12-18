@@ -195,6 +195,7 @@ pub(crate) mod admin;
 mod dhcp;
 pub(crate) mod udp;
 pub(crate) mod tcp;
+pub(crate) mod sockopt;
 pub fn selftest() {
     if admin::enabled() { return; }
     start();
