@@ -488,6 +488,10 @@ pub unsafe fn init_mmu() {
     // 3. Identity-map the UART as device memory, EL1-only.
     map_region(ttbr0_root, UART_BASE, UART_BASE, PAGE_SIZE as u64, Attributes::KERNEL_DEVICE);
 
+    for base in crate::drivers::virt_irq::MMIO_PAGES {
+        map_region(ttbr0_root, base, base, PAGE_SIZE as u64, Attributes::KERNEL_DEVICE);
+    }
+
     // 4. Program MAIR/TCR/TTBR.
     let mair = build_mair();
     asm!("msr mair_el1, {}", in(reg) mair, options(nomem, nostack));

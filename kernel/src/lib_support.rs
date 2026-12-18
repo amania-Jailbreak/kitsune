@@ -152,6 +152,7 @@ pub extern "C" fn kernel_main() -> ! {
     uart::flush();
     unsafe { crate::mm::init_mmu() };
     println!("[mm] MMU enabled. TCR_EL1 set, VBAR still {:#x}.", cpu::read_vbar_el1());
+    crate::drivers::virt_irq::selftest();
     // The page that contains address 0 is reserved as soon as there is an address
     // space to reserve it in, and before any program's first instruction
     // (`page_zero_contract/address_zero_inaccessible`: "the guard is present before

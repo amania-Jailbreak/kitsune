@@ -8804,8 +8804,39 @@ fn by_number_len(duplicates: &[(&str, u32, Vec<&str>)], claims: usize) -> usize 
     claims - duplicates.iter().map(|(_, _, files)| files.len() - 1).sum::<usize>()
 }
 
+/// Generate the single-CPU QEMU virt MMIO and timer constants for the IRQ driver.
+fn generate_virt_irq_spec(out: &std::path::Path) {
+    let path = specs_dir().join("51_virt_timer_irq.jsonl");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut generated = String::new();
+    let mut values = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let mut parser = JsonParser::new(line);
+        let record = parser.parse_value();
+        parser.ws();
+        assert!(parser.peek().is_none(), "trailing input in virt IRQ record");
+        if let Some(defs) = record.get("defines") {
+            for (name, value) in defs.as_obj().expect("virt IRQ defines must be an object") {
+                let value = value.as_u64().and_then(|v| u32::try_from(v).ok())
+                    .expect("virt IRQ constant is not a u32");
+                assert!(values.insert(name.clone(), value).is_none(), "duplicate virt IRQ constant {name}");
+                generated.push_str(&format!("pub const {name}: u32 = {value:#x};\n"));
+            }
+        }
+    }
+    let val = |n: &str| *values.get(n).unwrap_or_else(|| panic!("missing virt IRQ constant {n}"));
+    assert!(val("GICD_BASE") % 4096 == 0 && val("GICC_BASE") % 4096 == 0);
+    assert_ne!(val("GICD_BASE"), val("GICC_BASE"));
+    assert!((val("FIRST_PPI")..val("FIRST_SPI")).contains(&val("PHYS_TIMER_IRQ")));
+    assert!(val("D_IPRIORITYR") + val("PHYS_TIMER_IRQ") < 4096 && val("D_PIDR2") + 4 <= 4096);
+    assert!(val("TIMER_PRIORITY") < val("CPU_PRIORITY_MASK"));
+    assert!(val("SPURIOUS_FIRST") <= val("INTID_MASK"));
+    fs::write(out.join("virt_irq_spec.rs"), generated).expect("write virt IRQ constants");
+}
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    generate_virt_irq_spec(&out_dir);
     let path = out_dir.join("test_prog.bin");
 
     let image = build_image();

@@ -214,11 +214,18 @@ exc_common:
     ldr w2, [sp, #OFF_ORIGIN]
     bl rust_exception_handler
 
-    /* If the handler requested a user->kernel handoff (exit), take it. */
+    /* Only a return from a lower EL can request the user->kernel handoff. */
+    ldr w0, [sp, #OFF_ORIGIN]
+    cmp w0, #2
+    b.lo resume_interrupted
+    ldr w0, [sp, #OFF_KIND]
+    cmp w0, #1
+    b.eq resume_interrupted
     ldr x0, =user_exit_requested
     ldr w0, [x0]
     cbnz w0, user_exit_path
 
+resume_interrupted:
     /* ---- Resume the interrupted context ---- */
     ldr w4, [sp, #OFF_CPSR]
     ldr x3, [sp, #OFF_PC]
