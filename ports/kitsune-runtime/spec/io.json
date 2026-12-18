@@ -1,0 +1,30 @@
+{
+  "license": "MIT OR Apache-2.0",
+  "slice": "single-context-read-only-io-v1",
+  "provenance": [
+    "POSIX.1 function contracts for open, read, write, close; The Open Group Base Specifications Issue 8",
+    "Kitsune specs/10_syscall_abi.jsonl and specs/11_errno_convention.jsonl for AArch64 SVC register and carry conventions",
+    "Kitsune specs/bsd_syscalls_extended.jsonl for syscall IDs, errno and mmap protection behavior"
+  ],
+  "values": {
+    "RT_SYS_EXIT": 1,
+    "RT_SYS_READ": 3,
+    "RT_SYS_WRITE": 4,
+    "RT_SYS_OPEN": 5,
+    "RT_SYS_CLOSE": 6,
+    "RT_SYS_MPROTECT": 74,
+    "RT_ENOENT": 2,
+    "RT_EBADF": 9,
+    "RT_EINVAL": 22,
+    "RT_RDONLY": 0
+  },
+  "contract": {
+    "open": "Accept only O_RDONLY exactly; pass mode zero. Unsupported flags return -1 and set EINVAL without issuing a syscall. Missing path returns -1 and sets ENOENT.",
+    "read": "Return kernel byte count unchanged, including a short read and EOF. On failure return signed -1 and store positive errno. Neither EOF nor error fabricates bytes.",
+    "write": "Return kernel byte count unchanged. On failure return signed -1 and store positive errno. Do not retry short results.",
+    "close": "Valid close returns zero. Invalid or already-closed descriptor returns -1 and sets EBADF.",
+    "__error": "Return the address of a stable writable 32-bit int initialized to zero for this single-context image. Successful calls, including EOF, preserve errno. This cell is not TLS.",
+    "exit": "Call the kernel exit operation; never return.",
+    "out_of_scope": "pthread, transactional or signal cancellation, full flags, process spawning, Apple shared cache, general dylib graph, and zsh execution"
+  }
+}

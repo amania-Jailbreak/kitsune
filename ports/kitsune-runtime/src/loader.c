@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// An intentionally small, fail-closed loader for the SDK-free hello fixture.
+#include "abi.h"
+typedef unsigned char byte;
+typedef unsigned int u32;
+typedef unsigned long u64;
+typedef long i64;
+
+enum {
+    MH_MAGIC64 = 0xfeedfacfU, CPU_ARM64 = 0x0100000c,
+    MAIN = 2, DYLIB = 6, SEGMENT = 0x19, SYMTAB = 2,
+    LOAD_DYLIB = 0xc, DYLD_INFO = 0x80000022U, ENTRY = 0x80000028U,
+    CHAINED = 0x80000034U, R = 1, W = 2, X = 4, PRIVATE_MAP = 2,
+    SYS_EXIT = 1, SYS_WRITE = 4, SYS_OPEN = 5, SYS_CLOSE = 6,
+    SYS_MMAP = 197, SYS_SEEK = 199, SEEK_END = 2,
+    PAGE = 16384, MAX_COMMANDS = 128, MAX_SEGMENTS = 12, MAX_LIBRARY = 1048576,
+};
+
+typedef struct { const byte *at; u64 len; } Span;
+typedef struct { u64 vm, mem, off, len; u32 prot; } Segment;
+typedef struct {
+    Segment seg[MAX_SEGMENTS];
+    unsigned count, libs;
+    Span path;
+    u64 entry, text_vm, symoff, nsyms, stroff, strsize, bindoff, bindsize;
+} Image;
+
+extern i64 ksys(u64, u64, u64, u64, u64, u64, u64);
+
+// Some compiler versions lower fixed-size initializers to memset at -O2.
+void *memset(void *to, int value, u64 len) {
+    volatile byte *p = to;
+    while (len--) *p++ = (byte)value;
+    return to;
+}
+
+void bzero(void *to, u64 len) { (void)memset(to, 0, len); }
+
+static i64 sc(u64 n, u64 a, u64 b, u64 c) {
+    return ksys(a,b,c,0,0,0,n);
+}
+
+__attribute__((noreturn))
+static void stop(u64 status, const char *reason, u64 len) {
+    (void)sc(SYS_WRITE, 2, (u64)reason, len);
+    (void)sc(SYS_EXIT, status, 0, 0);
+    for (;;) {}
+}
+#define STOP(code, message) stop(code, "kitsune bootstrap: " message "\n", sizeof("kitsune bootstrap: " message "\n") - 1)
+
+static int fits(u64 size, u64 off, u64 len) {
+    return off <= size && len <= size - off;
+}
+static u32 word(const byte *p) {
+    return (u32)p[0] | (u32)p[1]<<8 | (u32)p[2]<<16 | (u32)p[3]<<24;
+}
+static u64 wide(const byte *p) {
+    return word(p) | (u64)word(p+4)<<32;
+}
+static Span string_at(Span s, u64 off) {
+    if (off >= s.len) return (Span){0};
+    for (u64 i=off; i<s.len; i++)
+        if (!s.at[i]) return (Span){s.at+off, i-off};
+    return (Span){0};
+}
+static int same(Span a, Span b) {
+    if (!a.at || !b.at || a.len != b.len) return 0;
+    for (u64 i=0; i<a.len; i++) if (a.at[i] != b.at[i]) return 0;
+    return 1;
+}
+static int parse(Span bytes, u32 type, Image *m) {
+    if (bytes.len < 32 || word(bytes.at) != MH_MAGIC64 ||
+        word(bytes.at+4) != CPU_ARM64 || word(bytes.at+12) != type) return 0;
+    u32 nc=word(bytes.at+16), sz=word(bytes.at+20);
+    if (nc > MAX_COMMANDS || !fits(bytes.len,32,sz)) return 0;
+    Span cmds={bytes.at+32,sz};
+    u64 off=0;
+    for (u32 i=0; i<nc; i++) {
+        if (!fits(sz,off,8)) return 0;
+        const byte *p=cmds.at+off;
+        u32 tag=word(p), len=word(p+4);
+        if (len < 8 || len%8 || !fits(sz,off,len)) return 0;
+        if (tag==SEGMENT) {
+            if (len<72 || m->count==MAX_SEGMENTS) return 0;
+            Segment s={wide(p+24),wide(p+32),wide(p+40),wide(p+48),word(p+60)};
+            if (s.len > s.mem || s.vm+s.mem < s.vm || s.off+s.len < s.off ||
+                (type == DYLIB && !fits(bytes.len,s.off,s.len))) return 0;
+            if (!s.off && s.len >= 32 && (s.prot & X)) m->text_vm=s.vm;
+            m->seg[m->count++]=s;
+        } else if (tag==ENTRY) {
+            if (len<24 || m->entry) return 0;
+            m->entry=wide(p+8);
+        } else if (tag==LOAD_DYLIB) {
+            if (len<24 || ++m->libs != 1 || word(p+8)<24) return 0;
+            m->path=string_at((Span){p,len},word(p+8));
+            if (!m->path.len || m->path.at[0]!='/') return 0;
+        } else if (tag==SYMTAB) {
+            if (len<24 || m->nsyms) return 0;
+            m->symoff=word(p+8); m->nsyms=word(p+12);
+            m->stroff=word(p+16); m->strsize=word(p+20);
+        } else if (tag==DYLD_INFO) {
+            if (len<48 || m->bindsize || word(p+12) || word(p+28) || word(p+36)) return 0;
+            m->bindoff=word(p+16); m->bindsize=word(p+20);
+        } else if (tag==CHAINED) return 0;
+        off+=len;
+    }
+    return off==sz && m->count!=0;
+}
+
+// Translate an on-disk range in a segment the kernel already mapped.
+static const byte *in_main(const byte *base, const Image *m, u64 off, u64 size, u32 prot) {
+    for (unsigned i=0; i<m->count; i++) {
+        const Segment *s=&m->seg[i];
+        if ((s->prot&prot)==prot && s->vm>=m->text_vm && off>=s->off
+            && fits(s->len,off-s->off,size))
+            return base+(s->vm-m->text_vm)+(off-s->off);
+    }
+    return 0;
+}
+
+// This fixture library is PIC and has just one executable segment. Resolve its
+// globally visible defined symbols from its unstripped Mach-O symbol table.
+static u64 exported(Span file, const Image *d, const Segment *text, u64 rx, Span symbol) {
+    if (!d->nsyms || !fits(file.len,d->symoff,d->nsyms*16)
+        || !fits(file.len,d->stroff,d->strsize)) return 0;
+    Span strings={file.at+d->stroff,d->strsize};
+    for (u64 i=0; i<d->nsyms; i++) {
+        const byte *n=file.at+d->symoff+i*16;
+        if (n[4]!=0x0f || !n[5] || !same(symbol,string_at(strings,word(n)))) continue;
+        u64 value=wide(n+8);
+        if (value >= text->vm && value%4==0 && fits(text->len,value-text->vm,4))
+            return rx+(value-text->vm);
+    }
+    return 0;
+}
+
+static int uleb(Span s, u64 *cursor, u64 *out) {
+    *out=0;
+    for (unsigned shift=0; shift<64 && *cursor<s.len; shift+=7) {
+        byte b=s.at[(*cursor)++];
+        if (shift==63 && b>1) return 0;
+        *out|=(u64)(b&127)<<shift;
+        if (!(b&128)) return 1;
+    }
+    return 0;
+}
+static int add(u64 *number, u64 inc) {
+    if (*number+inc < *number) return 0;
+    *number+=inc;
+    return 1;
+}
+
+static int bind(const byte *base, const Image *m, Span file, const Image *d,
+                const Segment *text, u64 rx) {
+    const byte *stream=in_main(base,m,m->bindoff,m->bindsize,R);
+    if (!stream || !m->bindsize || m->bindsize>PAGE) return 0;
+    Span s={stream,m->bindsize}, symbol={0};
+    unsigned ordinal=0, segment=MAX_SEGMENTS, kind=1, applied=0;
+    u64 offset=0, cursor=0;
+    while (cursor<s.len) {
+        byte code=s.at[cursor++], op=code&0xf0, imm=code&15;
+        u64 skip=0;
+        switch (op) {
+            case 0x00: return code==0 && applied!=0;
+            case 0x10: ordinal=imm; break;
+            case 0x40:
+                if (imm || !(symbol=string_at(s,cursor)).len) return 0;
+                cursor+=symbol.len+1; break;
+            case 0x50: kind=imm; break;
+            case 0x60:
+                if (cursor==s.len || s.at[cursor++]!=0) return 0;
+                break;
+            case 0x70:
+                segment=imm;
+                if (!uleb(s,&cursor,&offset)) return 0;
+                break;
+            case 0x80:
+                if (!uleb(s,&cursor,&skip) || !add(&offset,skip)) return 0;
+                break;
+            case 0x90: case 0xa0: case 0xb0: {
+                if (op==0xa0 && !uleb(s,&cursor,&skip)) return 0;
+                if (op==0xb0) skip=(u64)imm*8;
+                if (ordinal!=1 || kind!=1 || !symbol.len || segment>=m->count || offset%8)
+                    return 0;
+                const Segment *seg=&m->seg[segment];
+                if (!(seg->prot&W) || seg->vm<m->text_vm || !fits(seg->mem,offset,8))
+                    return 0;
+                u64 target=exported(file,d,text,rx,symbol);
+                if (!target || !add(&skip,8)) return 0;
+                u64 *slot=(u64 *)(base+(seg->vm-m->text_vm)+offset);
+                *slot=target;
+                if (!add(&offset,skip)) return 0;
+                applied++;
+                break;
+            }
+            default: return 0;
+        }
+    }
+    // The stream may fill its segment exactly, but an explicit terminator is required.
+    return 0;
+}
+
+__attribute__((noreturn))
+void bootstrap(const byte *base) {
+    Image m={0}, d={0};
+    if (!parse((Span){base,PAGE},MAIN,&m) || m.libs!=1 || !m.entry)
+        STOP(70,"unsupported main image");
+    const byte *entry=in_main(base,&m,m.entry,4,R|X);
+    if (!entry) STOP(70,"missing main entry");
+    i64 fd=sc(SYS_OPEN,(u64)m.path.at,0,0);
+    if (fd<0) STOP(71,"dependency unavailable");
+    i64 len=sc(SYS_SEEK,(u64)fd,0,SEEK_END);
+    if (len<32 || len>MAX_LIBRARY) STOP(72,"unsupported library size");
+    i64 file_addr=ksys(0,(u64)len,R,PRIVATE_MAP,(u64)fd,0,SYS_MMAP);
+    if (file_addr<0) STOP(73,"cannot read dependency");
+    Span file={(const byte *)file_addr,(u64)len};
+    if (!parse(file,DYLIB,&d) || d.libs || d.bindsize) STOP(72,"unsupported library");
+    // This profile accepts PIC segments with identical file/VM offsets.
+    // Map the library once, then give text RX and data RW without ever using W+X.
+    const Segment *text=0;
+    u64 previous_end=0;
+    for (unsigned i=0; i<d.count; i++) {
+        const Segment *segment=&d.seg[i];
+        if (segment->vm!=segment->off || segment->off<previous_end ||
+            segment->prot & ~(R|W|X) || !(segment->prot&R) ||
+            (segment->prot&(W|X))==(W|X) || segment->mem!=segment->len ||
+            !segment->len)
+            STOP(72,"unsupported library segment");
+        previous_end=segment->off+segment->len;
+        if (segment->prot & (W|X)) {
+            if (segment->off%PAGE || segment->len%PAGE)
+                STOP(72,"unaligned library protection");
+            if (sc(RT_SYS_MPROTECT,(u64)file_addr+segment->off,segment->len,segment->prot)<0)
+                STOP(73,"cannot protect dependency segment");
+        }
+        if (segment->prot&X) {
+            if (text || segment->off) STOP(72,"unsupported executable segment");
+            text=segment;
+        }
+    }
+    if (!text) STOP(72,"missing library code");
+    const u64 rx=(u64)file_addr;
+    if (sc(SYS_CLOSE,(u64)fd,0,0)<0) STOP(73,"cannot close dependency");
+    if (!bind(base,&m,file,&d,text,(u64)rx)) STOP(74,"unsupported or unresolved imports");
+    ((void (*)(void))entry)();
+    STOP(75,"main returned without exit");
+}

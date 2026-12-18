@@ -1,0 +1,41 @@
+{
+  "license": "MIT OR Apache-2.0",
+  "slice": "explicit-thread-context-errno-v2",
+  "provenance": [
+    "POSIX.1 function contracts for open, read, write, close; The Open Group Base Specifications Issue 8",
+    "Kitsune specs/10_syscall_abi.jsonl and specs/11_errno_convention.jsonl for AArch64 SVC register and carry conventions",
+    "Kitsune specs/bsd_syscalls_extended.jsonl for syscall IDs, errno and mmap protection behavior",
+    "Kitsune specs/mach_traps.jsonl, platform entry for TPIDRRO_EL0: low 32-bit x16 marker, x3 install selector, full in-range x0 value; no pointer dereference by kernel",
+    "Kitsune specs/40_threads_and_scheduling.jsonl: new thread starts with zero thread pointer; cooperative switch restores per-thread state",
+    "Kitsune specs/52_mach_clock_wait.jsonl: Mach absolute waits and timebase (PR #6)",
+    "The Open Group POSIX thread contract: other threads do not change the calling thread errno"
+  ],
+  "values": {
+    "RT_SYS_EXIT": 1,
+    "RT_SYS_READ": 3,
+    "RT_SYS_WRITE": 4,
+    "RT_SYS_OPEN": 5,
+    "RT_SYS_CLOSE": 6,
+    "RT_SYS_MPROTECT": 74,
+    "RT_ENOENT": 2,
+    "RT_EBADF": 9,
+    "RT_EINVAL": 22,
+    "RT_RDONLY": 0,
+    "RT_PLATFORM_MARKER": 2147483648,
+    "RT_PLATFORM_INSTALL": 2,
+    "RT_TIMEBASE": 89,
+    "RT_WAIT": 90,
+    "RT_CREATE_THREAD": 360,
+    "RT_END_THREAD": 361
+  },
+  "contract": {
+    "open": "Accept only O_RDONLY exactly; pass mode zero. Unsupported flags return -1 and set EINVAL without issuing a syscall. Missing path returns -1 and sets ENOENT.",
+    "read": "Return kernel byte count unchanged, including a short read and EOF. On failure return signed -1 and store positive errno. Neither EOF nor error fabricates bytes.",
+    "write": "Return kernel byte count unchanged. On failure return signed -1 and store positive errno. Do not retry short results.",
+    "close": "Valid close returns zero. Invalid or already-closed descriptor returns -1 and sets EBADF.",
+    "__error": "Returns the address of this thread\u2019s explicit caller-owned, writable, aligned 32-bit errno cell, or NULL before attach. No global fallback. Successful calls, including EOF, preserve it; a failed trap stores positive errno only in an attached context.",
+    "exit": "Call the kernel exit operation; never return.",
+    "out_of_scope": "Darwin TLV or ELF TLS loader, pthread APIs and lifecycle, Apple ABI/sources, signal cancellation, general libc and zsh",
+    "kitsune_errno_attach": "Private bootstrap function; an unbound thread supplies a non-null, naturally aligned, mapped writable int cell with thread lifetime. On success install its own pointer and initialize it to zero. Reject invalid alignment or duplicate attachment without changing the previous binding. Pointer validation beyond the alignment is the caller\u2019s responsibility."
+  }
+}
