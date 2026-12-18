@@ -38,7 +38,12 @@ ld() {
 }
 cc -DKITSUNE_ARENA_HEAP -c "$src/src/libc_core.c" -o "$out/obj/libc_core.o"
 cc -c "$src/src/zsh_heap.c" -o "$out/obj/zsh-heap.o"
-cc -c "$src/src/zsh_process.S" -o "$out/obj/zsh-process.o"
+case "${KITSUNE_SUPERVISED_TASK_SELF:-0}" in
+    0) set -- ;;
+    1) set -- -DKITSUNE_SUPERVISED_TASK_SELF ;;
+    *) echo 'KITSUNE_SUPERVISED_TASK_SELF must be 0 or 1' >&2; exit 2 ;;
+esac
+cc "$@" -c "$src/src/zsh_process.S" -o "$out/obj/zsh-process.o"
 cc -c "$src/src/zsh_stdlib.c" -o "$out/obj/zsh-stdlib.o"
 cc -c "$src/src/zsh_getcwd.c" -o "$out/obj/zsh-getcwd.o"
 cc -c "$src/src/zsh_dirent.c" -o "$out/obj/zsh-dirent.o"

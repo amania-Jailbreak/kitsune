@@ -1,0 +1,13 @@
+{
+  "scope": "Opt-in original Kitsune runtime, supervised child only",
+  "provenance": "Kitsune PR #45, a5ba7a5fc4ea6f5fcfcf1468d59cf24136f9fb2a: kernel/src/syscall/task_self.rs plus trap dispatch and fork conventions; Wall C max and cortex-a72 witnessed supervised rights and exec retention",
+  "data_symbol": {"c": "mach_task_self_", "macho": "_mach_task_self_", "unsigned_bits": 32, "initial_without_scoped_identity": 0},
+  "refresh": {
+    "source": "Actual ARM64 Mach trap -28",
+    "kitsune_private_scoped_result_inclusive": [1073741825, 2147483647],
+    "otherwise": 0,
+    "order": ["before image main", "before returning zero from successful libc fork child"],
+    "unchanged": ["successful libc fork parent", "failed fork", "failed exec"]
+  },
+  "does_not_extend": ["legacy owner namespace", "Mach IPC or host privilege", "raw fork callers", "vfork", "threads"]
+}

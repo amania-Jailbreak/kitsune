@@ -15,6 +15,21 @@ static unsigned char owned[ENV_CAPACITY];
 static Size used;
 char **environ;
 
+#ifdef KITSUNE_SUPERVISED_TASK_SELF
+_Static_assert(sizeof(unsigned int) == 4, "Darwin mach_port_t width");
+unsigned int mach_task_self_;
+
+__attribute__((visibility("hidden"))) void kitsune_refresh_task_self(void) {
+    register unsigned long name __asm__("x0") = 0;
+    register long call __asm__("x16") = -28;
+    __asm__ volatile("svc #0x80" : "+r"(name) : "r"(call) : "cc", "memory");
+    // The scope tag is a private Kitsune ABI, not a public Darwin name format.
+    // Do not cache legacy-global names for the currently unsupported owner.
+    mach_task_self_ = name > 0x40000000UL && name <= 0x7fffffffUL
+        ? (unsigned int)name : 0;
+}
+#endif
+
 static int failure(int code) {
     *__error()=code;
     return -1;
@@ -58,6 +73,9 @@ int kitsune_libc_startup(char **envp) {
     used=n;
     entries[n]=0;
     environ=entries;
+#ifdef KITSUNE_SUPERVISED_TASK_SELF
+    kitsune_refresh_task_self();
+#endif
 #ifdef KITSUNE_STDIO_AUTO_ATTACH
     kitsune_stdio_attach();
 #endif

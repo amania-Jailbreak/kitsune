@@ -42,6 +42,11 @@ ld() {
 if [ -n "$special" ]; then set -- "$special"; else set --; fi
 cc -c "$src/src/libc_terminal.c" -o "$out/obj/startup_terminal.o"
 cc -c "$src/src/stdio.c" -o "$out/obj/startup_stdio.o"
+case "${KITSUNE_SUPERVISED_TASK_SELF:-0}" in
+    0) ;;
+    1) set -- "$@" -DKITSUNE_SUPERVISED_TASK_SELF ;;
+    *) echo 'KITSUNE_SUPERVISED_TASK_SELF must be 0 or 1' >&2; exit 2 ;;
+esac
 cc "$@" -DKITSUNE_STDIO_AUTO_ATTACH -c "$src/src/libc_startup.c" -o "$out/obj/startup.o"
 cc -c "$src/src/libc_startup_probe.c" -o "$out/obj/startup_probe.o"
 lib="$out/rootfs/usr/lib/libSystem.B.dylib"
