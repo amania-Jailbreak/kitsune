@@ -68,8 +68,18 @@ _fork:
     b.cs Lerrno
     // The raw ARM64 trap returns a PID in both frames; x1 is the child
     // discriminator. C keeps the parent's PID and returns zero to the child.
+#ifdef KITSUNE_SUPERVISED_TASK_SELF
+    cbz x1, Lfork_parent
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl _kitsune_refresh_task_self
+    ldp x29, x30, [sp], #16
+    mov x0, #0
+Lfork_parent:
+#else
     cmp x1, #0
     csel x0, x0, xzr, eq
+#endif
     ret
 
 Lerrno:
