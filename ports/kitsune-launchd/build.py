@@ -46,6 +46,8 @@ def main():
     out.mkdir()
     root = out / "rootfs"
     (root / "sbin").mkdir(parents=True)
+    (root / "Applications").mkdir()
+    (root / "Applications").chmod(0o755)
     (root / "usr/bin").mkdir(parents=True)
     (root / "usr/libexec").mkdir()
     (root / "private/etc/kitsune").mkdir(parents=True)
