@@ -23,9 +23,10 @@ message round trip through a bootstrap name, and delivers a fault to an
 exception port where the handler's reply re-executes the faulting instruction.
 All 26 earlier verdict lines and 11 additional lines read `PASS` in the
 current QEMU verification, with no `FAIL`, `MISMATCH` or teardown leak.
-The external payload now makes 65 calls and ends through `abort_with_payload`
-with status 6, zero EL0 faults and 11 unimplemented calls. The former 15-call
-null read was caused by loss of live SIMD registers during exception handling.
+The external payload ends through `abort_with_payload` with status 6, zero EL0
+faults, and a reason it names itself: the root directory `/` cannot be opened
+because the file table has no directory. The former 15-call null read was caused
+by loss of live SIMD registers during exception handling.
 What does not exist yet: a filesystem, a process model with more than one
 address space, pre-emption, a complete dynamic linker and C library launch,
 and a service manager.
@@ -211,8 +212,14 @@ rootfs) each contain 37 lines ending in `: PASS`, with zero `FAIL` and zero
 `MISMATCH`, plus successful LFT detail rows. Every run reached the idle loop.
 The old 26 verdict lines are present. All measured teardown counters return to
 `0/1024` frames and `14/128` tables. The dummy retains its expected second-page
-write permission fault (22 calls, status 139). The external run has 65 calls,
-status 6 from `abort_with_payload`, and zero EL0 faults.
+write permission fault (22 calls, status 139).
+
+The external run no longer faults. It ends by calling `abort_with_payload` and
+reports why: the dynamic linker opens the root directory `/`, the embedded file
+table has no directory, and the call answers `errno 2`. The current tree traced
+33 calls before that abort, with zero EL0 faults; the 65-call figure in
+`f62e512` predates the identity fix, and the count is not a stable measure — the
+path depends on what the linker can resolve.
 
 | New evidence | `kernel/target/wall-c-final/base.log` |
 |---|---|
@@ -235,16 +242,30 @@ observations. These are QEMU measurements only.
 Priority is about what blocks the next arrival point, not about severity in the
 abstract.
 
-### P1 — investigate before building on top
+### P1 — blocks the next arrival point
 
-* **O6 External launch abort after 65 calls.** The former null-read blocker is
-  resolved. The external payload now calls `abort_with_payload` with namespace
-  35, code 6 and flags `0x40`, ending with signal/status 6 and no EL0 fault.
-  The exact reason string and causal missing interface are unobserved. The trace
-  records 11 unimplemented calls, including cross-architecture and policy
-  queries, descriptor duplication, reboot and signal-mask operations. Diagnose
-  the reason before implementing further interfaces. Evidence: `external.log`
-  lines 19881–19886.
+* **O6 The external launch aborts because the root directory cannot be opened.**
+  Settled in round 11: the dynamic linker opens `/`, the embedded file table has
+  no notion of a directory, the call returns `errno 2`, and the program ends by
+  `abort_with_payload` with the reason string `failed to open root directory: /`.
+  Status 6 alone does not distinguish that from any other abort, so read the
+  reason value, not the status word.
+
+  What a successor has to build, in order, before the external payload can go
+  further:
+  1. A directory can be resolved by name: `open("/")` succeeds and `fstat`
+     reports a directory.
+  2. A relative `open` from a directory descriptor works.
+  3. A directory's type is reported and its entries can be enumerated.
+  4. The absence of a shared cache is answered as a fact the specification
+     states, not as five failed lookups whose meaning is inferred.
+  5. The initial user stack is large enough for the launch, or grows downwards —
+     the probe that answers the root open next stops on a read below the stack,
+     outside any mapping.
+
+  Doing only the first two replaces one stop with another; the plan for arrival
+  point C (see §6) is the honest version, and the two items above are its first
+  slice.
 
 ### Closed O1–O5
 
@@ -268,8 +289,26 @@ abstract.
   when the created thread inherits its parent's value or a switch fails to
   restore the selected value.
 
+### P2 — correct behaviour with a documentation or evidence gap
+
+* **O7 Stop-point records drift.** The record of where a run stops must name the
+  tree it describes, and must carry the failing call and the reason value, not
+  only the exit status. Two documents still quote a call count from before the
+  identity fix, and one quotes 39 verdict lines where the run prints 37 plus two
+  detail rows.
+* **O8 A new verdict row must declare what it decides.** The rows added for the
+  fixed pages, SIMD context, launch teardown and process identity are not listed
+  in the acceptance file's table of contents, so a reader cannot tell which
+  acceptance criterion each of them settles.
+* **O9 Shared judgements hide behind two rows.** The audit-token check and the
+  target-acceptance check rest on the same decision, so one injection reddens
+  both; the rows must state their dependency instead of appearing independent.
+
 ### P3 — known gaps, none blocking
 
+* A generated immediate that does not fit the field is silently re-encoded
+  rather than failing the build; the error then surfaces in an unrelated row.
+* `getpid`'s "supported selector form" is not enumerated in the record.
 * Handler faults while handling a fault: general rules apply, never observed.
 * Trap 19 (`mach_port_mod_refs`) implemented, unexercised by a vector.
 * `write`'s buffer check tests presence, not read permission: a `PROT_NONE` page

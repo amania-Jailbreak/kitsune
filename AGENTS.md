@@ -366,8 +366,7 @@ Last verified state of the arrival points, with what was actually observed:
   `[proc]`, `[vm-contract]`, `[report]` — all print `PASS` with no `FAIL` or
   `MISMATCH` line and no leak at teardown.
 * **M1 is reached.** All four conditions printed `PASS` in one boot, with 26
-  verdict lines `PASS`, no `FAIL`, no `MISMATCH`, and no leak at teardown:
-  * M1-1 — `[threads] two threads and the per-thread value: PASS`: two threads
+  verdict lines `PASS`, no `FAIL`, no `MISMATCH`, and no leak at teardown:  * M1-1 — `[threads] two threads and the per-thread value: PASS`: two threads
     switched twice, the created thread's first read of its per-thread value was
     `0x0`, and the first thread read `0xa1` again after the switch back.
   * M1-2 — `[messages] one port name from the bootstrap port and one round
@@ -407,8 +406,11 @@ Last verified state of the arrival points, with what was actually observed:
   All reach the idle loop. All 15 fault-injected cases reached the idle loop
   and failed their named checks. See `kernel/target/wall-c-final/REPORT.md`.
   * O1: full-width SIMD/FP preservation fixed the loss of a live vector across
-    a consumed instruction. The external payload now reaches 65 calls with
-    zero EL0 faults and exits with status 6 through `abort_with_payload`.
+    a consumed instruction; that loss, not a missing mapping, was what produced
+    the null read the payload used to stop on. The external payload now runs to
+    an abort it reports itself (the root directory open), with zero EL0 faults.
+    The call count is not a stable measure — the current tree traces 33 — so
+    record the failing call and the reason value, not the count.
     SIMD-1/2 (exception) and SIMD-3/4 (thread context) passed and detected
     vector, control/status and switch-state loss in separate injections.
   * O2: LFT-1 observed rejected launch with resources allocated, no EL0 entry;
@@ -422,9 +424,16 @@ Last verified state of the arrival points, with what was actually observed:
     All three rows fail when their corresponding rule is broken.
   * O5: `[syscall] per_thread_scope: PASS` reports the actual M1 observations;
     inheriting the creator's value or omitting switch restoration makes it FAIL.
-* The current next blocker is the external payload's explicit abort at call 65
-  (namespace 35, code 6, flags `0x40`). The causal missing interface and reason
-  string are unobserved. Teardown restores both resource pools to baseline.
+* The current next blocker is the external payload's abort, and its reason is
+  now known rather than inferred: the dynamic linker opens the root directory
+  `/`, the embedded file table has no directory, the call answers `errno 2`, and
+  the program ends through `abort_with_payload` with the reason string
+  `failed to open root directory: /`. The stop is an abort the program reports,
+  not a fault, so reading the status word alone cannot tell it from any other
+  abort — read the reason value. The probe that answers the root open stops
+  next, on a read below the user stack; the interface the payload needs is a
+  directory-capable VFS, and the ordered list is in `HANDOVER.md` §5. Teardown
+  restores both resource pools to baseline.
 
 Nothing in this repository has been measured on Apple hardware. Every
 observation behind the above comes from QEMU with an IMPDEF pointer
