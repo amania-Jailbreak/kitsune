@@ -44,7 +44,7 @@ static CLAIMED: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure { Absent, Legacy, Claimed, Offline, Features, Queue, Capacity, OutOfRange, Timeout, Protocol, Io }
 
-pub struct Disk { base: u64, capacity: u64, next: u16, healthy: bool }
+pub struct Disk { base: u64, capacity: u64, next: u16, healthy: bool, read_only: bool, #[cfg(feature="experimental-hfsplus-writer-test")] flush:bool }
 
 fn barrier() {
     // SAFETY: order DMA descriptor, ring and Device MMIO loads and stores.
@@ -57,7 +57,7 @@ impl Disk {
     pub fn open() -> Result<Self, Failure> {
         let mut legacy = false;
         for base in (MMIO_BASE..MMIO_BASE + MMIO_SIZE).step_by(STRIDE as usize) {
-            let mut disk = Disk { base, capacity: 0, next: 0, healthy: true };
+            let mut disk = Disk { base, capacity: 0, next: 0, healthy: true, read_only: false, #[cfg(feature="experimental-hfsplus-writer-test")] flush:false };
             if disk.read(REG_MAGIC) != MAGIC_VALUE || disk.read(REG_DEVICE_ID) != BLOCK_DEVICE {
                 continue;
             }
@@ -71,6 +71,8 @@ impl Disk {
         }
         Err(if legacy { Failure::Legacy } else { Failure::Absent })
     }
+
+    pub fn is_read_only(&self) -> bool { self.read_only }
 
     pub fn capacity(&self) -> u64 { self.capacity }
 
@@ -102,12 +104,21 @@ impl Disk {
         if self.read(DEV_FEATURES) & VERSION_1_HIGH_BIT == 0 { return Err(self.fail(Failure::Features)); }
         self.write(DEV_FEATURE_SEL, 0);
         let ro = self.read(DEV_FEATURES) & BLK_RO_BIT;
+        #[allow(unused_mut)] let mut features = ro;
+        #[cfg(feature="experimental-hfsplus-writer-test")]
+        {
+            // OASIS Virtio 1.2 §§5.2.3, 5.2.6, writeback durability.
+            const FLUSH_FEATURE:u32=1<<9;
+            self.flush=ro==0 && self.read(DEV_FEATURES)&FLUSH_FEATURE!=0;
+            if self.flush {features|=FLUSH_FEATURE;}
+        }
         self.write(DRV_FEATURE_SEL, 0);
-        self.write(DRV_FEATURES, ro);
+        self.write(DRV_FEATURES, features);
         self.write(DRV_FEATURE_SEL, 1);
         self.write(DRV_FEATURES, VERSION_1_HIGH_BIT);
         self.write(STATUS_REG, ACK | DRIVER | FEATURES_OK);
         if self.read(STATUS_REG) & FEATURES_OK == 0 { return Err(self.fail(Failure::Features)); }
+        self.read_only = ro != 0;
         self.write(QUEUE_SEL, 0);
         if self.read(QUEUE_READY) != 0 || self.read(QUEUE_NUM_MAX) < QUEUE_LEN { return Err(self.fail(Failure::Queue)); }
         self.write(QUEUE_NUM, QUEUE_LEN);
@@ -140,17 +151,45 @@ impl Disk {
         if !self.healthy { return Err(Failure::Offline); }
         if self.read(STATUS_REG) & NEEDS_RESET != 0 { return Err(self.fail(Failure::Offline)); }
         if number >= self.capacity { return Err(Failure::OutOfRange); }
+        self.request(BLK_IN,number,Some(out),None)
+    }
+
+    #[cfg(feature="experimental-hfsplus-writer-test")]
+    pub(crate) fn can_flush_writes(&self)->bool { self.flush && !self.read_only }
+    #[cfg(feature="experimental-hfsplus-writer-test")]
+    pub(crate) fn write_sector_test(&mut self, number:u64, sector:&[u8;SECTOR])->Result<(),Failure>{
+        if !self.can_flush_writes(){return Err(Failure::Features)}
+        if number>=self.capacity{return Err(Failure::OutOfRange)}
+        self.request(1,number,None,Some(sector))
+    }
+    #[cfg(feature="experimental-hfsplus-writer-test")]
+    pub(crate) fn flush_test(&mut self)->Result<(),Failure>{
+        if !self.can_flush_writes(){return Err(Failure::Features)}
+        self.request(4,0,None,None)
+    }
+    fn request(&mut self,op:u32,number:u64,read_out:Option<&mut[u8;SECTOR]>,write_in:Option<&[u8;SECTOR]>)->Result<(),Failure>{
+        if !self.healthy { return Err(Failure::Offline); }
+        if self.read(STATUS_REG) & NEEDS_RESET != 0 { return Err(self.fail(Failure::Offline)); }
+        let max_written=if read_out.is_some(){SECTOR_BYTES+1}else{1};
         let slot = self.next as usize % Q;
         let after = self.next.wrapping_add(1);
         // SAFETY: only this exclusive handle submits. The queue was empty,
         // and the prior request transferred all buffers back before returning.
         unsafe {
-            write_volatile(addr_of_mut!(HEADER), Header { operation: BLK_IN, reserved: 0, sector: number });
+            write_volatile(addr_of_mut!(HEADER), Header { operation: op, reserved: 0, sector: number });
             write_volatile(addr_of_mut!(STATUS), 0xff);
             let desc = addr_of_mut!(DESC.0).cast::<Desc>();
             write_volatile(desc, Desc { addr: addr_of!(HEADER) as u64, len: 16, flags: DESC_NEXT as u16, next: 1 });
-            write_volatile(desc.add(1), Desc { addr: addr_of!(DATA) as u64, len: SECTOR_BYTES, flags: (DESC_NEXT | DESC_WRITE) as u16, next: 2 });
-            write_volatile(desc.add(2), Desc { addr: addr_of!(STATUS) as u64, len: 1, flags: DESC_WRITE as u16, next: 0 });
+            let has_data=read_out.is_some()||write_in.is_some();
+            if let Some(data)=write_in {
+                let dest=addr_of_mut!(DATA).cast::<u8>();
+                for (i,&byte) in data.iter().enumerate(){write_volatile(dest.add(i),byte);}
+            }
+            if has_data{
+                let flags=DESC_NEXT|if read_out.is_some(){DESC_WRITE}else{0};
+                write_volatile(desc.add(1), Desc { addr: addr_of!(DATA) as u64, len: SECTOR_BYTES, flags: flags as u16, next: 2 });
+            }
+            write_volatile(desc.add(if has_data{2}else{1}), Desc { addr: addr_of!(STATUS) as u64, len: 1, flags: DESC_WRITE as u16, next: 0 });
             write_volatile(addr_of_mut!(AVAIL.ring).cast::<u16>().add(slot), 0);
             barrier();
             write_volatile(addr_of_mut!(AVAIL.idx), after);
@@ -170,16 +209,16 @@ impl Disk {
         };
         self.next = after;
         self.write(INT_ACK, self.read(INT_STATUS) & INT_ACK_MASK);
-        if idx != after || result.id != 0 || result.len == 0 || result.len > SECTOR_BYTES + 1 {
+        if idx != after || result.id != 0 || result.len == 0 || result.len > max_written {
             return Err(self.fail(Failure::Protocol));
         }
         if status == BLK_IOERR || status == BLK_UNSUPP { return Err(Failure::Io); }
-        if status != BLK_OK || result.len != SECTOR_BYTES + 1 { return Err(self.fail(Failure::Protocol)); }
+        if status != BLK_OK || result.len != max_written { return Err(self.fail(Failure::Protocol)); }
         // SAFETY: ownership returned with a valid descriptor and exact write count.
-        unsafe {
+        if let Some(out)=read_out { unsafe {
             let data = addr_of!(DATA).cast::<u8>();
             for (i, byte) in out.iter_mut().enumerate() { *byte = read_volatile(data.add(i)); }
-        }
+        }}
         Ok(())
     }
 }
@@ -207,7 +246,7 @@ fn fixture_matches(bytes: &[u8; SECTOR], sector: usize) -> bool {
 /// Built-in test for the explicit QEMU fixture. Absence of a block device
 /// leaves a normal kernel boot unchanged.
 pub fn selftest() {
-    let disk = match Disk::open() {
+    #[allow(unused_mut)] let mut disk = match Disk::open() {
         Ok(disk) => disk,
         Err(Failure::Absent) => {
             crate::println!("[blk] modern virtio-blk: not run (no block device)");
@@ -224,7 +263,20 @@ pub fn selftest() {
         }
     };
     crate::println!("[blk] BLK-1: PASS base={:#x} capacity={}", disk.base, disk.capacity());
+    #[cfg(feature="experimental-hfsplus-journal-audit")]
+    if crate::vfs::hfsplus_journal_probe::run(&mut disk) {return;}
+    #[cfg(all(feature="experimental-hfsplus-writer-test",not(feature="experimental-hfsplus-vfs-write-test")))]
+    if crate::vfs::hfsplus_writer_probe::run(&mut disk) {return;}
+    #[cfg(feature = "experimental-hfsplus-root")]
+    { crate::vfs::hfsplus_root::mount_at_boot(disk); return; }
+    #[cfg(not(feature = "experimental-hfsplus-root"))]
+    ordinary_selftest(disk);
+}
+
+#[cfg(not(feature = "experimental-hfsplus-root"))]
+fn ordinary_selftest(disk: Disk) {
     let Some((mut disk, sector0)) = crate::vfs::disk::try_mount(disk) else { return; };
+    if !fixture_matches(&sector0, 0) && crate::vfs::probe_hfsplus(&mut disk) { return; }
     let mut sector1 = [0x5a; SECTOR];
     let b = disk.read_sector(1, &mut sector1);
     let reads = b.is_ok() && disk.next == 2

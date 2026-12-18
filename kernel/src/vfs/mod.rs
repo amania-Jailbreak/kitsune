@@ -23,6 +23,14 @@
 //! Licence: MIT OR Apache-2.0.
 
 pub(crate) mod disk;
+pub(crate) mod hfsplus;
+#[cfg(not(feature = "experimental-hfsplus-root"))]
+pub(crate) use hfsplus_probe::probe_hfsplus;
+mod hfsplus_probe;
+#[cfg(feature = "experimental-hfsplus-root")]
+pub(crate) mod hfsplus_root;
+#[cfg(feature = "experimental-hfsplus-root")]
+pub(crate) mod hfsplus_snapshot;
 pub mod ops;
 mod pipe;
 pub mod selftest;
@@ -477,6 +485,7 @@ pub fn resolve_at(base: Loc, path: &[u8], follow_last: bool) -> Result<Obj, i32>
     if path.len() >= spec::PATH_MAX {
         return Err(errno::ENAMETOOLONG);
     }
+    let base = if base == tree::ROOT { tree::root() } else { base };
     if !tree::is_dir(base) {
         return Err(errno::ENOTDIR);
     }
@@ -497,7 +506,7 @@ pub fn resolve(path: &[u8], follow_last: bool) -> Result<Obj, i32> {
 
 /// The components of one path, in order.
 fn walk(base: Loc, path: &[u8], follow_last: bool, depth: u32) -> Result<Obj, i32> {
-    let mut cur = if path[0] == b'/' { tree::ROOT } else { base };
+    let mut cur = if path[0] == b'/' { tree::root() } else { base };
     let mut i = 0usize;
     loop {
         // A run of separators separates two components exactly as one does; a
@@ -551,7 +560,7 @@ fn walk(base: Loc, path: &[u8], follow_last: bool, depth: u32) -> Result<Obj, i3
             }
             // An absolute target restarts at the root of the mount table, a
             // relative one at the directory the link sits in.
-            let from = if target[0] == b'/' { tree::ROOT } else { cur };
+            let from = if target[0] == b'/' { tree::root() } else { cur };
             let resolved = resolve_at_depth(from, target, depth + 1)?;
             if !last && resolved.kind != Kind::Dir {
                 return Err(errno::ENOTDIR);
@@ -575,6 +584,7 @@ fn resolve_at_depth(base: Loc, path: &[u8], depth: u32) -> Result<Obj, i32> {
     if path.len() >= spec::PATH_MAX {
         return Err(errno::ENAMETOOLONG);
     }
+    let base = if base == tree::ROOT { tree::root() } else { base };
     if !tree::is_dir(base) {
         return Err(errno::ENOTDIR);
     }
@@ -605,3 +615,25 @@ pub fn lookup(path: &str) -> Option<&'static [u8]> {
     }
     tree::data(obj.loc)
 }
+
+#[cfg(feature="experimental-hfsplus-writer-test")]
+mod hfsplus_writer;
+#[cfg(feature="experimental-hfsplus-writer-test")]
+pub(crate) mod hfsplus_writer_probe;
+
+#[cfg(feature="experimental-hfsplus-vfs-write-test")]
+mod hfsplus_vfs_el0;
+#[cfg(feature="experimental-hfsplus-vfs-write-test")]
+fn write_hfs_fd(fd:i32,data:&[u8])->Result<usize,i32>{
+    let i=index_of(fd).ok_or(errno::EBADF)?;
+    let item=table()[i];
+    let Loc::Hfs(id)=item.obj.loc else{return Err(errno::EROFS)};
+    if item.obj.kind==Kind::Dir{return Err(errno::EISDIR)}
+    if item.status&spec::O_ACCMODE==spec::O_RDONLY{return Err(errno::EBADF)}
+    let done=hfsplus_root::write(id,item.pos,data)?;
+    table()[i].pos=item.pos+done as u64;
+    Ok(done)
+}
+
+#[cfg(feature="experimental-hfsplus-journal-audit")]
+pub(crate) mod hfsplus_journal_probe;

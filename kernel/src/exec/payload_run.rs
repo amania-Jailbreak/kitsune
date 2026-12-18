@@ -198,9 +198,9 @@ fn list_segments(path: &str, macho: &MachOImage, slide: u64) {
 pub(super) unsafe fn launch_dynamic(
     main_path: &str,
     main_macho: &MachOImage,
-    main_bytes: &'static [u8],
+    main_bytes: &[u8],
     linker_path: &str,
-    linker_bytes: &'static [u8],
+    linker_bytes: &[u8],
     linker_macho: &MachOImage,
     argv: &[&str],
     envp: &[&str],
@@ -284,11 +284,13 @@ pub(super) unsafe fn launch_dynamic(
         thport_s,
         security_s,
         pauth_s,
+        "kitsune_immutable_filemaps=1",
     ];
+    let apple = if payload::HFSPLUS_DYNAMIC { &apple[..] } else { &apple[..apple.len()-1] };
     let layout = match stack::build(&StackRequest {
         argv,
         envp,
-        apple: &apple,
+        apple,
         exec_path: main_path,
         main_mach_header: Some(main.image_base),
         stack_pages: 0,
@@ -333,7 +335,7 @@ pub(super) unsafe fn launch_dynamic(
 pub(super) unsafe fn launch_static(
     main_path: &str,
     main_macho: &MachOImage,
-    main_bytes: &'static [u8],
+    main_bytes: &[u8],
     argv: &[&str],
     envp: &[&str],
 ) -> Result<Launch, i32> {
@@ -366,7 +368,7 @@ pub(super) unsafe fn launch_static(
 }
 
 /// Run one bounded, traced EL0 context, report it, and tear the space down.
-unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> i32 {
+pub(super) unsafe fn execute(label: &str, launch: &Launch, system_initialization: bool) -> i32 {
     use crate::syscall::proc;
 
     let quiet = cfg!(feature = "quiet-payload") && !system_initialization;
@@ -494,7 +496,7 @@ unsafe fn teardown() {
 }
 
 /// Finish a rejected launch that may already have installed mappings.
-unsafe fn failed_launch() -> i32 {
+pub(super) unsafe fn failed_launch() -> i32 {
     // SAFETY: a rejected launch has no active user context.
     teardown();
     1

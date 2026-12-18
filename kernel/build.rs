@@ -4571,6 +4571,30 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
         assert!(staged.iter().any(|node| node.kind == KIND_FILE && node.path == *path),
             "{MAIN_ENV} must name a staged regular file: {path:?}");
     }
+    const HFS_MAIN_ENV: &str = "KITSUNE_HFSPLUS_MAIN";
+    println!("cargo:rerun-if-env-changed={HFS_MAIN_ENV}");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_EXPERIMENTAL_HFSPLUS_ROOT");
+    let hfs_main = env::var_os(HFS_MAIN_ENV).map(|value| value.into_string().expect("invalid HFS path encoding"));
+    if let Some(path) = &hfs_main {
+        assert!(env::var_os("CARGO_FEATURE_EXPERIMENTAL_HFSPLUS_ROOT").is_some(),
+            "{HFS_MAIN_ENV} requires experimental-hfsplus-root");
+        assert!(main.is_none() && staged.is_empty() && !boot_init && !ordinary_supervisor,
+            "{HFS_MAIN_ENV} is exclusive with staged payload, resident init and ordinary supervisor");
+        assert!(path.len() < 1024 && path.strip_prefix('/').is_some_and(|rest|
+            rest.split('/').all(|c| !c.is_empty() && c != "." && c != ".." &&
+                c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))),
+            "{HFS_MAIN_ENV} must be a canonical absolute ASCII path");
+    }
+    const HFS_DYNAMIC_ENV: &str = "KITSUNE_HFSPLUS_DYNAMIC";
+    println!("cargo:rerun-if-env-changed={HFS_DYNAMIC_ENV}");
+    let hfs_dynamic = match env::var_os(HFS_DYNAMIC_ENV).as_deref() {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(_) => panic!("{HFS_DYNAMIC_ENV}, if specified, must be 1"),
+    };
+    assert!(!hfs_dynamic || hfs_main.is_some(), "{HFS_DYNAMIC_ENV} requires {HFS_MAIN_ENV}");
+    out.push_str(&format!("pub const HFSPLUS_DYNAMIC: bool = {hfs_dynamic};\n"));
+    out.push_str(&format!("pub const HFSPLUS_MAIN: Option<&str> = {hfs_main:?};\n"));
     out.push_str(&format!("pub const PAYLOAD_MAIN: Option<&str> = {main:?};\n"));
     out.push_str("pub const PAYLOAD_ARGV: &[&str] = &[");
     if let Some(value) = env::var_os(ARGV_ENV) {

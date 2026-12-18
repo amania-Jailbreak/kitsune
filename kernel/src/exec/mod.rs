@@ -46,6 +46,8 @@ pub mod page_zero_run;
 pub mod pauth_lr_run;
 pub mod payload;
 pub mod payload_run;
+#[cfg(feature = "experimental-hfsplus-root")]
+pub(crate) mod hfsplus_run;
 pub mod process_image;
 pub mod platform_run;
 pub mod report_run;

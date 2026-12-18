@@ -123,6 +123,8 @@ fn mount_is_read_only(index: u8) -> bool {
 /// The permission bits this backend reports. No row compares them; the record
 /// fixes only how the type is read, and every reader masks with `S_IFMT` first.
 fn permissions(obj: Obj) -> u16 {
+    #[cfg(feature = "experimental-hfsplus-root")]
+    if let Loc::Hfs(id) = obj.loc { return super::hfsplus_root::permissions(id); }
     match obj.kind {
         Kind::Dir => 0o755,
         Kind::File => {
@@ -207,8 +209,15 @@ fn publish_stat(addr: u64, dev: u32, mode: u16, links: u16, ino: u64, rdev: u32,
 /// never 45. A mount that declared itself writable would still have no writable
 /// backend behind it, and a change nothing can perform answers 45 — never a
 /// success it did not carry out.
+fn experimental_disk_root() -> bool {
+    #[cfg(feature = "experimental-hfsplus-root")]
+    return super::hfsplus_root::mounted();
+    #[cfg(not(feature = "experimental-hfsplus-root"))]
+    false
+}
+
 fn refuses_change() -> SyscallResult {
-    if mount_is_read_only(0) {
+    if mount_is_read_only(0) || experimental_disk_root() {
         SyscallResult::err(errno::EROFS)
     } else {
         SyscallResult::err(errno::ENOTSUP)
@@ -220,8 +229,11 @@ fn refuses_change() -> SyscallResult {
 /// The order is the decision order: the name resolves first (2, 20, 62, 63), then
 /// the object's kind (21 EISDIR for a directory opened for writing), then the
 /// mount (30 for a write open of a file of a read-only tree).
-fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
+pub(super) fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
     let wrote = wants_write(flags);
+    if experimental_disk_root() && flags & (0x200 | 0x400) != 0 {
+        return SyscallResult::err(errno::EROFS);
+    }
     let obj = match vfs::resolve_at(base, path, true) {
         Ok(obj) => obj,
         Err(e) => return SyscallResult::err(e),
@@ -262,6 +274,13 @@ fn open_path(path: &[u8], base: Loc, flags: i32) -> SyscallResult {
     }
     if wrote && obj.kind == Kind::Dir {
         return SyscallResult::err(errno::EISDIR);
+    }
+    #[cfg(feature="experimental-hfsplus-vfs-write-test")]
+    if let Loc::Hfs(id)=obj.loc {
+        if wrote && !super::hfsplus_root::can_write(id){return SyscallResult::err(errno::EROFS)}
+        let mode=flags as u32&spec::O_ACCMODE;
+        if mode==spec::O_ACCMODE||flags as u32&!spec::O_ACCMODE!=0{return SyscallResult::err(errno::EINVAL)}
+        return fd_result(vfs::open_with_flags(obj,mode,0).map(|n|n as u64));
     }
     if wrote {
         // Every mount of this table is read-only, and so is the reserved
@@ -476,6 +495,11 @@ pub fn read_file(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
         // EOF transfers no bytes and does not touch or validate the destination.
         return SyscallResult::ok(0);
     }
+    #[cfg(feature="experimental-hfsplus-vfs-write-test")]
+    if vfs::object(fd).is_some_and(|o|matches!(o.loc,Loc::Hfs(_)))
+        && vfs::status_flags(fd).is_ok_and(|f|f&spec::O_ACCMODE==spec::O_WRONLY){
+        return SyscallResult::err(errno::EBADF)
+    }
     if nbyte == 0 {
         return SyscallResult::ok(0);
     }
@@ -521,6 +545,11 @@ fn h_pread(args: &[u64; 8]) -> SyscallResult {
         } else {
             errno::ESPIPE
         });
+    }
+    #[cfg(feature="experimental-hfsplus-vfs-write-test")]
+    if vfs::object(fd).is_some_and(|o|matches!(o.loc,Loc::Hfs(_)))
+        && vfs::status_flags(fd).is_ok_and(|f|f&spec::O_ACCMODE==spec::O_WRONLY){
+        return SyscallResult::err(errno::EBADF)
     }
     if nbyte == 0 {
         return SyscallResult::ok(0);
@@ -581,6 +610,21 @@ pub fn write_file(fd: i32, buf: u64, nbyte: u64) -> SyscallResult {
             return SyscallResult::err(errno::EFAULT);
         }
         return SyscallResult::ok(nbyte);
+    }
+    #[cfg(feature="experimental-hfsplus-vfs-write-test")]
+    if let Some(o)=vfs::object(fd).filter(|o|matches!(o.loc,Loc::Hfs(_))){
+        if o.kind==Kind::Dir{return SyscallResult::err(errno::EISDIR)}
+        if vfs::status_flags(fd).is_ok_and(|f|f&spec::O_ACCMODE==spec::O_RDONLY){
+            return SyscallResult::err(errno::EBADF)
+        }
+        let mut data=[0;512];
+        if nbyte>data.len() as u64{return SyscallResult::err(errno::EINVAL)}
+        let to=&mut data[..nbyte as usize];
+        if nbyte!=0&&(!uaccess::range_has(buf,nbyte,uaccess::Access::Read)
+            || unsafe{vm::read_user(buf,to)}!=Some(nbyte as usize)){
+            return SyscallResult::err(errno::EFAULT)
+        }
+        return fd_result(super::write_hfs_fd(fd,to).map(|n|n as u64));
     }
     if nbyte != 0 && (buf == 0 || !uaccess::validate_user_buffer(buf, nbyte)) {
         return SyscallResult::err(errno::EFAULT);
@@ -962,6 +1006,34 @@ pub fn map_file(args: &[u64; 8]) -> SyscallResult {
         return SyscallResult::err(errno::EACCES);
     }
     // Do not advertise a synthetic zero-page mapping for unreadable backing.
+    #[cfg(feature = "experimental-hfsplus-root")]
+    if matches!(obj.loc, Loc::Hfs(_)) {
+        use super::hfsplus_snapshot::{FileBytes, LIMIT};
+        // This is a private, immutable snapshot, never shared writable
+        // backing and never permission-escalating a disk file into text.
+        if flags & (MAP_SHARED | MAP_FIXED) != 0 || prot & (PROT_WRITE | crate::mm::vm::PROT_EXEC) != 0 {
+            return SyscallResult::err(errno::ENOTSUP);
+        }
+        if len > LIMIT as u64 { return SyscallResult::err(errno::EFBIG); }
+        let align = spec::MMAP_OFFSET_ALIGN - 1;
+        let length = (len + align) & !align;
+        let count = tree::content_size(obj.loc).saturating_sub(pos).min(length) as usize;
+        let bytes = if count == 0 { None } else {
+            match FileBytes::read(fd, pos, count) {
+                Ok(copy) => Some(copy),
+                Err(e) => return SyscallResult::err(e),
+            }
+        };
+        // Read/validate all bytes before modifying the caller's map.
+        let mapped = unsafe { map_place(addr, len, prot, flags,
+            bytes.as_ref().map_or(&[], FileBytes::as_slice)) };
+        if let Ok(base) = mapped {
+            // The owner may lower protection, but cannot promote a file
+            // snapshot to executable or writable memory with mprotect.
+            crate::mm::vma::narrow_max_prot(base, base + length, crate::mm::vm::PROT_READ);
+        }
+        return fd_result(mapped);
+    }
     if matches!(obj.loc, Loc::DiskFile(_)) {
         return SyscallResult::err(errno::ENOTSUP);
     }

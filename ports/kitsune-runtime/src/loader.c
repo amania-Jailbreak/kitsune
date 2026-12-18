@@ -505,7 +505,7 @@ static void rebase_leaf(const byte *base, const Image *m) {
     if (sc(SYS_MUNMAP,(u64)scratch,bytes,0)<0) STOP(77,"cannot release leaf rebase workspace");
 }
 
-static void load_library(Span path, Library *out) {
+static void load_library(Span path, Library *out, int immutable_filemaps) {
     i64 fd=sc(SYS_OPEN,(u64)path.at,0,0);
     if (fd<0) STOP(71,"dependency unavailable");
     i64 len=sc(SYS_SEEK,(u64)fd,0,SEEK_END);
@@ -520,7 +520,7 @@ static void load_library(Span path, Library *out) {
         STOP(72,"invalid export trie extent");
     const Segment *text=0;
     u64 previous_vm=0, previous_file=0;
-    int direct=!d->rebasesize;
+    int direct=!immutable_filemaps&&!d->rebasesize;
     for (unsigned i=0;i<d->count;++i) {
         const Segment *segment=&d->seg[i];
         if (segment->vm<d->text_vm || !segment->mem || segment->mem>MAX_LIBRARY
@@ -657,6 +657,19 @@ static void start_libsystem(const Image *main, const Library *libraries, char **
     }
 }
 
+/* The HFS launch profile caps snapshot VMAs at read-only protection.
+ * Copy validated segments into their own anonymous image before applying
+ * text and data permissions. The option is sent in the initial apple vector. */
+static int immutable_filemaps(char **apple) {
+    static const char key[]="kitsune_immutable_filemaps=1";
+    for (unsigned i=0; i<MAX_VECTOR && apple[i]; ++i) {
+        unsigned n=0;
+        while (key[n] && apple[i][n]==key[n]) ++n;
+        if (!key[n] && !apple[i][n]) return 1;
+    }
+    return 0;
+}
+
 __attribute__((noreturn))
 void bootstrap(const byte *base, unsigned argc, char **argv) {
     // The Kitsune launch ABI stores 32-bit argc in the word after the
@@ -678,7 +691,8 @@ void bootstrap(const byte *base, unsigned argc, char **argv) {
     Library libraries[MAX_LIBS]={0};
     if (!m.chainsize && m.libs!=1) STOP(70,"unsupported classic dependency count");
     if (m.chainsize && (m.bindsize || m.rebasesize || m.lazysize)) STOP(70,"ambiguous fixup mechanism");
-    for (unsigned i=0;i<m.libs;++i) load_library(m.paths[i],&libraries[i]);
+    const int immutable=immutable_filemaps(apple);
+    for (unsigned i=0;i<m.libs;++i) load_library(m.paths[i],&libraries[i],immutable);
 #ifdef KITSUNE_CHAINS
     if (m.chainsize) {
         int result=bind_chains(base,&m,libraries,apple);
