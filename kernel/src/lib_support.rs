@@ -367,6 +367,9 @@ pub extern "C" fn kernel_main() -> ! {
     // 13. Exercise the EL1 exception vector table + register-frame dump.
     crate::exception::trigger_breakpoint_selftest();
 
+    // Opt-in init owns the last EL0 slot. Ordinary boots keep the idle path.
+    unsafe { crate::exec::payload_run::run_system_initialization(); }
+
     println!("[boot] Kitsune foundation initialised. Entering idle loop.");
     uart::flush();
 

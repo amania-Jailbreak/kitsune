@@ -176,12 +176,16 @@ static mut MISSING_LIMIT: u32 = 0;
 static mut MISSING_STREAK: u32 = 0;
 /// A ceiling has been crossed; the dispatcher must stop the user context.
 static mut STOP: bool = false;
+/// Initial records to print in resident init before switching to counting only.
+const INIT_LOG_LIMIT: u32 = 32;
+static mut RESIDENT_INIT: bool = false;
 
 /// Start recording (called just before control passes to a traced image).
 pub fn begin() {
     unsafe {
         let c = &mut *core::ptr::addr_of_mut!(COUNTERS);
         *c = Counters::default();
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(RESIDENT_INIT), false);
         core::ptr::write_volatile(core::ptr::addr_of_mut!(PAYLOAD_MODE), false);
         core::ptr::write_volatile(core::ptr::addr_of_mut!(STEP), 0);
         core::ptr::write_volatile(core::ptr::addr_of_mut!(STEP_LIMIT), 0);
@@ -206,10 +210,22 @@ pub fn begin_payload(step_limit: u32, missing_limit: u32) {
     }
 }
 
+/// Trace the startup prefix, then count without printing or terminating init.
+pub fn begin_system_initialization() {
+    begin_payload(0, 0);
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(RESIDENT_INIT), true) };
+}
+
+fn suppress_resident_record() -> bool {
+    let resident = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(RESIDENT_INIT)) };
+    resident && step() >= INIT_LOG_LIMIT
+}
+
 /// Stop recording.
 pub fn end() {
     unsafe {
         core::ptr::write_volatile(core::ptr::addr_of_mut!(ENABLED), false);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(RESIDENT_INIT), false);
         core::ptr::write_volatile(core::ptr::addr_of_mut!(PAYLOAD_MODE), false);
         core::ptr::write_volatile(core::ptr::addr_of_mut!(STEP_LIMIT), 0);
         core::ptr::write_volatile(core::ptr::addr_of_mut!(MISSING_LIMIT), 0);
@@ -313,9 +329,12 @@ pub fn record_bsd(number: u32, args: &[u64; 8], elr: u64, value: u64, error: boo
         return;
     }
     let c = unsafe { &mut *core::ptr::addr_of_mut!(COUNTERS) };
-    c.bsd_calls += 1;
+    c.bsd_calls = c.bsd_calls.saturating_add(1);
     if !handled {
-        c.bsd_missing += 1;
+        c.bsd_missing = c.bsd_missing.saturating_add(1);
+    }
+    if suppress_resident_record() {
+        return;
     }
     let name = dispatch::bsd_lookup(number).map(|e| e.name).unwrap_or("?");
     let mut cbuf = [0u8; 40];
@@ -372,9 +391,12 @@ pub fn record_mach(index: u32, args: &[u64; 8], elr: u64, value: u64, handled: b
         return;
     }
     let c = unsafe { &mut *core::ptr::addr_of_mut!(COUNTERS) };
-    c.mach_calls += 1;
+    c.mach_calls = c.mach_calls.saturating_add(1);
     if !handled {
-        c.mach_missing += 1;
+        c.mach_missing = c.mach_missing.saturating_add(1);
+    }
+    if suppress_resident_record() {
+        return;
     }
     let name = dispatch::mach_lookup(-(index as i64))
         .map(|e| e.name)
@@ -432,7 +454,10 @@ pub fn record_platform(elr: u64, applied: &crate::syscall::platform::Applied) {
         return;
     }
     let c = unsafe { &mut *core::ptr::addr_of_mut!(COUNTERS) };
-    c.platform_calls += 1;
+    c.platform_calls = c.platform_calls.saturating_add(1);
+    if suppress_resident_record() {
+        return;
+    }
     let mut cbuf = [0u8; 40];
     let step = count_step(true);
     if payload_mode() {
@@ -467,7 +492,7 @@ pub fn record_platform(elr: u64, applied: &crate::syscall::platform::Applied) {
 /// page, so the record shows the encoding the rule matched.
 pub fn pauth_lr_emulated(applied: &crate::exception::pauth_lr::Applied) {
     use crate::exception::pauth_lr::Action;
-    if !enabled() {
+    if !enabled() || suppress_resident_record() {
         return;
     }
     let mut cbuf = [0u8; 40];

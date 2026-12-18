@@ -1,0 +1,35 @@
+{
+  "kind": "bootstrap_contract",
+  "name": "kitsune_launchd_first_user_process",
+  "license": "MIT OR Apache-2.0",
+  "provenance": {
+    "class": "Defined",
+    "source": "Kitsune local boot role, specs/30_report_and_exit.jsonl and specs/52_mach_clock_wait.jsonl; Apple startup documentation establishes the role only, https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/Lifecycle.html"
+  },
+  "sequence": [
+    "A system-init build selects the exact staged regular file /sbin/launchd and never falls back to another executable.",
+    "After kernel diagnostics and successful binary mapping, the kernel installs PID 1 with parent PID 0 and real/effective UID and GID 0, then enters EL0.",
+    "The process validates its identity and verifies that no child is available; ECHILD leaves the supplied status cell unchanged.",
+    "The process opens and reads its project-owned boot configuration through /etc, validates the version and timer period, and waits for a hardware deadline.",
+    "Readiness is printed only after a successful observed deadline. A second observed deadline demonstrates liveness; the process remains resident and waits without a userspace spin loop."
+  ],
+  "config": {
+    "path": "/etc/kitsune/launchd.conf",
+    "encoding": "ASCII",
+    "format": "KITSUNE-LAUNCHD/1\\nperiod_ms=<decimal>\\n",
+    "minimum_period_ms": 20,
+    "maximum_period_ms": 1000,
+    "maximum_bytes": 64
+  },
+  "failures": {
+    "missing_init": "build refuses the missing selected node; no fallback",
+    "malformed_init": "kernel prints init launch failure, with no EL0 entry for init",
+    "identity": "guest exit 90 without readiness",
+    "config": "guest exit 91 without readiness",
+    "timer": "guest exit 92 without readiness on first wait failure"
+  },
+  "unobserved": [
+    "Apple launchd process internals, job format and compatibility behavior",
+    "multiple process address spaces, real spawn, reparenting and child wait"
+  ]
+}

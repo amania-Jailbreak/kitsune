@@ -4532,6 +4532,19 @@ fn generate_payload_bundle(out_dir: &PathBuf) -> Vec<StagedPayload> {
     println!("cargo:rerun-if-env-changed={MAIN_ENV}");
     println!("cargo:rerun-if-env-changed={ARGV_ENV}");
     let main = env::var_os(MAIN_ENV).map(|value| value.into_string().expect("invalid payload main encoding"));
+    const INIT_ENV: &str = "KITSUNE_BOOT_INIT";
+    println!("cargo:rerun-if-env-changed={INIT_ENV}");
+    let boot_init = match env::var_os(INIT_ENV).as_deref() {
+        None => false,
+        Some(value) if value == "1" => true,
+        Some(_) => panic!("{INIT_ENV}, if specified, must be 1"),
+    };
+    if boot_init {
+        assert!(main.is_none(), "{INIT_ENV} and {MAIN_ENV} are mutually exclusive");
+        assert!(staged.iter().any(|node| node.kind == KIND_FILE && node.path == "/sbin/launchd"),
+            "{INIT_ENV} requires a staged regular file at /sbin/launchd");
+    }
+    out.push_str(&format!("pub const BOOT_INIT: bool = {boot_init};\n"));
     if let Some(path) = &main {
         assert!(staged.iter().any(|node| node.kind == KIND_FILE && node.path == *path),
             "{MAIN_ENV} must name a staged regular file: {path:?}");
@@ -8506,12 +8519,6 @@ struct DynamicClaim {
 /// list exists so that the decision is recorded once instead of made again,
 /// silently, by every registration after the first.
 const KNOWN_SECOND_BINDINGS: &[(&str, u32, &str)] = &[
-    ("bsd", 20, "getpid: `syscall::dyld_init` binds it again, with the handler of `syscall::bsd`"),
-    ("bsd", 24, "getuid: `syscall::dyld_init` binds it again, after `syscall::bsd`"),
-    ("bsd", 25, "geteuid: `syscall::dyld_init` binds it again, after `syscall::bsd`"),
-    ("bsd", 43, "getegid: `syscall::dyld_init` binds it again, after `syscall::bsd`"),
-    ("bsd", 47, "getgid: `syscall::dyld_init` binds it again, after `syscall::bsd`"),
-    ("bsd", 327, "issetugid: `syscall::dyld_init` binds it again, after `syscall::bsd`"),
     ("bsd", 372, "thread_selfid: `syscall::m1` binds it again, after `syscall::dyld_init`"),
     ("mach", 19, "mach_port slot 19: `syscall::m1` binds it again, after `syscall::dyld_init`"),
     ("mach", 31, "mach_msg slot 31: `syscall::dyld_init` and `syscall::m1` bind it again"),
