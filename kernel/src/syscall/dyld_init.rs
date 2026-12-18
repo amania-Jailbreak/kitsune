@@ -501,9 +501,9 @@ const KERN_MAXPROCPERUID: i32 = 30;
 fn kern_value(id: i32, old: u64, oldlenp: u64) -> Option<SyscallResult> {
     Some(match id {
         KERN_OSTYPE => publish(old, oldlenp, b"Kitsune\0"),
-        KERN_OSRELEASE => publish(old, oldlenp, b"kitsune-0.1\0"),
+        KERN_OSRELEASE => publish(old, oldlenp, b"Kitsune-26.H2b\0"),
         KERN_OSREV => publish_u32(old, oldlenp, 1),
-        KERN_VERSION => publish(old, oldlenp, b"Kitsune aarch64 (no_std)\0"),
+        KERN_VERSION => publish(old, oldlenp, concat!("26.H2-", env!("KITSUNE_GIT_REV"), "\0").as_bytes()),
         KERN_OSVERSION => publish(old, oldlenp, b"0.1\0"),
         KERN_MAXPROC => publish_u32(old, oldlenp, 64),
         KERN_BOOTTIME => {
