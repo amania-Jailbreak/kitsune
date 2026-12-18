@@ -1081,5 +1081,5 @@ pub(super) fn allows_bsd(number: u32) -> bool {
     if ordinary_signal_slot().is_some() && matches!(number, 2 | 46 | 48 | 52 | 81 | 82 | 117 | 184 | 274) {
         return true;
     }
-    matches!(number, 1 | 3..=7 | 12 | 13 | 20 | 23..=25 | 33 | 37 | 39 | 41 | 42 | 43 | 47 | 54 | 58 | 59 | 73 | 74 | 90 | 92 | 116 | 181..=183 | 188..=190 | super::limits::GETRLIMIT | 196 | 197 | 199 | 202 | 400 | 466)
+    matches!(number, 1 | 3..=7 | 12 | 13 | 20 | 23..=25 | 33 | 37 | 39 | 41 | 42 | 43 | 47 | 54 | 58 | 59 | 73 | 74 | 90 | 92 | 116 | 181..=183 | 188..=190 | super::limits::GETRLIMIT | 196 | 197 | 199 | 202 | 230 | 400 | 466)
 }

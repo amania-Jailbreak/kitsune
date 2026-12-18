@@ -107,3 +107,14 @@ pub(super) fn write(end: End, addr: u64, count: u64) -> Result<u64, i32> {
     p.len += n;
     Ok(n as u64)
 }
+
+// Darwin POLLIN/POLLRDNORM, POLLOUT, POLLERR and POLLHUP.
+pub(super) fn poll(end: End, events: u16) -> u16 {
+    let p = &table()[end.slot];
+    if end.writer {
+        if !p.reader { 0x8 } else if p.len < CAPACITY { events & 0x4 } else { 0 }
+    } else {
+        (if p.len != 0 { events & 0x41 } else { 0 })
+            | (if !p.writer { 0x10 } else { 0 })
+    }
+}

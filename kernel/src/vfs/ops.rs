@@ -1501,6 +1501,7 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 41, handler: h_dup },
     Binding { number: 90, handler: h_dup2 },
     Binding { number: 92, handler: h_fcntl },
+    Binding { number: 230, handler: h_poll },
     Binding { number: 406, handler: h_fcntl },
     Binding { number: 153, handler: h_pread },
     Binding { number: 414, handler: h_pread },
@@ -1698,4 +1699,38 @@ pub fn install() {
     // record's own: the build emits it, and a build-time check refuses an answer
     // that is not an error value of the table.
     const _: () = assert!(spec::DECISION_STEPS == 6);
+}
+
+/// Darwin LP64 pollfd is { i32 fd, i16 events, i16 revents }.
+fn h_poll(args: &[u64; 8]) -> SyscallResult {
+    let user = args[0];
+    let count = args[1] as u32 as usize;
+    let timeout = args[2] as i32;
+    const LIMIT: usize = 128;
+    if count > LIMIT || timeout < -1 { return SyscallResult::err(errno::EINVAL); }
+    let mut input = [0u8; 8 * LIMIT];
+    let bytes = count * 8;
+    if bytes != 0 && (!uaccess::range_has(user, bytes as u64, uaccess::Access::ReadWrite)
+        || unsafe { vm::read_user(user, &mut input[..bytes]) } != Some(bytes)) {
+        return SyscallResult::err(errno::EFAULT);
+    }
+    let mut ready = 0;
+    for slot in input[..bytes].chunks_exact_mut(8) {
+        let fd = i32::from_le_bytes(slot[..4].try_into().unwrap());
+        let events = u16::from_le_bytes([slot[4],slot[5]]);
+        match vfs::poll_fd(fd, events) {
+            Ok(revents) => {
+                slot[6..8].copy_from_slice(&revents.to_le_bytes());
+                ready += u64::from(revents != 0);
+            }
+            Err(error) => return SyscallResult::err(error),
+        }
+    }
+    if ready == 0 && timeout != 0 { return SyscallResult::err(errno::ENOTSUP); }
+    for (i, slot) in input[..bytes].chunks_exact(8).enumerate() {
+        if unsafe { vm::write_user(user + (i * 8 + 6) as u64, &slot[6..8]) }.is_none() {
+            return SyscallResult::err(errno::EFAULT);
+        }
+    }
+    SyscallResult::ok(ready)
 }

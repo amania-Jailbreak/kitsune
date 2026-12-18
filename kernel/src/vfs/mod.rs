@@ -677,3 +677,17 @@ pub fn lookup(path: &str) -> Option<&'static [u8]> {
     }
     tree::data(obj.loc)
 }
+
+fn poll_fd(fd: i32, events: u16) -> Result<u16, i32> {
+    if fd < 0 { return Ok(0); }
+    let Some(index) = index_of(fd) else { return Ok(0x20); }; // POLLNVAL
+    let open = table()[index];
+    if let Some(end) = open.pipe { return Ok(pipe::poll(end, events)); }
+    if open.console { return Err(errno::ENOTSUP); }
+    if open.obj.kind == Kind::Char {
+        if !is_tty(fd) && !is_console_endpoint(fd) { return Ok(events & 0x45); }
+        return Err(errno::ENOTSUP);
+    }
+    if object(fd).is_some() { return Ok(events & 0x45); }
+    Err(errno::ENOTSUP) // Live socket/device without a readiness provider.
+}

@@ -127,3 +127,6 @@ _pipe:
 Lpipe_bad_pointer:
     mov w0, #14
     b Lerrno
+
+// Darwin pollfd ABI: return count or publish errno.
+fallible _poll, 230
