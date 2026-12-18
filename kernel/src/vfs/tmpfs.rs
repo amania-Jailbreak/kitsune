@@ -1,6 +1,6 @@
 //! Bounded volatile backing for the opt-in /tmp mount.
 //! Single boot CPU, no interrupt path touches these nodes. MIT OR Apache-2.0.
-use super::{tree::Name, spec};
+use super::{tree::{Loc,Name}, spec};
 use crate::{abi::{errno,structs::Timespec}, mm::uaccess};
 
 const FILES: usize = 16;
@@ -35,6 +35,7 @@ pub(super) fn mount_times()->Result<Times,i32>{
 struct Node {
     ino: u64,
     linked: bool,
+    link:bool,
     opens: u16, // one per OFD, not one per duplicated descriptor
     name: Name,
     uid: u32,
@@ -44,10 +45,14 @@ struct Node {
     times: Times,
     bytes: [u8; CAPACITY],
 }
-const EMPTY: Node = Node { ino: 0, linked: false, opens: 0, name: Name::new(),
+const EMPTY: Node = Node { ino: 0, linked: false,link:false, opens: 0, name: Name::new(),
     uid: 0, gid: 0, mode: 0, len: 0, times:EMPTY_TIMES, bytes: [0; CAPACITY] };
 static mut NODES: [Node; FILES] = [EMPTY; FILES];
 static mut NEXT_ID: u64 = 2;
+// Separate from mutable inode metadata: resolving a link can recurse through
+// find/read metadata without aliasing the immutable target borrow.
+static mut TARGETS:[[u8;spec::PATH_MAX];FILES]=[[0;spec::PATH_MAX];FILES];
+
 
 fn table() -> &'static mut [Node; FILES] { unsafe { &mut *core::ptr::addr_of_mut!(NODES) } }
 fn node(id: u8) -> Result<&'static mut Node, i32> {
@@ -81,6 +86,35 @@ pub(super) fn create(name: &[u8], uid: u32, gid: u32, mode: u16) -> Result<u8,i3
     n.name.set(name);
     (n.uid,n.gid,n.mode,n.ino,n.linked,n.times)=(uid,gid,mode,ino,true,times);
     Ok(at as u8)
+}
+
+pub(super) fn location(id:u8)->Loc {
+    if node(id).is_ok_and(|item|item.link){Loc::TmpLink(id)} else {Loc::TmpFile(id)}
+}
+
+pub(super) fn symlink(name:&[u8],target:&[u8],uid:u32,gid:u32)->Result<(),i32>{
+    if target.is_empty(){return Err(errno::ENOENT);}
+    if target.len()>=spec::PATH_MAX {return Err(errno::ENAMETOOLONG);}
+    let id=create(name,uid,gid,0o777)?;
+    let n=node(id).expect("new link inode");
+    n.link=true;
+    n.len=target.len();
+    // SAFETY: the boot CPU is in one masked VFS operation, and no code can
+    // borrow targets between publishing this entry and copying its bytes.
+    unsafe{(&mut *core::ptr::addr_of_mut!(TARGETS))[id as usize][..target.len()].copy_from_slice(target);}
+    Ok(())
+}
+
+pub(super) fn with_target<R>(id:u8,visit:impl FnOnce(&[u8])->R)->Option<R>{
+    let len={
+        let n=node(id).ok()?;
+        if !n.link||!n.linked{return None;}
+        n.len
+    };
+    // SAFETY: only lookup and readlink call this private function. Their
+    // visitors do not mutate the mount, so this inode's target stays immutable.
+    // The callback cannot return a reference to this short-lived borrow.
+    Some(visit(unsafe{&(&*core::ptr::addr_of!(TARGETS))[id as usize][..len]}))
 }
 
 pub(super) fn retain(id: u8) -> Result<(), i32> {

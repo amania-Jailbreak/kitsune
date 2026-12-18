@@ -1069,7 +1069,7 @@ pub(crate) unsafe fn on_exception_return(frame: &mut ArmSavedState64, simd: &mut
 /// Until IDs, descriptor inheritance and Mach namespaces are fully modeled,
 /// no child operation may reach a global task object of another process.
 pub(super) fn allows_bsd(number: u32) -> bool {
-    if cfg!(feature="experimental-tmpfs") && matches!(number,10|15|60|124|128|138|139|153|200|201|338..=340|398|399|414|463|469|470) {
+    if cfg!(feature="experimental-tmpfs") && matches!(number,10|15|57|60|124|128|138|139|153|200|201|338..=340|398|399|414|463|469|470|472..=474) {
         return true;
     }
     if matches!(number, 116 | 500) || crate::drivers::virtio_net::udp::allows(number)
