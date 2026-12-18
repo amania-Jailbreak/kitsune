@@ -366,6 +366,7 @@ pub extern "C" fn kernel_main() -> ! {
     uart::flush();
     let _ = vfs_ok;
 
+    syscall::task_self_selftest();
     syscall::clock::selftest();
     crate::drivers::virtio_blk::selftest();
     crate::drivers::virtio_net::selftest();

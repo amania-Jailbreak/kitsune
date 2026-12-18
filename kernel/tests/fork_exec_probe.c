@@ -26,6 +26,15 @@ static unsigned row(const char*label,int yes,u64 a,u64 b,u64 c){say(label,yes?"P
 static int ok(struct result r,u64 v){return !r.c&&r.v==v;}
 static int err(struct result r,u64 e){return r.c&&r.v==e;}
 static int eq(const char*a,const char*b){if(!a||!b)return 0;while(*a&&*a==*b){a++;b++;}return *a==*b;}
+static u64 task_self(void){return trap((u64)-28,0,0,0,0).v;}
+static u64 decode_right(const char*s){
+ u64 v=0;if(!s)return 0;
+ for(unsigned i=0;i<16;i++){
+  unsigned c=s[i];if(c>='0'&&c<='9')c-='0';else if(c>='a'&&c<='f')c-='a'-10;else return 0;
+  v=(v<<4)|c;
+ }
+ return s[16]?0:v;
+}
 static struct result pid(void){return trap(20,0,0,0,0);}
 static struct result ppid(void){return trap(39,0,0,0,0);}
 static struct result exec(const char*p,const char*const*a,const char*const*e){return trap(59,P(p),P(a),P(e),0);}
@@ -35,25 +44,30 @@ __attribute__((noreturn)) static void done(unsigned x){trap(1,x,0,0,0);for(;;){}
 #ifdef REPLACEMENT
 __attribute__((noreturn)) void probe(u64 argc,const char**argv,const char**env){
  struct result me=pid(),parent=ppid();
- unsigned bad=row("FE-4-replacement-entry",!me.c&&me.v>1&&ok(parent,1)&&same_va==NEW_MARK&&argc==2&&argv&&eq(argv[0],EXEC_PATH)&&eq(argv[1],ARG)&&!argv[2]&&env&&eq(env[0],ENV)&&!env[1],me.v,parent.v,same_va);
+ unsigned bad=row("FE-4-replacement-entry",!me.c&&me.v>1&&ok(parent,1)&&same_va==NEW_MARK&&argc==3&&argv&&eq(argv[0],EXEC_PATH)&&eq(argv[1],ARG)&&!argv[3]&&env&&eq(env[0],ENV)&&!env[1],me.v,parent.v,same_va);
  say("FE-4-replacement-marker-va",bad?"FAIL":"PASS",P(&same_va),same_va,argc);
+ bad+=row("SELF-exec-retains",decode_right(argv[2])!=0&&task_self()==decode_right(argv[2]),task_self(),decode_right(argv[2]),0);
  done(bad?84:42);
 }
 #else
 __attribute__((noreturn)) void probe(void){
- unsigned bad=0; const char*const av[]={EXEC_PATH,ARG,0}; const char*const ep[]={ENV,0};
+ unsigned bad=0; char right[17]={0}; const char*const av[]={EXEC_PATH,ARG,right,0}; const char*const ep[]={ENV,0};
  struct result me=pid(); same_va=PARENT_MARK;
  struct result f=trap(2,0,0,0,0);
  if(!f.c&&f.x1==1) {
   struct result c=pid(),parent=ppid();
   unsigned cbad=row("FE-1-fork-child",f.v>1&&ok(c,f.v)&&ok(parent,1)&&same_va==PARENT_MARK,f.v,c.v,same_va);
   same_va=BEFORE_EXEC;
+  u64 own=task_self();
+  for(unsigned i=0;i<16;i++)right[i]="0123456789abcdef"[(own>>(60-i*4))&15];
+  cbad+=row("SELF-local-and-deny-host",own!=0&&task_self()==own&&trap((u64)-29,0,0,0,0).v==5,own,task_self(),0);
   struct result absent=exec("/usr/libexec/kitsune-missing-exec",av,ep);
   cbad+=row("FE-3-old-image-survives-ENOENT",err(absent,2)&&same_va==BEFORE_EXEC&&ok(pid(),f.v)&&ok(ppid(),1),absent.v,same_va,P(&same_va));
 #ifdef CHECK_ROLLBACK
   struct result invalid=exec("/usr/libexec/kitsune-exec-invalid-entry",av,ep);
   cbad+=row("FE-3-old-image-survives-failed-load",err(invalid,8)&&same_va==BEFORE_EXEC&&ok(pid(),f.v),invalid.v,same_va,P(&same_va));
 #endif
+  cbad+=row("SELF-failed-exec-retains",task_self()==own,task_self(),own,0);
   if(cbad)done(83);
   say("FE-4-exec-enter","OBS",c.v,parent.v,P(&same_va));
   struct result rejected=exec(EXEC_PATH,av,ep);
