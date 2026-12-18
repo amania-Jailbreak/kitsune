@@ -345,6 +345,8 @@ pub fn current_index() -> usize {
     }
 }
 
+const UNREGISTERED_THREAD_ID: u64 = 0x4b49_5453_0001;
+
 /// The identifier of call 372 for the calling thread.
 ///
 /// Non-zero, distinct among live threads and unchanged for the life of the
@@ -354,7 +356,7 @@ pub fn current_index() -> usize {
 pub fn self_id() -> u64 {
     match current() {
         Some(t) => t.id,
-        None => 0x4b49_5453_0001,
+        None => UNREGISTERED_THREAD_ID,
     }
 }
 
@@ -387,13 +389,25 @@ pub unsafe fn set_dispatch_frame(frame: *mut ArmSavedState64) {
 ///
 /// Returns the index of the new thread.
 pub fn begin_task() -> usize {
+    register_task(1, 0)
+}
+
+/// Register the already executing first thread without changing its observed
+/// identity or its installed per-thread value. Only call for a live EL0 caller
+/// that has not yet entered the scheduler.
+pub fn begin_calling_task() -> usize {
+    debug_assert!(!active());
+    register_task(UNREGISTERED_THREAD_ID, crate::syscall::platform::value())
+}
+
+fn register_task(first_id: u64, first_value: u64) -> usize {
     let t = task();
     for slot in t.threads.iter_mut() {
         *slot = None;
     }
     t.active = true;
     t.seq = 1;
-    t.next_id = 1;
+    t.next_id = 2;
     t.status = 0;
     t.created = 0;
     t.ended = 0;
@@ -407,18 +421,15 @@ pub fn begin_task() -> usize {
     crate::ipc::task_start();
     let port = crate::ipc::new_thread_port(0);
     t.threads[0] = Some(Thread {
-        id: t.next_id,
+        id: first_id,
         state: State::Running,
-        value: 0,
+        value: first_value,
         seq: 0,
         port,
         ..Thread::EMPTY
     });
-    t.next_id += 1;
     t.current = 0;
-    // The per-thread value of a fresh context is 0
-    // (`per_thread_value/tpidrro_el0.initial`).
-    crate::syscall::platform::set_value(0);
+    crate::syscall::platform::set_value(first_value);
     0
 }
 
@@ -648,6 +659,12 @@ pub fn create(func: u64, arg: u64, stack: u64, port: u16) -> Option<usize> {
     let seq = stamp(t);
     let id = t.next_id;
     t.next_id = t.next_id.wrapping_add(1);
+    if t.next_id == UNREGISTERED_THREAD_ID {
+        t.next_id += 1;
+    }
+    if t.next_id == 0 {
+        t.next_id = 2;
+    }
     t.threads[slot] = Some(Thread {
         id,
         state: State::Runnable,

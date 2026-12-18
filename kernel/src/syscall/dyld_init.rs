@@ -711,8 +711,7 @@ fn h_bsdthread_register(args: &[u64; 8]) -> SyscallResult {
 }
 
 fn h_thread_selfid(_args: &[u64; 8]) -> SyscallResult {
-    // One thread, one stable id.
-    SyscallResult::ok(0x4b49_5453_0001)
+    SyscallResult::ok(crate::thread::self_id())
 }
 
 fn h_getuid(_args: &[u64; 8]) -> SyscallResult {

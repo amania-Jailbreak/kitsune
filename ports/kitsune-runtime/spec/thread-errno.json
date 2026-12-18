@@ -26,7 +26,8 @@
     "RT_TIMEBASE": 89,
     "RT_WAIT": 90,
     "RT_CREATE_THREAD": 360,
-    "RT_END_THREAD": 361
+    "RT_END_THREAD": 361,
+    "RT_THREAD_ID": 372
   },
   "contract": {
     "open": "Accept only O_RDONLY exactly; pass mode zero. Unsupported flags return -1 and set EINVAL without issuing a syscall. Missing path returns -1 and sets ENOENT.",
@@ -35,6 +36,7 @@
     "close": "Valid close returns zero. Invalid or already-closed descriptor returns -1 and sets EBADF.",
     "__error": "Returns the address of this thread\u2019s explicit caller-owned, writable, aligned 32-bit errno cell, or NULL before attach. No global fallback. Successful calls, including EOF, preserve it; a failed trap stores positive errno only in an attached context.",
     "exit": "Call the kernel exit operation; never return.",
+    "first_registration": "The initial thread keeps its nonzero identifier and any installed per-thread errno address when it creates its first peer. The peer has a different identifier and an initially empty value. Neither thread receives the other thread's binding.",
     "out_of_scope": "Darwin TLV or ELF TLS loader, pthread APIs and lifecycle, Apple ABI/sources, signal cancellation, general libc and zsh",
     "kitsune_errno_attach": "Private bootstrap function; an unbound thread supplies a non-null, naturally aligned, mapped writable int cell with thread lifetime. On success install its own pointer and initialize it to zero. Reject invalid alignment or duplicate attachment without changing the previous binding. Pointer validation beyond the alignment is the caller\u2019s responsibility."
   }

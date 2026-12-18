@@ -51,7 +51,7 @@ fn h_thread_create(args: &[u64; 8]) -> SyscallResult {
     // the first thread of the task
     // (`thread_model/task_and_threads.thread_count.at_exec`).
     if !thread::active() {
-        thread::begin_task();
+        thread::begin_calling_task();
     }
     // The new thread's port object, and the name the caller receives for it.
     let port = ipc::new_thread_port(0);
@@ -104,7 +104,7 @@ fn h_thread_create(args: &[u64; 8]) -> SyscallResult {
 /// (`must_not`: "must not end another thread").
 fn h_thread_terminate(_args: &[u64; 8]) -> SyscallResult {
     if !thread::active() {
-        thread::begin_task();
+        thread::begin_calling_task();
     }
     let port = thread::current().map(|t| t.port).unwrap_or(ipc::NONE_OBJECT);
     let marked = ipc::thread_end(port);

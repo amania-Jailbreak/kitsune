@@ -10,6 +10,7 @@ extern int *__error(void);
 extern int kitsune_errno_attach(int *);
 extern void _exit(int);
 extern Size rt_clock(void);
+extern Size rt_thread_id(void);
 extern int rt_timebase(unsigned [2]);
 extern int rt_wait_until(Size);
 extern int rt_make_thread(void (*)(void *), void *, void *);
@@ -26,6 +27,7 @@ static void (*volatile finish)(int) = _exit;
 
 static int parent_errno=301, child_errno=302, spare=303;
 static unsigned ratio[2];
+static Size parent_thread_id;
 static unsigned phase;
 static _Alignas(16) unsigned char child_stack[16384];
 
@@ -52,6 +54,7 @@ static unsigned get_phase(void) {
 }
 
 static void child(void *cell) {
+    if (!rt_thread_id() || rt_thread_id()==parent_thread_id) quit(51);
     if (er()!=0 || cell!=&child_errno) quit(31);
     if (attach(cell)!=0 || er()!=&child_errno || *er()!=0) quit(32);
     if (cl(-1)!=-1 || *er()!=RT_EBADF) quit(33);
@@ -72,11 +75,16 @@ int main(void) {
     if (op(missing,RT_RDONLY)!=-1 || *er()!=RT_ENOENT || child_errno!=302) quit(41);
     if (attach(&spare)!=-1 || er()!=&parent_errno || *er()!=RT_ENOENT || spare!=303) quit(42);
     if (rt_timebase(ratio)!=0 || !ratio[0] || !ratio[1]) quit(43);
+    parent_thread_id=rt_thread_id();
+    if (!parent_thread_id) quit(52);
     if (rt_make_thread(child,&child_errno,child_stack+sizeof(child_stack))!=0) quit(44);
+    if (rt_thread_id()!=parent_thread_id) quit(53);
+    if (er()!=&parent_errno || *er()!=RT_ENOENT) quit(54);
     delay(20000000);
     if (get_phase()!=1 || er()!=&parent_errno || *er()!=RT_ENOENT) quit(45);
     *er()=123;
     delay(160000000);
+    if (rt_thread_id()!=parent_thread_id) quit(55);
     if (get_phase()!=2 || er()!=&parent_errno || *er()!=123 || child_errno!=RT_EBADF) quit(46);
     if (wr(1,marker,sizeof(marker)-1)!=sizeof(marker)-1 || *er()!=123) quit(47);
     quit(0);
