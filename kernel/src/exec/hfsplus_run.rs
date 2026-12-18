@@ -1,4 +1,4 @@
-//! Explicit, static ordinary EL0 launch from the opt-in immutable HFS+ root.
+//! Selected EL0 launch from the opt-in immutable HFS+ root.
 //! Licence: MIT OR Apache-2.0.
 
 use crate::abi::{constants::*, errno, structs::SegmentCommand64};
@@ -7,6 +7,7 @@ use crate::macho::{self, MachOImage};
 use crate::mm::desc::PAGE_SIZE;
 use crate::vfs::{self, hfsplus_snapshot::{FileBytes, LIMIT}, Kind, Loc};
 
+const INIT_PATH: &str = "/sbin/launchd";
 const LINKER_PATH: &str = "/usr/lib/dyld";
 const SYSTEM_PATH: &str = "/usr/lib/libSystem.B.dylib";
 const LC_LOAD_DYLIB: u32 = 0xc;
@@ -130,9 +131,25 @@ unsafe fn launch_pair(path: &str, bytes: &[u8], image: &MachOImage<'_>)
     Ok((launch, dyld.page_count()))
 }
 
+/// Read and validate a supervised HFS init child in the *caller's* context.
+/// No user address or borrowed VFS bytes cross the later root switch.
+pub(super) fn child_image(path: &str) -> Result<FileBytes, i32> {
+    if !payload::HFSPLUS_INIT || !crate::syscall::proc::is_system_initialization() {
+        return Err(errno::ENOTSUP);
+    }
+    let (owned, cnid) = source(path)?;
+    validate_image(owned.as_slice(), ImageKind::Static)?;
+    crate::println!("[hfs-exec] child path={} CNID={} bytes={} stage=absent",
+        path, cnid, owned.as_slice().len());
+    Ok(owned)
+}
+
 /// Uses its own boot slot after the block device has mounted the HFS root.
 pub(crate) unsafe fn run() {
-    let Some(path) = payload::HFSPLUS_MAIN else { return; };
+    let system_initialization = payload::HFSPLUS_INIT;
+    let path = if system_initialization { INIT_PATH }
+        else if let Some(path) = payload::HFSPLUS_MAIN { path }
+        else { return; };
     if !payload::is_empty() || payload::entry(path).is_some() {
         crate::println!("[hfs-exec] refused {}: staged payload present", path);
         return;
@@ -164,7 +181,7 @@ pub(crate) unsafe fn run() {
     match launch {
         Ok((launch, linker_pages)) => {
             crate::println!("[hfs-exec] {} source frames released before EL0", released + linker_pages);
-            let status = payload_run::execute(path, &launch, false);
+            let status = payload_run::execute(path, &launch, system_initialization);
             crate::println!("[hfs-exec] {} returned status={}", path, status);
         }
         Err(e) => {

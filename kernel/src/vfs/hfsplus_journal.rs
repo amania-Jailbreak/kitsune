@@ -44,7 +44,7 @@ impl Order{
 
 /// TN1150 32-bit byte fold, with the indicated checksum word replaced by zero
 /// during calculation. The fixed on-disk layout determines the byte range.
-fn checksum(b:&[u8],slot:usize)->u32{
+pub(super) fn checksum(b:&[u8],slot:usize)->u32{
     let value=b.iter().enumerate().fold(0u32,|acc,(i,b)|{
         let byte=if (slot..slot+4).contains(&i){0}else{u32::from(*b)};
         (acc << 8) ^ acc.wrapping_add(byte)

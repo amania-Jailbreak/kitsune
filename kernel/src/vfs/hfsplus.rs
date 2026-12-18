@@ -478,3 +478,7 @@ mod alloc;
 #[cfg(any(test,feature="experimental-hfsplus-journal-audit"))]
 #[path="hfsplus_journal.rs"]
 pub mod journal;
+
+#[cfg(any(test,feature="experimental-hfsplus-journal-replay-test"))]
+#[path="hfsplus_journal_replay.rs"]
+pub mod journal_replay;

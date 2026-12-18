@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [features]
 experimental-hfsplus-journal-audit = []
+experimental-hfsplus-journal-replay-test = ["experimental-hfsplus-journal-audit", "experimental-hfsplus-writer-test"]
 experimental-hfsplus-alloc-test = ["experimental-hfsplus-writer-test"]
 experimental-hfsplus-vfs-write-test = ["experimental-hfsplus-root", "experimental-hfsplus-writer-test"]
 experimental-hfsplus-unlink-test = ["experimental-hfsplus-writer-test"]

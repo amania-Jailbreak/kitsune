@@ -1,5 +1,5 @@
-//! Loading for the supervised-child milestone. Only trusted staged file
-//! contents form the kernel input; paths are resolved through the VFS.
+//! Loading for supervised children from staged files or the explicit HFS init
+//! domain. Paths are resolved through the VFS before mapping.
 //! Inputs: the Kitsune child lifecycle and dynamic runtime ABI records.
 //! Licence: MIT OR Apache-2.0.
 
@@ -22,12 +22,17 @@ struct Image {
     offset: u64,
 }
 
-/// Validated path/header inputs. The path can reference the caller's
-/// kernel-owned path copy; byte slices are backed by the staged read-only VFS.
+enum Source {
+    Staged { main: Image, linker: Option<Image> },
+    #[cfg(feature = "experimental-hfsplus-root")]
+    HfsStatic(vfs::hfsplus_snapshot::FileBytes),
+}
+
+/// Validated path and backing. HFS files own snapshot frames until prepare
+/// finishes; staged files borrow kernel-lifetime bytes.
 pub struct Executable<'a> {
     path: &'a str,
-    main: Image,
-    linker: Option<Image>,
+    source: Source,
 }
 
 fn staged_image(path: &str, filetype: u32) -> Result<Image, i32> {
@@ -81,6 +86,10 @@ pub fn resolve(path: &str) -> Result<Executable<'_>, i32> {
     if !path.starts_with('/') {
         return Err(errno::ENOTSUP);
     }
+    #[cfg(feature = "experimental-hfsplus-root")]
+    if super::payload::HFSPLUS_INIT {
+        return Ok(Executable { path, source: Source::HfsStatic(super::hfsplus_run::child_image(path)?) });
+    }
     let main = staged_image(path, MH_EXECUTE)?;
     let linker = linker_path(&main.parsed)?
         .map(|path| staged_image(path, MH_DYLINKER))
@@ -95,7 +104,7 @@ pub fn resolve(path: &str) -> Result<Executable<'_>, i32> {
     {
         return Err(errno::ENOTSUP);
     }
-    Ok(Executable { path, main, linker })
+    Ok(Executable { path, source: Source::Staged { main, linker } })
 }
 
 fn executable_pc(pc: u64) -> bool {
@@ -120,16 +129,24 @@ pub unsafe fn prepare(
     if argv.len() > stack::MAX_VEC || envp.len() > stack::MAX_VEC {
         return Err(errno::E2BIG);
     }
-    let launch = if let Some(dyld) = &image.linker {
-        payload_run::launch_dynamic(
-            image.path, &image.main.parsed, image.main.bytes,
-            STAGED_LOADER, dyld.bytes, &dyld.parsed, argv, envp,
-        )?
-    } else {
-        let selected = fat::select_arm64_image(image.main.bytes).map_err(|_| errno::ENOEXEC)?;
-        payload_run::launch_static(
-            image.path, &image.main.parsed, selected.bytes, argv, envp,
-        )?
+    let (launch, offset) = match &image.source {
+        Source::Staged { main, linker: Some(dyld) } => (
+            payload_run::launch_dynamic(
+                image.path, &main.parsed, main.bytes,
+                STAGED_LOADER, dyld.bytes, &dyld.parsed, argv, envp,
+            )?,
+            main.offset,
+        ),
+        Source::Staged { main, linker: None } => {
+            let selected = fat::select_arm64_image(main.bytes).map_err(|_| errno::ENOEXEC)?;
+            (payload_run::launch_static(image.path, &main.parsed, selected.bytes, argv, envp)?, main.offset)
+        }
+        #[cfg(feature = "experimental-hfsplus-root")]
+        Source::HfsStatic(owned) => {
+            let bytes = owned.as_slice();
+            let parsed = MachOImage::parse(bytes).map_err(|_| errno::ENOEXEC)?;
+            (payload_run::launch_static(image.path, &parsed, bytes, argv, envp)?, 0)
+        }
     };
     if !executable_pc(launch.entry)
         || !launch.sp.is_multiple_of(16)
@@ -139,7 +156,7 @@ pub unsafe fn prepare(
     }
     // A dynamic load maps the linker last; the selected-slice syscall still
     // refers to the main executable, not to the linker's container.
-    images::set_slice_offset(image.main.offset);
+    images::set_slice_offset(offset);
     let mut frame = ArmSavedState64::zeroed();
     frame.pc = launch.entry;
     frame.sp = launch.sp;

@@ -449,3 +449,59 @@ fn journal_reference_plans_without_touching_input(){
     new_profile.0[32*512+44]=1;
     assert_eq!(journal::inspect(&mut new_profile).unwrap_err(),InspectError::Unsupported);
 }
+
+impl hfsplus::journal_replay::Durable for FaultDisk{
+    fn put_sector(&mut self,lba:u64,bytes:&[u8;512])->Result<(),Error>{
+        WriteDevice::write_sector(self,lba,bytes)
+    }
+    fn flush_stable(&mut self)->Result<(),Error>{WriteDevice::flush(self)}
+}
+
+#[test]
+fn exact_journal_replay_orders_flush_and_is_idempotent(){
+    use hfsplus::journal;
+    use hfsplus::journal_replay::{replay_disposable,ResultState};
+    let Some(dir)=std::env::var_os("KITSUNE_HFS_JOURNAL_DIR")else{return};
+    let dir=std::path::PathBuf::from(dir);
+    let get=|n:&str|std::fs::read(dir.join(n)).unwrap();
+    let original=get("pending-be.hfsplus");
+    let home=get("replay-home-only.hfsplus");
+    let done=get("replay-finished.hfsplus");
+    let init=|bytes:&[u8],fail_at|FaultDisk{live:Image(bytes.to_vec()),stable:Image(bytes.to_vec()),events:Vec::new(),fail_at};
+    let p=journal::inspect(&mut Image(original.clone())).unwrap();
+    let order=[(false,p.steps()[0].destination/512),(true,0),(false,(p.ring_floor-512)/512),(true,0)];
+    let mut disk=init(&original,None);
+    assert_eq!(replay_disposable(&mut disk),Ok(ResultState::Checkpointed));
+    assert_eq!(disk.events,order);
+    assert!(disk.stable.0==done);
+    assert_eq!(replay_disposable(&mut disk),Ok(ResultState::AlreadyCheckpointed));
+    assert_eq!(disk.events,order);
+    assert!(disk.stable.0==done);
+    let p=journal::inspect(&mut Image(done.clone())).unwrap();
+    assert_eq!(p.transactions,0);
+    assert!(!p.disk_clean_flag);
+    assert!(matches!(Volume::open(&mut Image(done.clone())),Err(Error::Unsupported)));
+    for n in 0..order.len(){
+        let mut failing=init(&original,Some(n));
+        assert_eq!(replay_disposable(&mut failing),Err(Error::Io));
+        assert_eq!(&failing.events[..],&order[..=n]);
+        assert!(failing.stable.0==if n<2{&original}else{&home}.as_slice());
+        let mut restarted=init(&failing.stable.0,None);
+        assert_eq!(replay_disposable(&mut restarted),Ok(ResultState::Checkpointed));
+        assert!(restarted.stable.0==done);
+    }
+    // An impossible/unknown hybrid (checkpoint but old home), a torn home
+    // sector, and a structurally valid but non-enrolled journal are refused.
+    let mut premature=init(&original,None);
+    let j=32*512;
+    premature.live.0[j..j+512].copy_from_slice(&done[j..j+512]);
+    assert_eq!(replay_disposable(&mut premature),Err(Error::Unsupported));
+    assert!(premature.events.is_empty());
+    let mut torn=init(&home,None);
+    torn.live.0[13*512]^=1;
+    assert_eq!(replay_disposable(&mut torn),Err(Error::Unsupported));
+    assert!(torn.events.is_empty());
+    let mut unapproved=init(&get("pending-le-wrap.hfsplus"),None);
+    assert_eq!(replay_disposable(&mut unapproved),Err(Error::Unsupported));
+    assert!(unapproved.events.is_empty());
+}

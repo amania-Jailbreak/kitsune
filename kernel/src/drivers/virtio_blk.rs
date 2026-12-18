@@ -263,6 +263,8 @@ pub fn selftest() {
         }
     };
     crate::println!("[blk] BLK-1: PASS base={:#x} capacity={}", disk.base, disk.capacity());
+    #[cfg(feature="experimental-hfsplus-journal-replay-test")]
+    if crate::vfs::hfsplus_journal_replay_probe::run(&mut disk) {return;}
     #[cfg(feature="experimental-hfsplus-journal-audit")]
     if crate::vfs::hfsplus_journal_probe::run(&mut disk) {return;}
     #[cfg(all(feature="experimental-hfsplus-writer-test",not(feature="experimental-hfsplus-vfs-write-test")))]
