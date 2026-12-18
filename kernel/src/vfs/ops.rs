@@ -129,7 +129,7 @@ fn owner_mode(obj: Obj) -> OwnerMode {
     #[cfg(feature="experimental-tmpfs")]
     match obj.loc {
         Loc::TmpRoot => return OwnerMode{uid:0,gid:0,bits:super::tmpfs::ROOT_MODE},
-        Loc::TmpFile(id)|Loc::TmpLink(id) => {
+        Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id) => {
             let (uid,gid,bits)=super::tmpfs::owner_mode(id).expect("live tmpfs object");
             return OwnerMode{uid,gid,bits};
         }
@@ -149,7 +149,7 @@ fn owner_mode(obj: Obj) -> OwnerMode {
     OwnerMode { uid: 0, gid: 0, bits }
 }
 
-fn may_access(obj: Obj, mode: u32, real: bool) -> bool {
+pub(super) fn may_access(obj: Obj, mode: u32, real: bool) -> bool {
     let c = crate::syscall::credentials::current();
     let uid = if real { c.user.real } else { c.user.effective };
     let gid = if real { c.group.real } else { c.group.effective };
@@ -176,7 +176,7 @@ fn stat_times(_obj:Obj)->Result<StatTimes,i32>{
     {
         let times=match _obj.loc {
             Loc::TmpRoot=>super::tmpfs::mount_times()?,
-            Loc::TmpFile(id)|Loc::TmpLink(id)=>super::tmpfs::times(id)?,
+            Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id)=>super::tmpfs::times(id)?,
             _=>return Ok(UNKNOWN_TIMES),
         };
         return Ok(StatTimes{atime:times.atime,mtime:times.mtime,ctime:times.ctime,birth:times.birth});
@@ -190,7 +190,7 @@ fn publish(addr: u64, obj: Obj) -> SyscallResult {
     let size = if obj.kind == Kind::Dir { PAGE_SIZE as i64 } else { tree::content_size(obj.loc) as i64 };
     let dev = if matches!(obj.loc, Loc::DiskRoot | Loc::DiskFile(_)) { 2 } else { 1 };
     #[cfg(feature="experimental-tmpfs")]
-    let dev = if matches!(obj.loc,Loc::TmpRoot|Loc::TmpFile(_)|Loc::TmpLink(_)) { 4 } else { dev };
+    let dev = if matches!(obj.loc,Loc::TmpRoot|Loc::TmpFile(_)|Loc::TmpLink(_)|Loc::TmpDir(_)) { 4 } else { dev };
     let rdev = if tree::is_tty(obj.loc) { 2 } else if obj.kind == Kind::Char { 1 } else { 0 };
     let times=match stat_times(obj){Ok(times)=>times,Err(error)=>return SyscallResult::err(error)};
     publish_stat(addr, dev, obj.kind.file_type(), owner_mode(obj), tree::nlink(obj.loc),
@@ -319,11 +319,12 @@ fn try_tmp_create(path:&[u8],base:Loc,flags:i32,mode:u16)->Option<SyscallResult>
     use crate::abi::constants::open_flags::*;
     if flags&O_CREAT==0||path.last()==Some(&b'/') {return None;}
     let (parent,name)=vfs::tmp_create_leaf(base,path).ok()?;
-    if parent!=Loc::TmpRoot {return None;}
+    if !matches!(parent,Loc::TmpRoot|Loc::TmpDir(_)) {return None;}
+    if let Err(err)=tmp_parent_write(parent){return Some(SyscallResult::err(err));}
     if flags&O_DIRECTORY!=0 {return Some(SyscallResult::err(errno::ENOTDIR));}
     let c=crate::syscall::credentials::current();
     let mode=mode&0o777&!*super::umask_slot();
-    let id=match super::tmpfs::create(name.as_bytes(),c.user.effective,c.group.effective,mode){
+    let id=match super::tmpfs::create(parent,name.as_bytes(),c.user.effective,c.group.effective,mode){
         Ok(id)=>id,
         Err(error)=>return Some(SyscallResult::err(error)),
     };
@@ -358,7 +359,7 @@ fn open_path_mode(path: &[u8], base: Loc, flags: i32, mode:u16) -> SyscallResult
         }
     };
     #[cfg(feature="experimental-tmpfs")]
-    if matches!(obj.loc,Loc::TmpRoot|Loc::TmpFile(_)) { return tmp_open(obj,flags,false); }
+    if matches!(obj.loc,Loc::TmpRoot|Loc::TmpFile(_)|Loc::TmpDir(_)) { return tmp_open(obj,flags,false); }
     use crate::abi::constants::open_flags::{O_CLOEXEC, O_DIRECTORY};
     if flags & O_DIRECTORY != 0 && obj.kind != Kind::Dir {
         return SyscallResult::err(errno::ENOTDIR);
@@ -436,12 +437,12 @@ fn access_path(dirfd: i32, address: u64, mode: u32, flags: i32) -> SyscallResult
             None => return SyscallResult::err(errno::EBADF),
         }
     };
-    let obj = match vfs::resolve_at(base, &buf[..n], flags & AT_SYMLINK_NOFOLLOW == 0) {
+    let obj = match vfs::resolve_at_ids(base, &buf[..n], flags & AT_SYMLINK_NOFOLLOW == 0, flags & AT_EACCESS == 0) {
         Ok(obj) => obj,
         Err(error) => return SyscallResult::err(error),
     };
     #[cfg(feature="experimental-tmpfs")]
-    let writable=matches!(obj.loc,Loc::TmpRoot|Loc::TmpFile(_));
+    let writable=matches!(obj.loc,Loc::TmpRoot|Loc::TmpFile(_)|Loc::TmpDir(_));
     #[cfg(not(feature="experimental-tmpfs"))]
     let writable=false;
     if mode & 2 != 0 && obj.kind != Kind::Char && !writable {
@@ -975,6 +976,8 @@ fn h_chdir(args: &[u64; 8]) -> SyscallResult {
     };
     match vfs::resolve(&buf[..n], true) {
         Ok(obj) if obj.kind == Kind::Dir => {
+            #[cfg(feature="experimental-tmpfs")]
+            if matches!(obj.loc,Loc::TmpDir(_)) && !may_access(obj,1,false){return SyscallResult::err(errno::EACCES);}
             vfs::set_cwd(obj.loc);
             SyscallResult::ok(0)
         }
@@ -986,6 +989,11 @@ fn h_chdir(args: &[u64; 8]) -> SyscallResult {
 fn h_fchdir(args: &[u64; 8]) -> SyscallResult {
     match vfs::object(args[0] as i32) {
         Some(obj) if obj.kind == Kind::Dir => {
+            #[cfg(feature="experimental-tmpfs")]
+            if matches!(obj.loc,Loc::TmpDir(_)){
+                if !super::tmpfs::linked_dir(obj.loc){return SyscallResult::err(errno::ENOENT);}
+                if !may_access(obj,1,false){return SyscallResult::err(errno::EACCES);}
+            }
             vfs::set_cwd(obj.loc);
             SyscallResult::ok(0)
         }
@@ -1058,10 +1066,9 @@ fn make_symlink(target:u64,fd:i32,name:u64)->SyscallResult{
     let (parent,leaf)=match parent_and_name(base,&dest[..n]){
         Ok(pair)=>pair,Err(error)=>return SyscallResult::err(error),
     };
-    if parent!=Loc::TmpRoot{return refuses_change();}
-    if !may_access(Obj::at(parent),3,false){return SyscallResult::err(errno::EACCES);}
+    if let Err(err)=tmp_parent_write(parent){return SyscallResult::err(err);}
     let cred=crate::syscall::credentials::current();
-    fd_result(super::tmpfs::symlink(leaf,&body[..len],cred.user.effective,cred.group.effective).map(|_|0))
+    fd_result(super::tmpfs::symlink(parent,leaf,&body[..len],cred.user.effective,cred.group.effective).map(|_|0))
 }
 
 fn h_symlink(_args:&[u64;8])->SyscallResult{
@@ -1313,11 +1320,11 @@ fn tmp_path(addr:u64,follow:bool)->Result<Obj,i32>{
 fn tmp_unlink(obj:Obj)->Option<SyscallResult>{
     let id=match obj.loc{
         Loc::TmpRoot=>return Some(SyscallResult::err(errno::EBUSY)),
+        Loc::TmpDir(_)=>return Some(SyscallResult::err(errno::EISDIR)),
         Loc::TmpFile(id)|Loc::TmpLink(id)=>id,
         _=>return None,
     };
-    let euid=crate::syscall::credentials::current().user.effective;
-    if euid!=0 && euid!=owner_mode(obj).uid{return Some(SyscallResult::err(errno::EPERM));}
+    if let Err(err)=tmp_can_remove(obj){return Some(SyscallResult::err(err));}
     Some(fd_result(super::tmpfs::unlink(id).map(|_|0)))
 }
 fn h_unlink(args:&[u64;8])->SyscallResult{
@@ -1330,17 +1337,65 @@ fn h_unlink(args:&[u64;8])->SyscallResult{
 }
 #[cfg(feature="experimental-tmpfs")]
 fn h_unlinkat(args:&[u64;8])->SyscallResult{
-    if args[2]!=0{return SyscallResult::err(errno::ENOTSUP);}
+    if !matches!(args[2],0|0x80){return SyscallResult::err(errno::ENOTSUP);}
     let mut buf=[0;PATH_BUF];
     let n=match path_from_user(args[1],&mut buf){Ok(n)=>n,Err(e)=>return SyscallResult::err(e)};
     let base=match guest_at_base(args[0] as i32,&buf[..n]){Ok(b)=>b,Err(e)=>return SyscallResult::err(e)};
+    if args[2]==0x80{return tmp_rmdir(base,&buf[..n]);}
     match vfs::resolve_at(base,&buf[..n],false){
         Ok(obj)=>tmp_unlink(obj).unwrap_or_else(refuses_change),
         Err(error)=>SyscallResult::err(error),
     }
 }
 
+#[cfg(feature="experimental-tmpfs")]
+fn tmp_parent_write(parent:Loc)->Result<(),i32>{
+    if !matches!(parent,Loc::TmpRoot|Loc::TmpDir(_)){return Err(errno::EROFS);}
+    if !super::tmpfs::linked_dir(parent){return Err(errno::ENOENT);}
+    if !may_access(Obj::at(parent),3,false){return Err(errno::EACCES);}
+    Ok(())
+}
+
+#[cfg(feature="experimental-tmpfs")]
+fn tmp_can_remove(obj:Obj)->Result<(),i32>{
+    let parent=tree::parent(obj.loc);
+    tmp_parent_write(parent)?;
+    let parent=owner_mode(Obj::at(parent));
+    let euid=crate::syscall::credentials::current().user.effective;
+    if parent.bits&0o1000!=0 && euid!=0 && euid!=parent.uid && euid!=owner_mode(obj).uid {
+        return Err(errno::EPERM);
+    }
+    Ok(())
+}
+
+#[cfg(feature="experimental-tmpfs")]
+fn tmp_rmdir(base:Loc,path:&[u8])->SyscallResult{
+    let path=&path[..path.iter().rposition(|b|*b!=b'/').map_or(1,|i|i+1).min(path.len())];
+    let (_parent,leaf)=match parent_and_name(base,path){
+        Ok(pair)=>pair,Err(err)=>return SyscallResult::err(err)
+    };
+    if matches!(leaf,b"."|b".."){return SyscallResult::err(errno::EINVAL);}
+    let obj=match vfs::resolve_at(base,path,false){Ok(obj)=>obj,Err(err)=>return SyscallResult::err(err)};
+    match obj.loc{
+        Loc::TmpRoot=>SyscallResult::err(errno::EBUSY),
+        Loc::TmpDir(id)=>{
+            if let Err(err)=tmp_can_remove(obj){return SyscallResult::err(err);}
+            if vfs::any_cwd_is(obj.loc){return SyscallResult::err(errno::EBUSY);}
+            fd_result(super::tmpfs::rmdir(id).map(|_|0))
+        }
+        _ if obj.kind!=Kind::Dir=>SyscallResult::err(errno::ENOTDIR),
+        _=>refuses_change(),
+    }
+}
+
 fn h_rmdir(args: &[u64; 8]) -> SyscallResult {
+    #[cfg(feature="experimental-tmpfs")]
+    {
+        let mut path=[0;PATH_BUF];
+        let n=match path_from_user(args[0],&mut path){Ok(n)=>n,Err(err)=>return SyscallResult::err(err)};
+        return tmp_rmdir(vfs::cwd(),&path[..n]);
+    }
+    #[cfg(not(feature="experimental-tmpfs"))]
     refuse_path(args[0])
 }
 
@@ -1348,7 +1403,7 @@ fn h_rmdir(args: &[u64; 8]) -> SyscallResult {
 fn tmp_chmod(obj:Obj,mode:u64)->Option<SyscallResult>{
     let id=match obj.loc{
         Loc::TmpRoot=>return Some(SyscallResult::err(errno::EPERM)), // sticky mount root is protected
-        Loc::TmpFile(id)=>id,
+        Loc::TmpFile(id)|Loc::TmpDir(id)=>id,
         _=>return None,
     };
     let euid=crate::syscall::credentials::current().user.effective;
@@ -1391,7 +1446,7 @@ fn requested_times(addr:u64)->Result<Option<(Timespec,Timespec)>,i32>{
 fn tmp_utimes(obj:Obj,addr:u64)->Option<SyscallResult>{
     let id=match obj.loc{
         Loc::TmpRoot=>return Some(SyscallResult::err(errno::EPERM)),
-        Loc::TmpFile(id)=>id,
+        Loc::TmpFile(id)|Loc::TmpDir(id)=>id,
         _=>return None,
     };
     let euid=crate::syscall::credentials::current().user.effective;
@@ -1423,7 +1478,7 @@ fn h_truncate(args: &[u64; 8]) -> SyscallResult {
     {
         let obj=match tmp_path(args[0],true){Ok(obj)=>obj,Err(e)=>return SyscallResult::err(e)};
         match obj.loc {
-            Loc::TmpRoot=>return SyscallResult::err(errno::EISDIR),
+            Loc::TmpRoot|Loc::TmpDir(_)=>return SyscallResult::err(errno::EISDIR),
             Loc::TmpFile(id)=>{
                 if !may_access(obj,2,false) {return SyscallResult::err(errno::EACCES);}
                 return tmp_truncate(id,args[1]);
@@ -1447,7 +1502,7 @@ fn h_rename(args: &[u64; 8]) -> SyscallResult {
     {
         let source=match tmp_path(args[0],false){Ok(obj)=>obj,Err(error)=>return SyscallResult::err(error)};
         if source.loc==Loc::TmpRoot {return SyscallResult::err(errno::EBUSY);}
-        if let Loc::TmpFile(id)|Loc::TmpLink(id)=source.loc {
+        if let Loc::TmpFile(id)|Loc::TmpLink(id)|Loc::TmpDir(id)=source.loc {
             let mut target=[0;PATH_BUF];
             let size=match path_from_user(args[1],&mut target){
                 Ok(size)=>size,
@@ -1457,10 +1512,10 @@ fn h_rename(args: &[u64; 8]) -> SyscallResult {
                 Ok(pair)=>pair,
                 Err(error)=>return SyscallResult::err(error),
             };
-            if parent!=Loc::TmpRoot {return SyscallResult::err(errno::EXDEV);}
-            let euid=crate::syscall::credentials::current().user.effective;
-            if euid!=0 && euid!=owner_mode(source).uid {return SyscallResult::err(errno::EPERM);}
-            return fd_result(super::tmpfs::rename(id,name).map(|_|0));
+            if !matches!(parent,Loc::TmpRoot|Loc::TmpDir(_)) {return SyscallResult::err(errno::EXDEV);}
+            if let Err(err)=tmp_parent_write(parent){return SyscallResult::err(err);}
+            if let Err(err)=tmp_can_remove(source){return SyscallResult::err(err);}
+            return fd_result(super::tmpfs::rename(id,parent,name).map(|_|0));
         }
     }
     refuse_path(args[0])
@@ -1486,7 +1541,7 @@ fn h_ftruncate(args: &[u64; 8]) -> SyscallResult {
     #[cfg(feature="experimental-tmpfs")]
     if let Some(obj)=vfs::object(args[0] as i32) {
         match obj.loc {
-            Loc::TmpRoot=>return SyscallResult::err(errno::EISDIR),
+            Loc::TmpRoot|Loc::TmpDir(_)=>return SyscallResult::err(errno::EISDIR),
             Loc::TmpFile(id)=>{
                 if vfs::status_flags(args[0] as i32).is_ok_and(|s|s&spec::O_ACCMODE==spec::O_RDONLY) {
                     return SyscallResult::err(errno::EINVAL);
@@ -1515,6 +1570,35 @@ fn h_fremovexattr(args: &[u64; 8]) -> SyscallResult {
 
 /// `mkdir`, `link` and `symlink` create a name, so no name of the request must
 /// exist for the mount to refuse it.
+#[cfg(feature="experimental-tmpfs")]
+fn tmp_mkdir(fd:i32,addr:u64,mode:u64)->SyscallResult{
+    let mut path=[0;PATH_BUF];
+    let n=match path_from_user(addr,&mut path){Ok(n)=>n,Err(err)=>return SyscallResult::err(err)};
+    let base=match guest_at_base(fd,&path[..n]){Ok(base)=>base,Err(err)=>return SyscallResult::err(err)};
+    let end=path[..n].iter().rposition(|b|*b!=b'/').map_or(1,|i|i+1);
+    if &path[..end]==b"/"{return SyscallResult::err(errno::EEXIST);}
+    let (parent,leaf)=match parent_and_name(base,&path[..end]){
+        Ok(pair)=>pair,Err(err)=>return SyscallResult::err(err)
+    };
+    if matches!(leaf,b"."|b".."){return SyscallResult::err(errno::EEXIST);}
+    if let Err(err)=tmp_parent_write(parent){return SyscallResult::err(err);}
+    let cred=crate::syscall::credentials::current();
+    let mode=mode as u16&0o1777&!*super::umask_slot();
+    fd_result(super::tmpfs::mkdir(parent,leaf,cred.user.effective,cred.group.effective,mode).map(|_|0))
+}
+
+fn h_mkdir(_args:&[u64;8])->SyscallResult{
+    #[cfg(feature="experimental-tmpfs")]
+    {return tmp_mkdir(-2,_args[0],_args[1]);}
+    #[cfg(not(feature="experimental-tmpfs"))]
+    refuses_change()
+}
+
+#[cfg(feature="experimental-tmpfs")]
+fn h_mkdirat(args:&[u64;8])->SyscallResult{
+    tmp_mkdir(args[0] as i32,args[1],args[2])
+}
+
 fn h_creates(_args: &[u64; 8]) -> SyscallResult {
     refuses_change()
 }
@@ -1594,7 +1678,9 @@ pub(crate) const CALLS: &[Binding] = &[
     Binding { number: 60, handler: h_umask },
     Binding { number: 137, handler: h_rmdir },
     Binding { number: 128, handler: h_rename },
-    Binding { number: 136, handler: h_creates },
+    Binding { number: 136, handler: h_mkdir },
+    #[cfg(feature="experimental-tmpfs")]
+    Binding { number: 475, handler: h_mkdirat },
     Binding { number: 57, handler: h_symlink },
     #[cfg(feature="experimental-tmpfs")]
     Binding { number: 472, handler: h_unlinkat },

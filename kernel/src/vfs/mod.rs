@@ -159,6 +159,10 @@ pub(crate) unsafe fn copy_cwd(from: usize, into: usize) {
 }
 
 /// The current directory (`path_grammar.current_directory`).
+#[cfg(feature="experimental-tmpfs")]
+pub(super) fn any_cwd_is(loc:Loc)->bool{
+    unsafe { (*core::ptr::addr_of!(WORKING_DIRS)).contains(&loc) }
+}
 pub fn cwd() -> Loc {
     // SAFETY: as `table`; this is a single word-sized copy of a `Copy` value.
     unsafe { (*core::ptr::addr_of!(WORKING_DIRS))[space::current()] }
@@ -201,7 +205,7 @@ pub fn open_with_flags(obj: Obj, status: u32, flags: u32) -> Result<i32, i32> {
     let fd = fds().iter().position(|d| d.description.is_none()).ok_or(errno::EMFILE)?;
     let i = table().iter().position(|o| o.refs == 0).ok_or(errno::EMFILE)?;
     #[cfg(feature="experimental-tmpfs")]
-    if let Loc::TmpFile(id)=obj.loc { tmpfs::retain(id)?; }
+    if let Loc::TmpFile(id)|Loc::TmpDir(id)=obj.loc { tmpfs::retain(id)?; }
     table()[i] = Open { refs: 1, obj, pos: 0, index: 0, status, pipe: None, udp: None, tcp: false, console: false };
     fds()[fd] = Descriptor { description: Some(i), flags };
     Ok(number_of(fd))
@@ -237,7 +241,7 @@ pub fn close(fd: i32) -> Result<(), i32> {
     table()[i].refs -= 1;
     if table()[i].refs == 0 {
         #[cfg(feature="experimental-tmpfs")]
-        if let Loc::TmpFile(id)=table()[i].obj.loc { tmpfs::release(id); }
+        if let Loc::TmpFile(id)|Loc::TmpDir(id)=table()[i].obj.loc { tmpfs::release(id); }
         if let Some(end) = table()[i].pipe { pipe::close(end); }
         if let Some(slot) = table()[i].udp { crate::drivers::virtio_net::udp::release(slot); }
         if table()[i].tcp { crate::drivers::virtio_net::tcp::release(); }
@@ -538,8 +542,11 @@ pub fn next_entry(fd: i32) -> Result<Option<tree::Entry>, i32> {
 
 /// Resolve a guest path without exposing the filesystem's storage pointers.
 pub fn resolve_at(base:Loc,path:&[u8],follow_last:bool)->Result<Obj,i32>{
+    resolve_at_ids(base,path,follow_last,false)
+}
+pub(super) fn resolve_at_ids(base:Loc,path:&[u8],follow_last:bool,real:bool)->Result<Obj,i32>{
     let mut budget=LINK_DEPTH;
-    match resolve_walk(base,path,follow_last,false,&mut budget)? {
+    match resolve_walk(base,path,follow_last,false,&mut budget,real)? {
         Lookup::Found(obj)=>Ok(obj),
         Lookup::Missing(_,_)=>Err(errno::ENOENT),
     }
@@ -553,25 +560,26 @@ enum Lookup {Found(Obj),Missing(Loc,Name)}
 #[cfg(feature="experimental-tmpfs")]
 pub(super) fn tmp_create_leaf(base:Loc,path:&[u8])->Result<(Loc,Name),i32>{
     let mut budget=LINK_DEPTH;
-    match resolve_walk(base,path,true,true,&mut budget)?{
+    match resolve_walk(base,path,true,true,&mut budget,false)?{
         Lookup::Missing(parent,name)=>Ok((parent,name)),
         Lookup::Found(_)=>Err(errno::EEXIST),
     }
 }
 
-fn resolve_walk(base:Loc,path:&[u8],follow_last:bool,create_leaf:bool,links:&mut u32)->Result<Lookup,i32>{
+fn resolve_walk(base:Loc,path:&[u8],follow_last:bool,create_leaf:bool,links:&mut u32,real:bool)->Result<Lookup,i32>{
     if path.is_empty(){return Err(errno::ENOENT);}
     if path.len()>=spec::PATH_MAX{return Err(errno::ENAMETOOLONG);}
     if !tree::is_dir(base){return Err(errno::ENOTDIR);}
     let must_be_dir=path.last()==Some(&b'/');
-    let obj=walk(base,path,follow_last,create_leaf&&!must_be_dir,links)?;
+    let obj=walk(base,path,follow_last,create_leaf&&!must_be_dir,links,real)?;
     if must_be_dir && !matches!(obj,Lookup::Found(found) if found.kind==Kind::Dir){
         return Err(errno::ENOTDIR);
     }
     Ok(obj)
 }
 
-fn walk(base:Loc,path:&[u8],follow_last:bool,create_leaf:bool,links:&mut u32)->Result<Lookup,i32>{
+fn walk(base:Loc,path:&[u8],follow_last:bool,create_leaf:bool,links:&mut u32,real:bool)->Result<Lookup,i32>{
+    let _=real;
     let mut cur=if path[0]==b'/'{tree::ROOT}else{base};
     let mut i=0;
     loop{
@@ -582,6 +590,11 @@ fn walk(base:Loc,path:&[u8],follow_last:bool,create_leaf:bool,links:&mut u32)->R
         let component=&path[start..i];
         if component.len()>spec::NAME_MAX{return Err(errno::ENAMETOOLONG);}
         let last=!path[i..].iter().any(|&b|b!=b'/');
+        #[cfg(feature="experimental-tmpfs")]
+        if matches!(cur,Loc::TmpRoot|Loc::TmpDir(_)){
+            if !tmpfs::linked_dir(cur){return Err(errno::ENOENT);}
+            if !ops::may_access(Obj::at(cur),1,real){return Err(errno::EACCES);}
+        }
         if matches!(component,b"."|b".."){
             if !tree::is_dir(cur){return Err(errno::ENOTDIR);}
             if component==b".."{cur=tree::parent(cur);}
@@ -602,7 +615,7 @@ fn walk(base:Loc,path:&[u8],follow_last:bool,create_leaf:bool,links:&mut u32)->R
             if *links==0{return Err(errno::ELOOP);}
             *links-=1;
             let value=tree::with_link_target(obj.loc,|target|{
-                resolve_walk(cur,target,true,create_leaf&&last,links)
+                resolve_walk(cur,target,true,create_leaf&&last,links,real)
             }).ok_or(errno::ENOENT)??;
             if let Lookup::Found(target)=value{
                 if !last&&target.kind!=Kind::Dir{return Err(errno::ENOTDIR);}
