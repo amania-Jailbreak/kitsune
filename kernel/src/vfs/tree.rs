@@ -91,6 +91,8 @@ pub enum Loc {
     Volumes,
     DiskRoot,
     DiskFile(u8),
+    #[cfg(feature = "experimental-hfsplus-root")]
+    Hfs(u32),
     /// A node of the reserved surface.
     Reserved(Res),
 }
@@ -100,6 +102,12 @@ pub const ROOT: Loc = Loc::Dir {
     lodestar: 0,
     depth: 0,
 };
+
+pub fn root() -> Loc {
+    #[cfg(feature = "experimental-hfsplus-root")]
+    if super::hfsplus_root::mounted() { return Loc::Hfs(2); }
+    ROOT
+}
 
 /// One object: its kind and where it sits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -223,6 +231,8 @@ fn shares_prefix(a: &str, b: &str, depth: usize) -> bool {
 /// This is the one place a path is built, so the identity a check compares and
 /// the path a program named cannot describe different objects.
 pub fn path_of(loc: Loc, out: &mut [u8; spec::PATH_MAX]) -> Option<usize> {
+    #[cfg(feature = "experimental-hfsplus-root")]
+    if let Loc::Hfs(id) = loc { return super::hfsplus_root::path(id,out); }
     let mut n = 0usize;
     let mut put = |bytes: &[u8], n: &mut usize| -> bool {
         if *n + bytes.len() >= out.len() {
@@ -233,6 +243,8 @@ pub fn path_of(loc: Loc, out: &mut [u8; spec::PATH_MAX]) -> Option<usize> {
         true
     };
     match loc {
+        #[cfg(feature = "experimental-hfsplus-root")]
+        Loc::Hfs(_) => unreachable!(),
         Loc::Dir { lodestar, depth } => {
             let node = spec::PLACED.get(lodestar as usize)?;
             for (i, part) in components(node.path).enumerate() {
@@ -327,6 +339,8 @@ pub fn path_of(loc: Loc, out: &mut [u8; spec::PATH_MAX]) -> Option<usize> {
 /// that reported it, and this backend is the mount at index 0, so the path alone
 /// decides it.
 pub fn identity(loc: Loc) -> u64 {
+    #[cfg(feature = "experimental-hfsplus-root")]
+    if let Loc::Hfs(id) = loc { return u64::from(id); }
     let mut path = [0u8; spec::PATH_MAX];
     let n = path_of(loc, &mut path).unwrap_or(0);
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -340,6 +354,8 @@ pub fn identity(loc: Loc) -> u64 {
 /// The kind of the object at `loc`.
 pub fn kind_of(loc: Loc) -> Kind {
     match loc {
+        #[cfg(feature = "experimental-hfsplus-root")]
+        Loc::Hfs(id) => super::hfsplus_root::kind(id),
         Loc::Dir { .. } | Loc::Volumes | Loc::DiskRoot => Kind::Dir,
         Loc::DiskFile(_) => Kind::File,
         Loc::Placed(index) => {
@@ -379,6 +395,8 @@ pub fn is_dir(loc: Loc) -> bool {
 /// error; `spec::VFS_ROOT`'s parent is the root for the same reason.
 pub fn parent(dir: Loc) -> Loc {
     match dir {
+        #[cfg(feature = "experimental-hfsplus-root")]
+        Loc::Hfs(id) => Loc::Hfs(super::hfsplus_root::parent(id)),
         Loc::Dir { lodestar, depth } => {
             if depth == 0 {
                 ROOT
@@ -472,11 +490,15 @@ pub fn data(loc: Loc) -> Option<&'static [u8]> {
 }
 
 pub(super) fn content_size(loc: Loc) -> u64 {
+    #[cfg(feature = "experimental-hfsplus-root")]
+    if let Loc::Hfs(id) = loc { return super::hfsplus_root::size(id); }
     if let Loc::DiskFile(slot) = loc { return disk::size(slot).unwrap_or(0); }
     data(loc).map_or(0, |d| d.len() as u64)
 }
 
 pub(super) fn read_content(loc: Loc, off: u64, out: &mut [u8]) -> Result<usize, i32> {
+    #[cfg(feature = "experimental-hfsplus-root")]
+    if let Loc::Hfs(id) = loc { return super::hfsplus_root::read(id,off,out); }
     if let Loc::DiskFile(slot) = loc { return disk::read(slot, off, out); }
     let bytes = data(loc).unwrap_or(&[]);
     if off >= bytes.len() as u64 { return Ok(0); }
@@ -507,6 +529,8 @@ pub fn lookup(dir: Loc, name: &[u8]) -> Found {
         return Found::Missing;
     }
     match dir {
+        #[cfg(feature = "experimental-hfsplus-root")]
+        Loc::Hfs(id) => super::hfsplus_root::lookup(id,name),
         Loc::Dir { lodestar, depth } => {
             let depth = depth as usize;
             if depth == 0 && disk::mounted() && name == disk::VOLUMES {
@@ -638,6 +662,8 @@ pub fn entry_at(dir: Loc, ordinal: u32) -> Option<Entry> {
     let want = (ordinal - 2) as usize;
     let mut seen = 0usize;
     match dir {
+        #[cfg(feature = "experimental-hfsplus-root")]
+        Loc::Hfs(id) => super::hfsplus_root::entry(id,want),
         Loc::Dir { lodestar, depth } => {
             let depth = depth as usize;
             for (index, node) in spec::PLACED.iter().enumerate() {

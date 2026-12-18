@@ -370,6 +370,8 @@ pub extern "C" fn kernel_main() -> ! {
 
     // Opt-in init owns the last EL0 slot. Ordinary boots keep the idle path.
     unsafe { crate::exec::payload_run::run_system_initialization(); }
+    #[cfg(feature = "experimental-hfsplus-root")]
+    unsafe { crate::exec::hfsplus_run::run(); }
 
     println!("[boot] Kitsune foundation initialised. Entering idle loop.");
     uart::flush();

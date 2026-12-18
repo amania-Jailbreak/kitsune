@@ -17,7 +17,16 @@ path = "src/main.rs"
 [dependencies]
 
 [features]
+experimental-hfsplus-journal-audit = []
+experimental-hfsplus-alloc-test = ["experimental-hfsplus-writer-test"]
+experimental-hfsplus-vfs-write-test = ["experimental-hfsplus-root", "experimental-hfsplus-writer-test"]
+experimental-hfsplus-unlink-test = ["experimental-hfsplus-writer-test"]
+experimental-hfsplus-create-test = ["experimental-hfsplus-writer-test"]
+experimental-hfsplus-rename-test = ["experimental-hfsplus-writer-test"]
+experimental-hfsplus-truncate-test = ["experimental-hfsplus-writer-test"]
+experimental-hfsplus-writer-test = []
 quiet-payload = []
+experimental-hfsplus-root = []
 
 [profile.dev]
 panic = "abort"
