@@ -33,7 +33,6 @@ fallible _chdir, 12
 fallible _fchdir, 13
 fallible _execve, 59
 fallible _readlink, 58
-fallible _lseek, 199
 fallible _getpgrp, 81
 fallible _setpgid, 82
 

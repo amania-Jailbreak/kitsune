@@ -28,6 +28,11 @@ _read:
 _write:
     mov x16, #RT_SYS_WRITE
     b io_trap
+// FILE positioning is linked by the early startup profile as well as zsh.
+.globl _lseek
+_lseek:
+    mov x16, #199
+    b io_trap
 .globl _close
 _close:
     mov x16, #RT_SYS_CLOSE

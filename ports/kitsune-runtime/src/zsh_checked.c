@@ -79,3 +79,10 @@ void memset_pattern16(void *output, const void *pattern, Size count) {
     copy_chars(snapshot, pattern, sizeof(snapshot));
     for (Size i = 0; i < count; ++i) dest[i] = snapshot[i % sizeof(snapshot)];
 }
+
+void *__memset_chk(void *dest, int fill, Size count, Size capacity) {
+    if (count > capacity) bad_bounds();
+    Byte *p = dest;
+    for (Size i=0; i<count; ++i) p[i]=(Byte)fill;
+    return dest;
+}

@@ -58,6 +58,7 @@ cc -c "$src/src/net_veneer.S" -o "$out/obj/net-veneer.o"
 cc -c "$src/src/numeric_ipv4.c" -o "$out/obj/numeric-ipv4.o"
 cc -c "$src/src/lib_strings.c" -o "$out/obj/lib-strings.o"
 cc -c "$src/src/explicit_wipe.c" -o "$out/obj/explicit-wipe.o"
+cc -c "$src/src/udivti3.c" -o "$out/obj/udivti3.o"
 cc -c "$src/src/zsh_format.c" -o "$out/obj/zsh-format.o"
 cc -c "$src/src/zsh_checked.c" -o "$out/obj/zsh-checked.o"
 cc -c "$src/src/zsh_locale.c" -o "$out/obj/zsh-locale.o"
@@ -82,7 +83,7 @@ ld -dylib -install_name /usr/lib/libSystem.B.dylib -o "$out/rootfs/usr/lib/libSy
     "$out/obj/startup_stdio.o" "$out/obj/startup_terminal.o" \
     "$out/obj/zsh-process.o" "$out/obj/zsh-stdlib.o" "$out/obj/zsh-locale.o" \
     "$out/obj/zsh-getcwd.o" "$out/obj/zsh-dirent.o" "$out/obj/zsh-checked.o" "$out/obj/zsh-exit.o" "$out/obj/zsh-system.o" \
-    "$out/obj/zsh-passwd.o" "$out/obj/zsh-signals.o" "$out/obj/zsh-sigtramp.o" "$out/obj/zsh-ttyname.o" "$out/obj/zsh-random.o" "$out/obj/entropy.o" "$out/obj/bsearch.o" "$out/obj/utc-time.o" "$out/obj/explicit-wipe.o" "$out/obj/net-veneer.o" "$out/obj/numeric-ipv4.o" "$out/obj/lib-strings.o" "$out/obj/zsh-heap.o" "$out/obj/zsh-limits.o" "$out/obj/zsh-format.o" "$out/obj/zsh-errors.o" "$@"
+    "$out/obj/zsh-passwd.o" "$out/obj/zsh-signals.o" "$out/obj/zsh-sigtramp.o" "$out/obj/zsh-ttyname.o" "$out/obj/zsh-random.o" "$out/obj/entropy.o" "$out/obj/bsearch.o" "$out/obj/utc-time.o" "$out/obj/explicit-wipe.o" "$out/obj/udivti3.o" "$out/obj/net-veneer.o" "$out/obj/numeric-ipv4.o" "$out/obj/lib-strings.o" "$out/obj/zsh-heap.o" "$out/obj/zsh-limits.o" "$out/obj/zsh-format.o" "$out/obj/zsh-errors.o" "$@"
 rm "$out/rootfs/usr/bin/libc-startup-probe"
 mkdir -p "$out/rootfs/bin" "$out/rootfs/private/tmp" "$out/rootfs/private/etc" "$out/rootfs/private/var"
 cp -- "$external/bin/zsh" "$out/rootfs/bin/zsh"
